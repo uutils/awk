@@ -140,7 +140,8 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
                     let snippet = diagnostics
                         .source_text(file)
                         .and_then(|src| src.get(span.ix()))
-                        .unwrap_or("");
+                        .unwrap_or_default();
+                    let snippet = String::from_utf8_lossy(snippet);
                     let snippet = snippet
                         .split_once('\n')
                         .map_or_else(|| snippet.to_string(), |(s, _)| format!("{s}..."));

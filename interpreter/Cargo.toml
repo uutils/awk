@@ -13,7 +13,6 @@ lexer.workspace = true
 bumpalo.workspace = true
 hashbrown.workspace = true
 ahash.workspace = true
-ariadne.workspace = true
 smallvec.workspace = true
 atoi.workspace = true
 uucore.workspace = true
