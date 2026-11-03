@@ -36,11 +36,11 @@ bumpalo = { version = "3.20.2", features = ["boxed", "collections", "std", "allo
 hashbrown = "0.17.0"
 ahash = "0.8.12"
 derive_more = { version = "2.1.1", features = ["full"] }
-ariadne = "0.6.0"
 atoi = "3.1.0"
 bigdecimal = "0.4.11"
-uucore = { version = "0.13.0", default-features = false, features = ["format", "signals"] }
+uucore = { version = "0.13.0", default-features = false, features = ["diagnostics", "format", "signals"] }
 thunderdome = "0.6.1"
+rstest = "0.28.0"
 
 [dependencies]
 lexer.workspace = true
@@ -63,6 +63,7 @@ libc = "0.2"
 [dev-dependencies]
 ctor = "1.0"
 divan = { version = "6.2.0", package = "codspeed-divan-compat" }
+rstest.workspace = true
 rustix = { version = "1.1.4", default-features = false, features = ["stdio"] }
 tempfile = "3.27.0"
 uucore = { workspace = true, features = ["benchmark"] }

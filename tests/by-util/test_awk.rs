@@ -3,6 +3,8 @@
 // For the full copyright and license information, please view the LICENSE
 // files that was distributed with this source code.
 
+use rstest::rstest;
+
 use crate::ucmd;
 
 #[test]
@@ -656,7 +658,7 @@ fn source_texts_are_parsed_one_by_one() {
     ucmd()
         .args(&["-e", "BEGIN {", "-e", "print \"spanned\" }"])
         .fails_with_code(1)
-        .stderr_contains("Syntax error")
+        .stderr_contains("awk: cmd. line:1: BEGIN {\n")
         .no_stdout();
 }
 
@@ -665,8 +667,7 @@ fn source_text_errors_count_lines_from_their_own_text() {
     ucmd()
         .args(&["-e", "BEGIN { print 1 }", "-e", "BEGIN { x = }"])
         .fails_with_code(1)
-        .stderr_contains("CLI:1:13")
-        .stderr_contains("BEGIN { x = }")
+        .stderr_contains("awk: cmd. line:1: BEGIN { x = }\nawk: cmd. line:1:             ^ ")
         .no_stdout();
 }
 
@@ -1247,6 +1248,7 @@ fn nf_with_an_invalid_split_regex_is_a_fatal_error() {
 fn chained_comparison_reports_help_text() {
     ucmd()
         .arg("BEGIN { p < q < r }")
+        .env("UUTILS_DIAG", "always")
         .run()
         .stderr_contains("Some operators cannot be chained");
 }
@@ -1256,6 +1258,7 @@ fn chained_comparison_reports_help_text() {
 fn duplicated_parameter_names_the_function() {
     ucmd()
         .arg("function shuffle(seed, seed) { } BEGIN { shuffle(1, 2) }")
+        .env("UUTILS_DIAG", "always")
         .run()
         .stderr_contains("Duplicated argument `awk::seed` to function `awk::shuffle`.");
 }
@@ -1264,6 +1267,7 @@ fn duplicated_parameter_names_the_function() {
 fn incomplete_ternary_reports_help_text() {
     ucmd()
         .arg("BEGIN { v = 1 ? 2 }")
+        .env("UUTILS_DIAG", "always")
         .run()
         .stderr_contains("Ternaries select between two expressions");
 }
@@ -1272,8 +1276,151 @@ fn incomplete_ternary_reports_help_text() {
 fn spaced_function_call_reports_the_space() {
     ucmd()
         .arg("function foo(x, y) { return x + y } BEGIN { scale (2, 2) }")
+        .env("UUTILS_DIAG", "always")
         .run()
         .stderr_contains("must not have a space between the name and the parenthesis");
+}
+
+// Captured stderr is not a terminal: syntax errors echo the line with a caret.
+#[test]
+fn syntax_error_is_plain_when_not_at_a_terminal() {
+    ucmd()
+        .arg("BEGIN { k = 1 }\nEND { w = (k }")
+        .fails_with_code(1)
+        .no_stdout()
+        .stderr_is(
+            "awk: cmd. line:2: END { w = (k }\n\
+             awk: cmd. line:2:           ^ Missing closing parenthesis `(` in expression.\n",
+        );
+}
+
+#[test]
+fn syntax_error_caret_keeps_tabs() {
+    ucmd()
+        .arg("END {\n\tw =\t(k }")
+        .fails_with_code(1)
+        .no_stdout()
+        .stderr_is(
+            "awk: cmd. line:2: \tw =\t(k }\n\
+             awk: cmd. line:2: \t   \t^ Missing closing parenthesis `(` in expression.\n",
+        );
+}
+
+#[test]
+fn unexpected_end_of_a_program_text_is_reported_at_its_end() {
+    ucmd()
+        .args(&["-e", "BEGIN { k = 1 }\nEND {\n  w = ("])
+        .fails_with_code(1)
+        .no_stdout()
+        .stderr_is(
+            "awk: cmd. line:3:   w = (\n\
+             awk: cmd. line:3:        ^ Unexpected End of File!\n",
+        );
+}
+
+// A final newline must not move the error to an empty line past the last one.
+#[rstest]
+#[case::no_newline("BEGIN { k = 1 }\nEND { while (k)")]
+#[case::newline("BEGIN { k = 1 }\nEND { while (k)\n")]
+#[case::crlf("BEGIN { k = 1 }\r\nEND { while (k)\r\n")]
+#[case::blank_lines("BEGIN { k = 1 }\nEND { while (k)\n\n \n")]
+fn unexpected_end_of_a_file_is_reported_on_its_last_written_line(#[case] program: &str) {
+    let ts = uutests::util::TestScenario::new("awk");
+    ts.fixtures.write("cut.awk", program);
+    ts.cmd(crate::TESTS_BINARY)
+        .args(&["-f", "cut.awk"])
+        .fails_with_code(1)
+        .no_stdout()
+        .stderr_contains("awk: cut.awk:2:                ^ Unexpected End of File!\n")
+        .stderr_contains("awk: cut.awk:2: END { while (k)");
+}
+
+// The drawn report marks the part at fault, and says what is wrong with it.
+#[rstest]
+#[case::space_before("BEGIN { ns ::v = 1 }", "1:11", "Unexpected space.")]
+#[case::space_after("BEGIN { ns:: v = 1 }", "1:13", "Unexpected space.")]
+#[case::extra_arguments("BEGIN { print(1, 2), 3 }", "1:20", "Unexpected additional arguments.")]
+#[case::target(
+    "BEGIN { sub(/a/, \"b\", -x) }",
+    "1:23",
+    "Third parameter is not a changeable object."
+)]
+fn drawn_report_labels_the_part_at_fault(
+    #[case] program: &str,
+    #[case] position: &str,
+    #[case] label: &str,
+) {
+    ucmd()
+        .arg(program)
+        .env("UUTILS_DIAG", "always")
+        .fails_with_code(1)
+        .no_stdout()
+        .stderr_contains(format!("cmd. line:{position} ]"))
+        .stderr_contains(label);
+}
+
+// Only the first line of a span over two lines is drawn, marked up to its end.
+#[test]
+fn drawn_report_cuts_a_span_at_the_end_of_its_first_line() {
+    ucmd()
+        .arg("BEGIN { print(1, 2), 3,\n  456 }")
+        .env("UUTILS_DIAG", "always")
+        .fails_with_code(1)
+        .no_stdout()
+        .stderr_contains("cmd. line:1:20 ]")
+        .stderr_contains(" 1 │ BEGIN { print(1, 2), 3,\n   │                    ──┬─")
+        .stderr_does_not_contain("456");
+}
+
+#[test]
+fn drawn_report_points_past_invalid_utf8() {
+    let ts = uutests::util::TestScenario::new("awk");
+    ts.fixtures
+        .write_bytes("latin1.awk", b"END { w = \"\xe8\xe0\"; p < q < r }\n");
+    ts.cmd(crate::TESTS_BINARY)
+        .args(&["-f", "latin1.awk"])
+        .env("UUTILS_DIAG", "always")
+        .fails_with_code(1)
+        .stderr_contains("latin1.awk:1:23 ]")
+        .stderr_contains(" 1 │ END { w = \"??\"; p < q < r }\n   │                       ─");
+}
+
+#[test]
+fn runtime_error_is_a_plain_fatal_line() {
+    ucmd()
+        .arg("BEGIN { q = 9 % 0 }")
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_is("awk: cmd. line:1: fatal: Attempted to divide `9` by zero here!\n");
+}
+
+#[rstest]
+#[case::empty("")]
+#[case::never("never")]
+#[case::never_uppercase("NEVER")]
+#[case::unknown("sometimes")]
+fn diag_mode_keeps_the_plain_form(#[case] mode: &str) {
+    ucmd()
+        .arg("BEGIN { q = 9 % 0 }")
+        .env("UUTILS_DIAG", mode)
+        .fails_with_code(2)
+        .stderr_is("awk: cmd. line:1: fatal: Attempted to divide `9` by zero here!\n");
+}
+
+#[rstest]
+#[case::lowercase("always")]
+#[case::mixed_case("Always")]
+fn diag_mode_always_draws_the_report(#[case] mode: &str) {
+    let result = ucmd()
+        .arg("BEGIN { q = 9 % 0 }")
+        .env("UUTILS_DIAG", mode)
+        .fails_with_code(2);
+    let report = result.stderr_str();
+    assert!(report.starts_with("awk: cmd. line:1: fatal: Attempted to divide `9` by zero here!\n"));
+    assert!(report.contains(" 1 │ BEGIN { q = 9 % 0 }"));
+    assert!(report.contains("Division and modular arithmetic by zero"));
+    // Not a terminal, so no colors.
+    assert!(!report.contains('\u{1b}'));
 }
 
 #[test]
@@ -2419,7 +2566,7 @@ fn syntax_error_exits_one() {
             .arg(program)
             .fails_with_code(1)
             .no_stdout()
-            .stderr_contains("Syntax error");
+            .stderr_contains("awk: cmd. line:1: ");
     }
 }
 
@@ -2431,7 +2578,7 @@ fn syntax_error_in_a_program_file_exits_one() {
         .args(&["-f", "bad.awk"])
         .fails_with_code(1)
         .no_stdout()
-        .stderr_contains("Syntax error");
+        .stderr_contains("awk: bad.awk:1: BEGIN { x = ( }\n");
 }
 
 #[test]
@@ -3989,6 +4136,7 @@ fn invalid_match_calls_fail() {
     ] {
         ucmd()
             .arg(format!("BEGIN {{ {body}; print \"not reached\" }}"))
+            .env("UUTILS_DIAG", "always")
             .fails_with_code(2)
             .no_stdout()
             .stderr_contains(stderr)
@@ -4264,6 +4412,7 @@ fn sub_and_gsub_only_take_a_place_or_a_literal_as_target() {
                 .arg(format!(
                     r#"BEGIN {{ print "ran"; {fun}(/a/, "b", {target}) }}"#
                 ))
+                .env("UUTILS_DIAG", "always")
                 .fails_with_code(1)
                 .no_stdout()
                 .stderr_contains(format!("Invalid arguments for `{fun}` call"))

@@ -33,7 +33,8 @@ pub use lexer::{BlobId, IdentId, Span, StaticInterner};
 pub use crate::{
     ast::*,
     diagnostics::{
-        AriadneSpan, Diagnostic, DiagnosticStore, FileCache, ParsingError, cannot_open_source,
+        AriadneSpan, Diagnostic, DiagnosticStore, FileCache, ParsingError, PlainForm,
+        cannot_open_source,
     },
     lex::{Lexer, SpanExt},
 };
@@ -1029,10 +1030,11 @@ impl<'a> Parser<'a> {
             let (res, file) = self.include_source(file, source, Some(StaticInterner::awk_ident()));
 
             if let Err(error) = res {
-                error.add_diagnostic_cached(
-                    &mut self.ast.diagnostics,
-                    AriadneSpan(file, error.span().unwrap_or_default()),
-                );
+                let span = error.span().unwrap_or_else(|| {
+                    let source = self.ast.diagnostics.source_text(&file);
+                    diagnostics::end_of_text(source.unwrap_or_default())
+                });
+                error.add_diagnostic_cached(&mut self.ast.diagnostics, AriadneSpan(file, span));
             }
         }
 
@@ -1136,10 +1138,13 @@ impl<'a> IdentifierExt<'a> for IdentId {
             Ok(Identifier { namespace, literal: self })
         } else if !no_space {
             // Space between namespace and path specifier.
-            let space_span = Some(Left(lex.span().up_from(span.end)));
+            let space_span = lex.span().up_from(span.end);
             lex.consume_with(Token::is_ident_place);
             let ident_span = lex.span().since(span.start);
-            Err(ParsingError::ExpectedIdentifier(ident_span, space_span))
+            Err(ParsingError::ExpectedIdentifier(
+                ident_span,
+                Some(space_span),
+            ))
         } else if lex.peek_with(Token::is_ident_place) && lex.is_juxtaposed() {
             let literal = if let Some(Ok(Token::Identifier(literal))) = lex.next() {
                 literal
@@ -1151,7 +1156,7 @@ impl<'a> IdentifierExt<'a> for IdentId {
         } else {
             // Try to select space between the path specifier and next one.
             let space_span = (lex.peek().is_none() || !lex.is_juxtaposed())
-                .then(|| Right(lex.span_peeked_up_to(lex.span().end)));
+                .then(|| lex.span_peeked_up_to(lex.span().end));
             let err_span = lex.span_peeked_since(span.start);
             Err(ParsingError::ExpectedIdentifier(err_span, space_span))
         }

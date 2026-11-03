@@ -9,13 +9,12 @@ mod vm;
 
 use std::borrow::Cow;
 
-use ariadne::{Color, Label, ReportBuilder};
 pub use ir::{
     Instruction,
     lower::{Bytecode, CodeGen},
 };
 use minrx::RegexError;
-use parser::{AriadneSpan, Diagnostic, DiagnosticStore, Span};
+use parser::{AriadneSpan, Diagnostic, DiagnosticStore, PlainForm, Span};
 use vm::FormatError;
 pub use vm::{CodeRange, CtrlSig, ExecMode, Interpreter, Signal, TaskId, io};
 
@@ -33,27 +32,20 @@ pub enum LoweringError {
 }
 
 impl Diagnostic for LoweringError {
-    fn message(&self) -> &'static str {
-        "Syntax error"
-    }
-
     fn span(&self) -> Option<Span> {
         None
     }
 
-    fn add_labels(&self, span: AriadneSpan, report: &mut ReportBuilder<AriadneSpan>) {
-        report.add_label(
-            Label::new(span)
-                .with_message(self.to_string())
-                .with_color(Color::Red)
-                .with_order(1),
-        );
+    fn help(&self) -> Option<Cow<'static, str>> {
+        None
     }
-
-    fn add_help(&self, _report: &mut ReportBuilder<AriadneSpan>) {}
 
     fn is_unrecoverable(&self) -> bool {
         true
+    }
+
+    fn plain_form(&self) -> PlainForm {
+        PlainForm::Caret
     }
 }
 
@@ -132,9 +124,6 @@ impl InterpreterError {
 }
 
 impl Diagnostic for InterpreterError {
-    fn message(&self) -> &'static str {
-        "Execution error"
-    }
     fn span(&self) -> Option<Span> {
         match self {
             &Self::Regex(Some(AriadneSpan(_, span)), _)
@@ -156,36 +145,32 @@ impl Diagnostic for InterpreterError {
             Self::Regex(None, _) | Self::Io(None, _) => None,
         }
     }
-    fn add_labels(&self, span: AriadneSpan, report: &mut ReportBuilder<AriadneSpan>) {
-        report.add_label(
-            Label::new(span)
-                .with_message(self.to_string())
-                .with_color(Color::Red)
-                .with_order(1),
-        );
-    }
-    fn add_help(&self, report: &mut ReportBuilder<AriadneSpan>) {
+    fn help(&self) -> Option<Cow<'static, str>> {
         let note = match self {
             Self::UnknownFunction(_) => {
                 "This code called an undefined function. Although functions are statically \
                 defined,\nthis error is emitted at runtime and may only occur on rarely executed \
                 code paths."
             }
-            &Self::ArityMismatch(_, expected, given) => &format!(
-                "This function accepts up to {expected} arguments, but {given} were provided."
-            ),
+            &Self::ArityMismatch(_, expected, given) => {
+                return Some(Cow::Owned(format!(
+                    "This function accepts up to {expected} arguments, but {given} were provided."
+                )));
+            }
             Self::RecursionDepth(_) => {
                 "The maximum stack depth is 4096. If you find this too limiting, please open an \
                 issue so we can help!\nCurrently, GNU AWK does not provide an user-configurable \
                 limit, but we are considering supporting this."
             }
-            Self::UnknownIndFunction(_, name) => &format!(
-                "This code tried to call the unknown function `{name}` indirectly. Likely, this \
+            Self::UnknownIndFunction(_, name) => {
+                return Some(Cow::Owned(format!(
+                    "This code tried to call the unknown function `{name}` indirectly. Likely, this \
                 means one of\ntwo things: either the function was undefined, or you probably \
                 forgot to include its\nnamespace if it was not defied in the \"awk\" default one. \
                 It is a foot-gun that indirect\ncalls ignore the current namespace, always using \
                 the default one if not present."
-            ),
+                )));
+            }
             Self::DivByZeroAttempted(_, _) => {
                 "Division and modular arithmetic by zero is always fatal in AWK. To avoid this, \
                 you can use an\nif statement or a ternary expression. You may optionally introduce \
@@ -224,12 +209,15 @@ impl Diagnostic for InterpreterError {
                 "The argument to `join()` must be a task handle returned by `@concurrent`, and \
                 each task can only be joined once (by a single waiter)."
             }
-            _ => return,
+            _ => return None,
         };
-        report.set_help(note);
+        Some(Cow::Borrowed(note))
     }
     fn is_unrecoverable(&self) -> bool {
         true
+    }
+    fn plain_form(&self) -> PlainForm {
+        PlainForm::Fatal
     }
 }
 
