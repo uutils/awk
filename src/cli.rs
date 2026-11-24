@@ -524,6 +524,33 @@ mod tests {
     }
 
     #[test]
+    fn optional_value_after_a_separate_one_is_attached() {
+        for argv in [
+            &["awk", "--source", "{}", "-Lfatal"][..],
+            &["awk", "--assign", "x=1", "-Lfatal", "{}"],
+            &["awk", "-bLfatal", "{}"],
+            &["awk", "-v", "x=1", "-Lfatal", "{}"],
+        ] {
+            let args = Args::try_parse_args(argv).unwrap();
+            assert_eq!(args.lint, [LintMode::Fatal], "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn optional_value_options_do_not_take_the_next_argument() {
+        // The program text follows `--lint`, so what comes after it is an input.
+        let args = Args::try_parse_args(["awk", "--lint", "{}", "-F="]).unwrap();
+        assert!(args.assign.iter().all(|kv| !matches!(kv.var, Variable::Fs)));
+        assert!(matches!(
+            &args.read_queue[..],
+            [ArgQueueItem::File(path)] if path == Path::new("-F=")
+        ));
+        // An attached value after `=` is kept whole.
+        let args = Args::try_parse_args(["awk", "-L=fatal", "{}"]).unwrap();
+        assert_eq!(args.lint, [LintMode::Fatal]);
+    }
+
+    #[test]
     fn attached_value_of_other_options_keeps_leading_equals() {
         // clap dropped the `=` of any attached value, so `-f=p` read `p`.
         let args = Args::try_parse_args(["awk", "-f=p"]).unwrap();
