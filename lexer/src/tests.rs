@@ -62,7 +62,6 @@ fn lexer_test_newlines_non_posix() {
         &[
             Token::BeginPattern,
             Token::Newline,
-            Token::Newline,
             Token::OpenBrace,
             Token::Else,
             Token::Do,
@@ -100,8 +99,25 @@ fn lexer_test_collapsible_delimiters() {
             Token::Semicolon,
             Token::Semicolon,
             Token::Newline,
-            Token::Newline,
         ]
+    );
+}
+
+#[test]
+fn lexer_test_comment_lines_join_newlines() {
+    // Comment-only and blank lines after a newline are part of one token, and
+    // a token that skips newlines also skips comment lines.
+    assert_eq!(
+        lex(b"a\n  # one\n\n# two\nb", false, false),
+        [ident("a"), Token::Newline, ident("b")]
+    );
+    assert_eq!(
+        lex(b"{\n# one\n  # two\nb", false, false),
+        [Token::OpenBrace, ident("b")]
+    );
+    assert_eq!(
+        lex(b"a # trailing\nb", false, false),
+        [ident("a"), Token::Newline, ident("b")]
     );
 }
 

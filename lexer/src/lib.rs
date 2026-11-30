@@ -30,7 +30,8 @@ pub type Result<T, E = LexingError> = std::result::Result<T, E>;
 #[logos(extras = Extra)]
 #[logos(subpattern identifier = r"[a-zA-Z_][a-zA-Z0-9_]*")]
 #[logos(subpattern ignore = r"(?:[ \t\r]|(\\\r?\n))+")]
-#[logos(subpattern ignore_with_nl = r"(?:(?&ignore)|\n)*")]
+#[logos(subpattern comment = r"#[^\n]*")]
+#[logos(subpattern ignore_with_nl = r"(?:(?&ignore)|\n|(?&comment))*")]
 #[logos(subpattern order = r"([eE][+-]?\d+)")]
 #[logos(error(LexingError, callback = |lex| LexingError::unexpected(lex)))]
 pub enum Token {
@@ -314,7 +315,8 @@ pub enum Token {
     Comma,
     #[token("$", accept_expression)]
     Record,
-    #[regex(r"\n+", accept_expression)]
+    // Blank and comment-only lines after a newline belong to the same token.
+    #[regex(r"\n(?:(?&ignore)|\n|(?&comment))*", accept_expression)]
     Newline,
     #[regex(";", accept_expression)]
     Semicolon,
