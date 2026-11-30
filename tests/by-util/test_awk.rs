@@ -31,6 +31,30 @@ fn bare_exit_in_end_keeps_status() {
 }
 
 #[test]
+fn else_on_next_line() {
+    for program in [
+        "BEGIN { if (0) {\n  print \"a\"\n}\nelse {\n  print \"b\"\n} }",
+        "BEGIN { if (0) { print \"a\" }\nelse print \"b\" }",
+        "BEGIN { if (0) print \"a\";\nelse print \"b\" }",
+        "BEGIN { if (0) print \"a\"\nelse print \"b\" }",
+        "BEGIN { if (0) { print \"a\" }\n\n\nelse print \"b\" }",
+        "BEGIN { if (0) { print \"a\" }\n# comment\nelse print \"b\" }",
+        "BEGIN { if (0) print \"a\"; else print \"b\" }",
+    ] {
+        ucmd().arg(program).succeeds().stdout_only("b\n");
+    }
+    // Without an `else`, the newline still ends the `if`.
+    ucmd()
+        .arg("BEGIN { if (0) { print \"a\" }\nprint \"b\" }")
+        .succeeds()
+        .stdout_only("b\n");
+    ucmd()
+        .arg("BEGIN { if (1) if (0) print \"a\";\nelse print \"b\" }")
+        .succeeds()
+        .stdout_only("b\n");
+}
+
+#[test]
 fn crlf_program() {
     ucmd()
         .arg("BEGIN {\r\n  print \"crlf\"\r\n}\r\n")

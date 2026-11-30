@@ -115,6 +115,18 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Whether the first token after any newlines is `token`. Nothing is
+    /// consumed: the source is lexed again from the next token on.
+    pub fn peek_past_newlines_is(&mut self, token: &Token) -> bool {
+        let Ok(next) = self.peeked_span() else {
+            return false;
+        };
+        let rest = &self.source[next.start as usize..];
+        Token::lex(rest, false, false)
+            .find(|tok| !matches!(tok, Ok(Token::Newline)))
+            .is_some_and(|tok| tok.is_ok_and(|t| &t == token))
+    }
+
     pub fn consume_with(&mut self, f: impl FnOnce(&Token) -> bool) -> bool {
         if let Some(Ok(next)) = self.peek()
             && f(next)

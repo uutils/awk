@@ -329,6 +329,12 @@ impl<'a> Parser<'a> {
                 Token::If => {
                     let condition = self.parse_parenthesized_expr(lex)?;
                     let (then_body, then_terminated) = self.parse_statement_body(lex)?;
+                    // POSIX allows newlines between a body that ends in `}` or
+                    // `;` and the `else`. Only skip them when an `else` follows,
+                    // as otherwise they end the `if` statement.
+                    if then_terminated && lex.peek_past_newlines_is(&Token::Else) {
+                        while lex.consume(&Token::Newline) {}
+                    }
                     let (else_body, terminated) = if lex.consume(&Token::Else) {
                         let (body, terminated) = self.parse_statement_body(lex)?;
                         (Some(body), terminated)
