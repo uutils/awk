@@ -55,6 +55,37 @@ fn else_on_next_line() {
 }
 
 #[test]
+fn comment_lines_between_statements() {
+    for (program, expected) in [
+        (
+            "BEGIN {\n    x = 1;\n    # set y\n    y = 2\n    print x, y\n}\n",
+            "1 2\n",
+        ),
+        (
+            "BEGIN {\n# first comment line\n# second comment line\nprint 1 }\n",
+            "1\n",
+        ),
+        ("BEGIN { if (1)\n    # comment\n    print 2 }\n", "2\n"),
+        (
+            "BEGIN { print substr(\"abc\",\n    # comment\n    2) }\n",
+            "bc\n",
+        ),
+        ("BEGIN { x = 1 && # comment\n 1; print x }\n", "1\n"),
+        ("BEGIN { x = 1\n\n  # comment\n\n  print x }\n", "1\n"),
+        (
+            "# top\nBEGIN { print 1 }\n# c\n# d\nEND { print 2 }\n",
+            "1\n2\n",
+        ),
+        (
+            "BEGIN { print \"#not a comment\" } # comment\n",
+            "#not a comment\n",
+        ),
+    ] {
+        ucmd().arg(program).succeeds().stdout_only(expected);
+    }
+}
+
+#[test]
 fn crlf_program() {
     ucmd()
         .arg("BEGIN {\r\n  print \"crlf\"\r\n}\r\n")
