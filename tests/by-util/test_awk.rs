@@ -55,34 +55,67 @@ fn else_on_next_line() {
 }
 
 #[test]
-fn comment_lines_between_statements() {
-    for (program, expected) in [
-        (
-            "BEGIN {\n    x = 1;\n    # set y\n    y = 2\n    print x, y\n}\n",
-            "1 2\n",
-        ),
-        (
-            "BEGIN {\n# first comment line\n# second comment line\nprint 1 }\n",
-            "1\n",
-        ),
-        ("BEGIN { if (1)\n    # comment\n    print 2 }\n", "2\n"),
-        (
-            "BEGIN { print substr(\"abc\",\n    # comment\n    2) }\n",
-            "bc\n",
-        ),
-        ("BEGIN { x = 1 && # comment\n 1; print x }\n", "1\n"),
-        ("BEGIN { x = 1\n\n  # comment\n\n  print x }\n", "1\n"),
-        (
-            "# top\nBEGIN { print 1 }\n# c\n# d\nEND { print 2 }\n",
-            "1\n2\n",
-        ),
-        (
-            "BEGIN { print \"#not a comment\" } # comment\n",
-            "#not a comment\n",
-        ),
-    ] {
-        ucmd().arg(program).succeeds().stdout_only(expected);
-    }
+fn comment_line_between_statements() {
+    ucmd()
+        .arg("BEGIN {\n    x = 1;\n    # set y\n    y = 2\n    print x, y\n}\n")
+        .succeeds()
+        .stdout_only("1 2\n");
+}
+
+#[test]
+fn consecutive_comment_lines() {
+    ucmd()
+        .arg("BEGIN {\n# first comment line\n# second comment line\nprint 1 }\n")
+        .succeeds()
+        .stdout_only("1\n");
+}
+
+#[test]
+fn comment_line_after_if_condition() {
+    ucmd()
+        .arg("BEGIN { if (1)\n    # comment\n    print 2 }\n")
+        .succeeds()
+        .stdout_only("2\n");
+}
+
+#[test]
+fn comment_line_between_arguments() {
+    ucmd()
+        .arg("BEGIN { print substr(\"abc\",\n    # comment\n    2) }\n")
+        .succeeds()
+        .stdout_only("bc\n");
+}
+
+#[test]
+fn comment_after_and_operator() {
+    ucmd()
+        .arg("BEGIN { x = 1 && # comment\n 1; print x }\n")
+        .succeeds()
+        .stdout_only("1\n");
+}
+
+#[test]
+fn comment_line_between_blank_lines() {
+    ucmd()
+        .arg("BEGIN { x = 1\n\n  # comment\n\n  print x }\n")
+        .succeeds()
+        .stdout_only("1\n");
+}
+
+#[test]
+fn comment_lines_between_rules() {
+    ucmd()
+        .arg("# top\nBEGIN { print 1 }\n# c\n# d\nEND { print 2 }\n")
+        .succeeds()
+        .stdout_only("1\n2\n");
+}
+
+#[test]
+fn hash_in_string_is_not_a_comment() {
+    ucmd()
+        .arg("BEGIN { print \"#not a comment\" } # comment\n")
+        .succeeds()
+        .stdout_only("#not a comment\n");
 }
 
 #[test]

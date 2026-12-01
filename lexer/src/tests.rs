@@ -122,6 +122,18 @@ fn lexer_test_comment_lines_join_newlines() {
 }
 
 #[test]
+fn lexer_test_comments_may_hold_non_utf8_bytes() {
+    assert_eq!(
+        lex(b"a # caf\xe9\nb", false, false),
+        [ident("a"), Token::Newline, ident("b")]
+    );
+    assert_eq!(
+        lex(b"a\n# \xc8\nb", false, false),
+        [ident("a"), Token::Newline, ident("b")]
+    );
+}
+
+#[test]
 fn lexer_test_carriage_returns_are_ignored() {
     let lf = |src: &'static [u8]| lex(src, false, false);
     // CRLF line endings
