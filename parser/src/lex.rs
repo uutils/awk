@@ -128,7 +128,33 @@ impl<'a> Lexer<'a> {
 
     pub fn next_if(&mut self, f: impl FnOnce(&Token) -> bool) -> lexer::Result<Option<Token>> {
         let next = self.inner.next_if(|(tok, _)| tok.as_ref().is_ok_and(f));
-        self.advance_span(next).transpose()
+        let next = self.advance_span(next);
+        self.skip_newlines_after(next.as_ref());
+        next.transpose()
+    }
+
+    /// Newlines are ignored after a newline and after the tokens that may end
+    /// a line in the middle of a statement: `else`, `do`, `&&`, `||`, `{`,
+    /// `,`, `?` and `:`.
+    fn skip_newlines_after(&mut self, token: Option<&LexItem<'a>>) {
+        if let Some(Ok(
+            Token::Newline
+            | Token::Else
+            | Token::Do
+            | Token::BooleanAnd
+            | Token::BooleanOr
+            | Token::OpenBrace
+            | Token::Comma
+            | Token::QuestionMark
+            | Token::Colon,
+        )) = token
+        {
+            while self
+                .inner
+                .next_if(|(tok, _)| matches!(tok, Ok(Token::Newline)))
+                .is_some()
+            {}
+        }
     }
 
     pub fn expect_next(&mut self) -> Result<Token> {
@@ -202,7 +228,9 @@ impl Iterator for Lexer<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let next = self.inner.next();
-        self.advance_span(next)
+        let next = self.advance_span(next);
+        self.skip_newlines_after(next.as_ref());
+        next
     }
 }
 

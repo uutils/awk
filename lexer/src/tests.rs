@@ -51,28 +51,29 @@ fn indirect_call(name: &str) -> Token {
 
 #[test]
 fn lexer_test_newlines_non_posix() {
+    // The newlines after these tokens are emitted; the parser ignores them.
     let mixed = " \t \n \t\n\n \\\n \t";
     let mut str: Vec<u8> = Vec::new();
     for tok in ["BEGIN", "{", "else", "do", "&&", "||", "?", ":", ","] {
         write!(str, "{tok}{mixed}").unwrap();
     }
     str.push(b'}');
-    assert_eq!(
-        &lex(&str, false, false),
-        &[
-            Token::BeginPattern,
-            Token::Newline,
-            Token::OpenBrace,
-            Token::Else,
-            Token::Do,
-            Token::BooleanAnd,
-            Token::BooleanOr,
-            Token::QuestionMark,
-            Token::Colon,
-            Token::Comma,
-            Token::ClosedBrace
-        ]
-    );
+    let mut expected = Vec::new();
+    for tok in [
+        Token::BeginPattern,
+        Token::OpenBrace,
+        Token::Else,
+        Token::Do,
+        Token::BooleanAnd,
+        Token::BooleanOr,
+        Token::QuestionMark,
+        Token::Colon,
+        Token::Comma,
+    ] {
+        expected.extend([tok, Token::Newline, Token::Newline]);
+    }
+    expected.push(Token::ClosedBrace);
+    assert_eq!(lex(&str, false, false), expected);
 }
 
 #[test]
@@ -88,6 +89,25 @@ fn lexer_test_newlines_posix() {
 }
 
 #[test]
+fn lexer_test_posix_ternary_parts_end_the_line() {
+    // POSIX allows no newline after `?` or `:`, also behind a comment.
+    for src in [
+        &b"a ?\n b : c"[..],
+        b"a ? # c\n b : c",
+        b"a ? b :\n c",
+        b"a ? b : \t\n c",
+    ] {
+        assert!(
+            Token::lex(src, true, false).any(|t| t.is_err()),
+            "{}",
+            String::from_utf8_lossy(src)
+        );
+    }
+    assert!(Token::lex(b"a ? \\\n b : c", true, false).all(|t| t.is_ok()));
+    assert!(Token::lex(b"a ? b : c\n", true, false).all(|t| t.is_ok()));
+}
+
+#[test]
 fn lexer_test_collapsible_delimiters() {
     let str = b";\\\n;\n\n\n\n;;\n\\\n\n";
     assert_eq!(
@@ -99,21 +119,23 @@ fn lexer_test_collapsible_delimiters() {
             Token::Semicolon,
             Token::Semicolon,
             Token::Newline,
+            Token::Newline,
         ]
     );
 }
 
 #[test]
-fn lexer_test_comment_lines_join_newlines() {
-    // Comment-only and blank lines after a newline are part of one token, and
-    // a token that skips newlines also skips comment lines.
+fn lexer_test_comment_lines_are_skipped() {
+    // A comment alone on its line is skipped with its newline, so it adds no
+    // newline token; a comment after code leaves the newline in place.
     assert_eq!(
-        lex(b"a\n  # one\n\n# two\nb", false, false),
+        lex(b"a\n  # one\n# two\nb", false, false),
         [ident("a"), Token::Newline, ident("b")]
     );
+    assert_eq!(lex(b"# first\na", false, false), [ident("a")]);
     assert_eq!(
         lex(b"{\n# one\n  # two\nb", false, false),
-        [Token::OpenBrace, ident("b")]
+        [Token::OpenBrace, Token::Newline, ident("b")]
     );
     assert_eq!(
         lex(b"a # trailing\nb", false, false),

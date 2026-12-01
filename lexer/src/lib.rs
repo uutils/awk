@@ -13,9 +13,9 @@ use core::str;
 use std::{borrow::Cow, ops::Range, range::Range as NewRange, slice::SliceIndex};
 
 pub use locale_encoding::LocaleEncoding;
-use logos::Logos;
 pub use logos::SpannedIter;
-use memchr::memchr3;
+use logos::{Logos, Skip};
+use memchr::{memchr, memchr3};
 use thiserror::Error;
 
 pub use blob::{BlobId, IdentId, StaticInterner};
@@ -26,15 +26,10 @@ pub type Result<T, E = LexingError> = std::result::Result<T, E>;
 #[derive(Logos, Debug, PartialEq)]
 #[logos(utf8 = false)]
 #[logos(skip(r"(?&ignore)"))]
-// `[^\n]*` stops at the end of the line, not of the input.
-#[logos(skip(r"(?&comment)", allow_greedy = true))]
+#[logos(skip("#", skip_comment))]
 #[logos(extras = Extra)]
 #[logos(subpattern identifier = r"[a-zA-Z_][a-zA-Z0-9_]*")]
 #[logos(subpattern ignore = r"(?:[ \t\r]|(\\\r?\n))+")]
-// A comment runs to the end of the line, and may hold bytes that are not
-// UTF-8.
-#[logos(subpattern comment = r"#(?-u:[^\n])*")]
-#[logos(subpattern ignore_with_nl = r"(?:(?&ignore)|\n|(?&comment))*")]
 #[logos(subpattern order = r"([eE][+-]?\d+)")]
 #[logos(error(LexingError, callback = |lex| LexingError::unexpected(lex)))]
 pub enum Token {
@@ -67,7 +62,7 @@ pub enum Token {
     ConcurrentDirective,
     #[token("if", accept_expression)]
     If,
-    #[regex(r"else(?&ignore_with_nl)", accept_expression)]
+    #[token("else", accept_expression)]
     Else,
     #[token("switch", accept_expression)]
     Switch,
@@ -75,7 +70,7 @@ pub enum Token {
     Case,
     #[token("default", accept_expression)]
     Default,
-    #[regex(r"do(?&ignore_with_nl)", accept_expression)]
+    #[token("do", accept_expression)]
     Do,
     #[token("while", accept_expression)]
     While,
@@ -280,9 +275,9 @@ pub enum Token {
     GreaterThan,
     #[token(">=", accept_expression)]
     GreaterOrEqualThan,
-    #[regex(r"&&(?&ignore_with_nl)", accept_expression)]
+    #[token("&&", accept_expression)]
     BooleanAnd,
-    #[regex(r"\|\|(?&ignore_with_nl)", accept_expression)]
+    #[token("||", accept_expression)]
     BooleanOr,
     #[token("!", accept_expression)]
     Negation,
@@ -296,13 +291,11 @@ pub enum Token {
     DoublePipe,
     #[token(">>", accept_expression)]
     AppendPipe,
-    #[regex(r"\?(?&ignore)?", accept_expression, priority = 11)]
-    #[regex(r"\?(?&ignore_with_nl)", parse_non_posix_operator, priority = 10)]
+    #[token("?", parse_ternary_part)]
     QuestionMark,
-    #[regex(":(?&ignore)?", accept_expression, priority = 11)]
-    #[regex(r":(?&ignore_with_nl)", parse_non_posix_operator, priority = 10)]
+    #[token(":", parse_ternary_part)]
     Colon,
-    #[regex(r"\{(?&ignore_with_nl)", accept_expression)]
+    #[token("{", accept_expression)]
     OpenBrace,
     #[token("}", accept_expression)]
     ClosedBrace,
@@ -314,12 +307,11 @@ pub enum Token {
     OpenBracket,
     #[token("]", accept_operator)]
     ClosedBracket,
-    #[regex(r",(?&ignore_with_nl)", accept_expression)]
+    #[token(",", accept_expression)]
     Comma,
     #[token("$", accept_expression)]
     Record,
-    // Blank and comment-only lines after a newline belong to the same token.
-    #[regex(r"\n(?:(?&ignore)|\n|(?&comment))*", accept_expression)]
+    #[regex(r"\n+", accept_expression)]
     Newline,
     #[regex(";", accept_expression)]
     Semicolon,
@@ -403,6 +395,44 @@ impl LexingError {
     fn non_uu(lex: &mut Lexer) -> Self {
         Self::UnavailableOnGnu(lex.span().into(), Self::to_utf8(lex))
     }
+}
+
+/// Skips a comment. A comment alone on its line also takes its newline, so
+/// that comment-only lines are ignored wherever newlines are significant.
+fn skip_comment(lex: &mut Lexer) -> Skip {
+    let prev = &lex.source()[..lex.span().start];
+    let is_line_comment = prev
+        .iter()
+        .rfind(|b| !matches!(b, b' ' | b'\t' | b'\r'))
+        .is_none_or(|&b| b == b'\n');
+
+    lex.bump(memchr(b'\n', lex.remainder()).unwrap_or(lex.remainder().len()));
+    if is_line_comment && let [b'\n', ..] = lex.remainder() {
+        lex.bump(1);
+    }
+
+    logos::skip(lex)
+}
+
+/// `?` and `:` of a conditional expression. POSIX does not allow a newline
+/// after them.
+fn parse_ternary_part(lex: &mut Lexer) -> Result<()> {
+    if lex.extras.posix_strict {
+        let mut rest = lex.remainder();
+        loop {
+            rest = match rest {
+                [b' ' | b'\t' | b'\r', tail @ ..]
+                | [b'\\', b'\n', tail @ ..]
+                | [b'\\', b'\r', b'\n', tail @ ..] => tail,
+                _ => break,
+            };
+        }
+        if let [b'\n' | b'#', ..] = rest {
+            return Err(LexingError::non_posix(lex));
+        }
+    }
+    accept_expression(lex);
+    Ok(())
 }
 
 fn parse_string(lex: &mut Lexer) -> Result<BlobId> {
