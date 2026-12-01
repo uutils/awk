@@ -13,9 +13,9 @@ use core::str;
 use std::{borrow::Cow, ops::Range, range::Range as NewRange, slice::SliceIndex};
 
 pub use locale_encoding::LocaleEncoding;
+use logos::Logos;
 pub use logos::SpannedIter;
-use logos::{Logos, Skip};
-use memchr::{memchr, memchr3};
+use memchr::memchr3;
 use thiserror::Error;
 
 pub use blob::{BlobId, IdentId, StaticInterner};
@@ -26,11 +26,14 @@ pub type Result<T, E = LexingError> = std::result::Result<T, E>;
 #[derive(Logos, Debug, PartialEq)]
 #[logos(utf8 = false)]
 #[logos(skip(r"(?&ignore)"))]
-#[logos(skip("#", skip_line))]
+// `[^\n]*` stops at the end of the line, not of the input.
+#[logos(skip(r"(?&comment)", allow_greedy = true))]
 #[logos(extras = Extra)]
 #[logos(subpattern identifier = r"[a-zA-Z_][a-zA-Z0-9_]*")]
 #[logos(subpattern ignore = r"(?:[ \t\r]|(\\\r?\n))+")]
-#[logos(subpattern comment = r"#[^\n]*")]
+// A comment runs to the end of the line, and may hold bytes that are not
+// UTF-8.
+#[logos(subpattern comment = r"#(?-u:[^\n])*")]
 #[logos(subpattern ignore_with_nl = r"(?:(?&ignore)|\n|(?&comment))*")]
 #[logos(subpattern order = r"([eE][+-]?\d+)")]
 #[logos(error(LexingError, callback = |lex| LexingError::unexpected(lex)))]
@@ -400,11 +403,6 @@ impl LexingError {
     fn non_uu(lex: &mut Lexer) -> Self {
         Self::UnavailableOnGnu(lex.span().into(), Self::to_utf8(lex))
     }
-}
-
-fn skip_line(lex: &mut Lexer) -> Skip {
-    lex.bump(memchr(b'\n', lex.remainder()).unwrap_or(lex.remainder().len()));
-    logos::skip(lex)
 }
 
 fn parse_string(lex: &mut Lexer) -> Result<BlobId> {
