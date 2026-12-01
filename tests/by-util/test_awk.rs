@@ -111,6 +111,23 @@ fn comment_lines_between_rules() {
 }
 
 #[test]
+fn newlines_after_tokens_that_continue_a_statement() {
+    // `?`, `:`, `||`, `&&`, `,`, `else` and `{` may end a line.
+    ucmd()
+        .arg("BEGIN {\n x = 1 ?\n 2 :\n 3\n if (x ||\n 0 &&\n 1)\n  print x,\n  \"y\"\n else\n  print \"no\"\n}\n")
+        .succeeds()
+        .stdout_only("2 y\n");
+}
+
+#[test]
+fn comment_line_between_blank_lines_after_if_condition() {
+    ucmd()
+        .arg("BEGIN { if (1)\n\n # c\n\n print \"a\"\n}")
+        .succeeds()
+        .stdout_only("a\n");
+}
+
+#[test]
 fn hash_in_string_is_not_a_comment() {
     ucmd()
         .arg("BEGIN { print \"#not a comment\" } # comment\n")
