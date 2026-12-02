@@ -497,6 +497,38 @@ fn parse_content<const REGEX: bool, const DELIMITER: char>(lex: &mut Lexer) -> R
     }
 }
 
+/// Decodes the escape sequences in `bytes` as in a string literal, for values
+/// given on the command line such as `-F '\t'`. A trailing lone backslash is
+/// kept as is.
+pub fn unescape(bytes: &[u8], posix_strict: bool) -> Vec<u8> {
+    let encoding = LocaleEncoding::detect();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut start = 0;
+    // Most values are a single escape such as `\t`.
+    if bytes.first() == Some(&b'\\') {
+        match parse_escape::<false>(bytes, &mut out, posix_strict, encoding) {
+            Ok(consumed) if consumed == bytes.len() => return out,
+            Ok(consumed) => start = consumed,
+            Err(_) => {
+                out.push(b'\\');
+                start = 1;
+            }
+        }
+    }
+    while let Some(rel_i) = memchr(b'\\', &bytes[start..]) {
+        let i = start + rel_i;
+        out.extend_from_slice(&bytes[start..i]);
+        if let Ok(consumed) = parse_escape::<false>(&bytes[i..], &mut out, posix_strict, encoding) {
+            start = i + consumed;
+        } else {
+            out.push(b'\\');
+            start = i + 1;
+        }
+    }
+    out.extend_from_slice(&bytes[start..]);
+    out
+}
+
 /// And you might ask, why do we do this, _especially_ on regexes, where our
 /// engine probably would support this? Conformance, unsurprisingly. This is
 /// tricky to get right; GNU is very specific about this behavior and their

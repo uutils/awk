@@ -537,6 +537,13 @@ impl<'a> Interpreter<'a> {
         self.record.nf(&mut self.symbols, self.mode).unwrap()
     }
 
+    /// Sets FS before any rule runs, as `-F` does.
+    pub fn set_field_separator(&mut self, fs: &[u8]) {
+        let val = Value::new_string(fs.into());
+        self.record.enable_fs_splitting(&val, self.mode);
+        *self.symbols.get_btin_mut(BuiltInVar::Fs) = val;
+    }
+
     /// Writes and triggers side-effects of built-in variables on write.
     pub fn sync_btin_write(
         &mut self,

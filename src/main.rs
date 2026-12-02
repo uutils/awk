@@ -119,7 +119,12 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
     } else {
         ExecMode::Uu
     };
-    let intrp = Interpreter::new(mode, cg, metadata);
+    let mut intrp = Interpreter::new(mode, cg, metadata);
+    // `-F sepstring` is the same as `-v FS=sepstring`, so escapes such as
+    // `\t` are decoded as in a string literal.
+    if let Some(fs) = &args.field_separator {
+        intrp.set_field_separator(&lexer::unescape(fs.as_encoded_bytes(), args.posix));
+    }
     let res = AwkRt::new(intrp, bc, &args.read_queue, diagnostics).main_event_loop();
 
     if let Err(err) = res {
