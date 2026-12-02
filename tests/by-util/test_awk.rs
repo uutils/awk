@@ -31,6 +31,64 @@ fn bare_exit_in_end_keeps_status() {
 }
 
 #[test]
+fn field_separator_option() {
+    for (fs, input, expected) in [
+        (":", "a:b:c\n", "b\n"),
+        (",", "a,b\n", "b\n"),
+        ("|", "a|b\n", "b\n"),
+        (".", "a.b\n", "b\n"),
+        ("\\t", "a b\tc\n", "c\n"),
+        ("[0-9]", "a1b2c\n", "b\n"),
+    ] {
+        ucmd()
+            .args(&["-F", fs, "{ print $2 }"])
+            .pipe_in(input)
+            .succeeds()
+            .stdout_only(expected);
+    }
+    // Attached to the option, and overridden by an assignment in BEGIN.
+    ucmd()
+        .args(&["-F:", "{ print $2 }"])
+        .pipe_in("a:b\n")
+        .succeeds()
+        .stdout_only("b\n");
+    ucmd()
+        .args(&["-F:", "BEGIN { FS = \",\" } { print $2 }"])
+        .pipe_in("a:b,c\n")
+        .succeeds()
+        .stdout_only("c\n");
+    ucmd()
+        .args(&["-F:", "BEGIN { print FS }"])
+        .succeeds()
+        .stdout_only(":\n");
+    // A lone backslash is kept as is and splits on backslashes.
+    ucmd()
+        .args(&["-F", "\\", "{ print NF \":\" $2 }"])
+        .pipe_in("a\\b c\n")
+        .succeeds()
+        .stdout_only("2:b c\n");
+    // An empty FS gives one field per character, but the whole record is one
+    // field with --posix, as in gawk.
+    ucmd()
+        .args(&["-F", "", "{ print NF \":\" $2 }"])
+        .pipe_in("abc\n")
+        .succeeds()
+        .stdout_only("3:b\n");
+    ucmd()
+        .args(&["--posix", "-F", "", "{ print NF \":\" $2 }"])
+        .pipe_in("abc\n")
+        .succeeds()
+        .stdout_only("1:\n");
+    // gawk decodes `\x` escapes with --traditional too, only --posix
+    // keeps them literal.
+    ucmd()
+        .args(&["--traditional", "-F", "\\x41", "{ print $2 }"])
+        .pipe_in("xAy\n")
+        .succeeds()
+        .stdout_only("y\n");
+}
+
+#[test]
 fn else_on_next_line() {
     for program in [
         "BEGIN { if (0) {\n  print \"a\"\n}\nelse {\n  print \"b\"\n} }",
