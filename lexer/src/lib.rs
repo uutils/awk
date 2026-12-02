@@ -460,13 +460,51 @@ fn parse_regex_or_op(lex: &mut Lexer) -> Result<Token> {
 
 fn parse_content<const REGEX: bool, const DELIMITER: char>(lex: &mut Lexer) -> Result<BlobId> {
     let rest = lex.remainder();
+    // `start` is the first byte not yet copied to `out`, `pos` is where to
+    // look for the next byte of interest.
     let mut start = 0;
+    let mut pos = 0;
+    // In a regex, a delimiter inside a bracket expression such as `[/]` is an
+    // ordinary character.
+    let mut in_bracket = false;
     let mut out = Cow::<'_, [u8]>::Borrowed(&[]);
 
-    while let Some(rel_i) = memchr3(b'\n', b'\\', DELIMITER as u8, &rest[start..]) {
-        let i = start + rel_i;
+    while let Some(rel_i) = if REGEX {
+        rest[pos..]
+            .iter()
+            .position(|&b| matches!(b, b'\n' | b'\\' | b'[' | b']') || b == DELIMITER as u8)
+    } else {
+        memchr3(b'\n', b'\\', DELIMITER as u8, &rest[pos..])
+    } {
+        let i = pos + rel_i;
+        pos = i + 1;
 
         match rest[i] {
+            b'[' if REGEX => {
+                if in_bracket {
+                    // A character class such as `[:alpha:]`. Like gawk, only
+                    // `[:` nests; `[.` and `[=` do not. The class ends on the
+                    // same line: a newline ends the regex first.
+                    if rest.get(i + 1) == Some(&b':')
+                        && let Some(end) = rest[i + 2..]
+                            .split(|&b| b == b'\n')
+                            .next()
+                            .and_then(|line| line.windows(2).position(|w| w == b":]"))
+                    {
+                        pos = i + 2 + end + 2;
+                    }
+                } else {
+                    in_bracket = true;
+                    // A `]` right after `[` or `[^` is part of the list.
+                    match rest.get(pos..) {
+                        Some([b'^', b']', ..]) => pos += 2,
+                        Some([b']', ..]) => pos += 1,
+                        _ => {}
+                    }
+                }
+            }
+            b']' if REGEX => in_bracket = false,
+            d if d == DELIMITER as u8 && in_bracket => {}
             d if d == DELIMITER as u8 => {
                 // push remaining segment
                 lex.bump(i + 1);
@@ -486,6 +524,7 @@ fn parse_content<const REGEX: bool, const DELIMITER: char>(lex: &mut Lexer) -> R
                     lex.extras.encoding,
                 )?;
                 start = i + consumed;
+                pos = start;
             }
             _ => break,
         }
