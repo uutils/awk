@@ -194,6 +194,47 @@ fn hash_in_string_is_not_a_comment() {
 }
 
 #[test]
+fn do_while_single_statement_body() {
+    ucmd()
+        .arg("BEGIN { i = 0; do i++; while (i < 3); print i }")
+        .succeeds()
+        .stdout_only("3\n");
+}
+
+#[test]
+fn do_while_newline_before_while() {
+    ucmd()
+        .arg("BEGIN {\n    do {\n        i++\n    }\n    while (i < 3)\n    print i\n}\n")
+        .succeeds()
+        .stdout_only("3\n");
+}
+
+#[test]
+fn do_while_single_statement_on_own_line() {
+    ucmd()
+        .arg("BEGIN {\n    do\n        i++\n    while (i < 3)\n    print i\n}\n")
+        .succeeds()
+        .stdout_only("3\n");
+}
+
+#[test]
+fn do_while_body_runs_once() {
+    ucmd()
+        .arg("BEGIN { do print \"once\"; while (0) }")
+        .succeeds()
+        .stdout_only("once\n");
+}
+
+// Like gawk, a body that is not ended by `;` or a newline is a syntax error.
+#[test]
+fn do_while_unterminated_body_fails() {
+    ucmd()
+        .arg("BEGIN { do i++ while (i < 3); print i }")
+        .fails()
+        .no_stdout();
+}
+
+#[test]
 fn crlf_program() {
     ucmd()
         .arg("BEGIN {\r\n  print \"crlf\"\r\n}\r\n")
