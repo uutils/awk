@@ -89,6 +89,48 @@ fn field_separator_option() {
 }
 
 #[test]
+fn slash_in_regex_bracket() {
+    for (program, expected) in [
+        (r#"BEGIN { print ("a/b" ~ /^a[/]b$/) }"#, "1\n"),
+        (r#"BEGIN { print ("a/b" ~ /^a[^/]b$/) }"#, "0\n"),
+        (r#"BEGIN { print ("a]/b" ~ /^a[]/]+b$/) }"#, "1\n"),
+        (r#"BEGIN { print ("a/b" ~ /^a[[:alpha:]/]b$/) }"#, "1\n"),
+        (r#"BEGIN { print ("a/b" ~ /^a[\/]b$/) }"#, "1\n"),
+        (r#"BEGIN { print ("a/b" ~ /^a\/b$/) }"#, "1\n"),
+    ] {
+        ucmd().arg(program).succeeds().stdout_only(expected);
+    }
+    ucmd()
+        .arg("$0 ~ /[/]/")
+        .pipe_in("usr/share\nusr\n")
+        .succeeds()
+        .stdout_only("usr/share\n");
+    // The `/` inside an unclosed `[` does not end the regex either, so these
+    // are unterminated, as gawk reports them.
+    for program in [
+        r#"BEGIN { if ("q" ~ /[q/) print 1 }"#,
+        r#"BEGIN { print "q" !~ /[q/ }"#,
+    ] {
+        ucmd()
+            .arg(program)
+            .fails_with_code(1)
+            .no_stdout()
+            .stderr_contains("Unterminated regex");
+    }
+}
+
+#[test]
+fn regex_class_name_ends_at_newline() {
+    // The `:]` on the second line does not close the `[:` of `/[[:x/`: the
+    // newline ends the regex first, and gawk reports it as unterminated.
+    ucmd()
+        .arg("/[[:x/ { print 1 }\n/:]]/ { print 2 }")
+        .fails_with_code(1)
+        .no_stdout()
+        .stderr_contains("Unterminated regex");
+}
+
+#[test]
 fn else_on_next_line() {
     for program in [
         "BEGIN { if (0) {\n  print \"a\"\n}\nelse {\n  print \"b\"\n} }",
@@ -1738,8 +1780,6 @@ fn invalid_regex_literal_is_fatal() {
     // (program, input, stderr)
     let cases = [
         (r#"BEGIN { print "a" ~ /(/ }"#, "", "unbalanced ("),
-        (r#"BEGIN { if ("q" ~ /[q/) print 1 }"#, "", "unbalanced ["),
-        (r#"BEGIN { print "q" !~ /[q/ }"#, "", "unbalanced ["),
         ("/(/ { print }", "a\n", "unbalanced ("),
     ];
     for (program, input, stderr) in cases {
