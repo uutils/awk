@@ -133,21 +133,9 @@ impl<'a> Lexer<'a> {
         next.transpose()
     }
 
-    /// Newlines are ignored after a newline and after the tokens that may end
-    /// a line in the middle of a statement: `else`, `do`, `&&`, `||`, `{`,
-    /// `,`, `?` and `:`.
     fn skip_newlines_after(&mut self, token: Option<&LexItem<'a>>) {
-        if let Some(Ok(
-            Token::Newline
-            | Token::Else
-            | Token::Do
-            | Token::BooleanAnd
-            | Token::BooleanOr
-            | Token::OpenBrace
-            | Token::Comma
-            | Token::QuestionMark
-            | Token::Colon,
-        )) = token
+        if let Some(Ok(tok)) = token
+            && tok.skips_newlines_after()
         {
             while self
                 .inner
@@ -247,6 +235,7 @@ pub trait TokenExt {
     fn maps_to_special_pat(&self) -> Option<SpecialPattern>;
     fn is_stmnt_end(&self) -> bool;
     fn is_stmnt_or_block_end(&self) -> bool;
+    fn skips_newlines_after(&self) -> bool;
 }
 
 impl TokenExt for Token {
@@ -381,6 +370,23 @@ impl TokenExt for Token {
     }
     fn is_stmnt_or_block_end(&self) -> bool {
         self.is_stmnt_end() || self == &Self::ClosedBrace
+    }
+
+    /// Newlines are ignored after a newline and after the tokens that may end
+    /// a line in the middle of a statement.
+    fn skips_newlines_after(&self) -> bool {
+        matches!(
+            self,
+            Self::Newline
+                | Self::Else
+                | Self::Do
+                | Self::BooleanAnd
+                | Self::BooleanOr
+                | Self::OpenBrace
+                | Self::Comma
+                | Self::QuestionMark
+                | Self::Colon
+        )
     }
 }
 
