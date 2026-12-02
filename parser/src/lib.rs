@@ -443,7 +443,11 @@ impl<'a> Parser<'a> {
                     Statement::While { condition, then_body, metadata }
                 }
                 Token::Do => {
-                    let then_body = self.with_loop_context(|this| this.parse_body(lex))?;
+                    // POSIX: `do` takes a single statement or a braced body,
+                    // and newlines may come between the body and `while`.
+                    let (then_body, _) =
+                        self.with_loop_context(|this| this.parse_statement_body(lex))?;
+                    while lex.consume(&Token::Newline) {}
                     lex.expect(&Token::While, ParsingError::MissingWhileAfterDo)?;
                     let condition = self.parse_parenthesized_expr(lex)?;
                     let metadata = self.gen_metadata(lex.span().since(start));
