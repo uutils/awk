@@ -464,9 +464,9 @@ fn argv_leaves_out_options_and_the_program_text() {
 fn argv_starts_after_options_with_attached_values() {
     for option in ["-F:", "--field-separator=:", "-bF:"] {
         ucmd()
-            .args(&[option, "BEGIN { print ARGC, ARGV[1] }", "x"])
+            .args(&[option, "BEGIN { print ARGC, ARGV[1], FS }", "x"])
             .succeeds()
-            .stdout_only("2 x\n");
+            .stdout_only("2 x :\n");
     }
 }
 
