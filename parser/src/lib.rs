@@ -334,7 +334,7 @@ impl<'a> Parser<'a> {
                     // so the newlines can be skipped whether an `else` follows
                     // or not.
                     if then_terminated {
-                        while lex.consume(&Token::Newline) {}
+                        lex.consume(&Token::Newline);
                     }
                     let (else_body, terminated) = if lex.consume(&Token::Else) {
                         let (body, terminated) = self.parse_statement_body(lex)?;
@@ -447,7 +447,7 @@ impl<'a> Parser<'a> {
                     // and newlines may come between the body and `while`.
                     let (then_body, _) =
                         self.with_loop_context(|this| this.parse_statement_body(lex))?;
-                    while lex.consume(&Token::Newline) {}
+                    lex.consume(&Token::Newline);
                     lex.expect(&Token::While, ParsingError::MissingWhileAfterDo)?;
                     let condition = self.parse_parenthesized_expr(lex)?;
                     let metadata = self.gen_metadata(lex.span().since(start));

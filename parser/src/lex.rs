@@ -137,11 +137,7 @@ impl<'a> Lexer<'a> {
         if let Some(Ok(tok)) = token
             && tok.skips_newlines_after()
         {
-            while self
-                .inner
-                .next_if(|(tok, _)| matches!(tok, Ok(Token::Newline)))
-                .is_some()
-            {}
+            while self.consume(&Token::Newline) {}
         }
     }
 
