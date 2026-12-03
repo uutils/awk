@@ -23,7 +23,7 @@ pub use blob::{BlobId, IdentId, StaticInterner};
 pub type Lexer<'a> = logos::Lexer<'a, Token>;
 pub type Result<T, E = LexingError> = std::result::Result<T, E>;
 
-#[derive(Logos, Debug, PartialEq)]
+#[derive(Logos, Clone, Copy, Debug, PartialEq)]
 #[logos(utf8 = false)]
 #[logos(skip(r"(?&ignore)"))]
 #[logos(skip("#", skip_comment))]

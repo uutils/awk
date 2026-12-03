@@ -118,8 +118,8 @@ impl<'a> Parser<'a> {
         //     * Expects brackets afterwards (body) or a newline (default).
         //   * Action (Statement)
         //     * Expects a newline afterwards.
-        while let Some(tok) = lex.peek() {
-            if tok.as_ref().is_ok_and(Token::is_pattern_start) {
+        while lex.peek().is_some() {
+            if lex.peek_with(Token::is_pattern_start) {
                 match self.parse_pattern(lex)? {
                     Left(rule_pattern) => {
                         let body = lex.peek_is(&Token::OpenBrace).then(|| self.parse_body(lex));

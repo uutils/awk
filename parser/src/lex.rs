@@ -35,8 +35,8 @@ impl<'a> Lexer<'a> {
         self.inner.peek().map(|(tok, _)| tok)
     }
 
-    pub fn peek_with(&mut self, f: impl FnOnce(&Token) -> bool) -> bool {
-        self.peek().is_some_and(|r| r.as_ref().is_ok_and(f))
+    pub fn peek_with(&mut self, f: impl FnOnce(Token) -> bool) -> bool {
+        matches!(self.peek(), Some(&Ok(tok)) if f(tok))
     }
 
     pub fn peek_is(&mut self, b: &Token) -> bool {
@@ -59,11 +59,11 @@ impl<'a> Lexer<'a> {
 
     pub fn expect_with(
         &mut self,
-        expected: impl FnOnce(&Token) -> bool,
+        expected: impl FnOnce(Token) -> bool,
         err: impl FnOnce(Span) -> ParsingError,
     ) -> Result<Token> {
         match self.next() {
-            Some(Ok(tok)) if expected(&tok) => Ok(tok),
+            Some(Ok(tok)) if expected(tok) => Ok(tok),
             Some(Ok(_)) => Err(err(self.span())),
             Some(err @ Err(_)) => err.map_err(Into::into),
             None => Err(ParsingError::LexingError(LexingError::UnexpectedEof)),
@@ -115,8 +115,8 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    pub fn consume_with(&mut self, f: impl FnOnce(&Token) -> bool) -> bool {
-        if let Some(Ok(next)) = self.peek()
+    pub fn consume_with(&mut self, f: impl FnOnce(Token) -> bool) -> bool {
+        if let Some(&Ok(next)) = self.peek()
             && f(next)
         {
             self.next();
@@ -218,24 +218,24 @@ impl Iterator for Lexer<'_> {
     }
 }
 
-pub trait TokenExt {
-    fn is_prefix_op(&self) -> bool;
-    fn is_atom(&self) -> bool;
-    fn is_expr_start(&self) -> bool;
-    fn is_ident_place(&self) -> bool;
-    fn is_place(&self) -> bool;
-    fn is_pattern_start(&self) -> bool;
-    fn maps_to_command(&self) -> Option<Command>;
-    fn maps_to_builtin(&self) -> Option<BuiltinFunction>;
-    fn maps_to_placing_call(&self) -> Option<PlacingFunction>;
-    fn maps_to_special_pat(&self) -> Option<SpecialPattern>;
-    fn is_stmnt_end(&self) -> bool;
-    fn is_stmnt_or_block_end(&self) -> bool;
-    fn skips_newlines_after(&self) -> bool;
+pub trait TokenExt: Copy {
+    fn is_prefix_op(self) -> bool;
+    fn is_atom(self) -> bool;
+    fn is_expr_start(self) -> bool;
+    fn is_ident_place(self) -> bool;
+    fn is_place(self) -> bool;
+    fn is_pattern_start(self) -> bool;
+    fn maps_to_command(self) -> Option<Command>;
+    fn maps_to_builtin(self) -> Option<BuiltinFunction>;
+    fn maps_to_placing_call(self) -> Option<PlacingFunction>;
+    fn maps_to_special_pat(self) -> Option<SpecialPattern>;
+    fn is_stmnt_end(self) -> bool;
+    fn is_stmnt_or_block_end(self) -> bool;
+    fn skips_newlines_after(self) -> bool;
 }
 
 impl TokenExt for Token {
-    fn is_prefix_op(&self) -> bool {
+    fn is_prefix_op(self) -> bool {
         matches!(
             self,
             Self::Increment
@@ -246,13 +246,13 @@ impl TokenExt for Token {
                 | Self::Plus
         )
     }
-    fn is_atom(&self) -> bool {
+    fn is_atom(self) -> bool {
         matches!(
             self,
             Self::Number(_) | Self::Integer(_) | Self::String(_) | Self::Regex(_)
-        ) || self.is_place() && self != &Self::Record
+        ) || self.is_place() && self != Self::Record
     }
-    fn is_expr_start(&self) -> bool {
+    fn is_expr_start(self) -> bool {
         self.is_atom()
             || self.is_prefix_op()
             || self.maps_to_builtin().is_some()
@@ -261,7 +261,7 @@ impl TokenExt for Token {
                 Self::IndirectCall(_) | Self::Getline | Self::OpenParent
             )
     }
-    fn is_ident_place(&self) -> bool {
+    fn is_ident_place(self) -> bool {
         matches!(
             self,
             Self::Identifier(_)
@@ -288,13 +288,13 @@ impl TokenExt for Token {
                 | Self::FunctabVariable
         )
     }
-    fn is_place(&self) -> bool {
+    fn is_place(self) -> bool {
         matches!(self, Self::Record) || self.is_ident_place()
     }
-    fn is_pattern_start(&self) -> bool {
+    fn is_pattern_start(self) -> bool {
         self.is_expr_start() || self.maps_to_special_pat().is_some()
     }
-    fn maps_to_command(&self) -> Option<Command> {
+    fn maps_to_command(self) -> Option<Command> {
         match self {
             Self::Print => Some(Command::Print),
             Self::Printf => Some(Command::Printf),
@@ -302,7 +302,7 @@ impl TokenExt for Token {
         }
     }
 
-    fn maps_to_builtin(&self) -> Option<BuiltinFunction> {
+    fn maps_to_builtin(self) -> Option<BuiltinFunction> {
         match self {
             Self::Length => Some(BuiltinFunction::Length),
             Self::Substr => Some(BuiltinFunction::Substr),
@@ -345,14 +345,14 @@ impl TokenExt for Token {
             _ => None,
         }
     }
-    fn maps_to_placing_call(&self) -> Option<PlacingFunction> {
+    fn maps_to_placing_call(self) -> Option<PlacingFunction> {
         match self {
             Self::Sub => Some(PlacingFunction::Sub),
             Self::Gensub => Some(PlacingFunction::Gsub),
             _ => None,
         }
     }
-    fn maps_to_special_pat(&self) -> Option<SpecialPattern> {
+    fn maps_to_special_pat(self) -> Option<SpecialPattern> {
         match self {
             Self::BeginPattern => Some(SpecialPattern::Begin),
             Self::EndPattern => Some(SpecialPattern::End),
@@ -361,16 +361,16 @@ impl TokenExt for Token {
             _ => None,
         }
     }
-    fn is_stmnt_end(&self) -> bool {
+    fn is_stmnt_end(self) -> bool {
         matches!(self, Self::Newline | Self::Semicolon)
     }
-    fn is_stmnt_or_block_end(&self) -> bool {
-        self.is_stmnt_end() || self == &Self::ClosedBrace
+    fn is_stmnt_or_block_end(self) -> bool {
+        self.is_stmnt_end() || self == Self::ClosedBrace
     }
 
     /// Newlines are ignored after a newline and after the tokens that may end
     /// a line in the middle of a statement.
-    fn skips_newlines_after(&self) -> bool {
+    fn skips_newlines_after(self) -> bool {
         matches!(
             self,
             Self::Newline
