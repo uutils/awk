@@ -40,8 +40,8 @@ macro_rules! test_parser {
             $(end:        $end:expr,)?
             $(begin_file: $begin_file:expr,)?
             $(end_file:   $end_file:expr,)?
-            $(rules:      $rules:expr,)?
-            $(concurrent: $concurrent:expr,)?
+            $(rules:      $rules:tt,)?
+            $(concurrent: $concurrent:tt,)?
             $(functions:  $functions:expr,)?
         }
     ) => {
@@ -66,8 +66,8 @@ macro_rules! test_parser {
             $(begin      = &$begin;)?
             $(begin_file = &$begin_file;)?
             $(end_file   = &$end_file;)?
-            $(rules      = &$rules;)?
-            $(concurrent = &$concurrent;)?
+            $(rules      = test_parser!(@internal parse_mapping $rules);)?
+            $(concurrent = test_parser!(@internal parse_mapping $concurrent);)?
             $(functions  = &$functions;)?
 
             test_parser!(
@@ -128,6 +128,89 @@ macro_rules! test_parser {
         test_parser!(@internal $method $code; $lambda; $arg);
     };
     (@internal munch $method:ident $code:ident; $lambda:expr;) => {};
+    (@internal parse_mapping [$($map:tt)*]) => {
+        test_parser!(@internal mapping_munch [] $($map)*)
+    };
+    (@internal mapping_munch [$($acc:expr,)*]) => {
+        &[$($acc,)*]
+    };
+    (@internal mapping_munch [$($acc:expr,)*] $first:expr => None $(, $($tail:tt)*)?) => {
+        test_parser!(
+            @internal mapping_munch
+            [$($acc,)* (Some($first), None),]
+            $($($tail)*)?
+        )
+    };
+    (@internal mapping_munch [$($acc:expr,)*] $first:expr => $second:expr $(, $($tail:tt)*)?) => {
+        test_parser!(
+            @internal mapping_munch
+            [$($acc,)* (Some($first), Some($second)),]
+            $($($tail)*)?
+        )
+    };
+    (@internal mapping_munch [$($acc:expr,)*] $second:expr $(, $($tail:tt)*)?) => {
+        test_parser!(
+            @internal mapping_munch
+            [$($acc,)* (None, Some($second)),]
+            $($($tail)*)?
+        )
+    };
+}
+
+/// Given an S-expression input, formats it like the AST debug formatting.
+#[macro_export]
+macro_rules! s {
+    (@internal flush [$($items:expr,)*] [] [$new:expr] $($rest:tt)*) => {
+        $crate::s!(@internal munch [$($items,)* $new,] [] $($rest)*)
+    };
+    (@internal flush [$($items:expr,)*] [$($run:tt)+] [$new:expr] $($rest:tt)*) => {
+        $crate::s!(
+            @internal munch
+            [$($items,)* ::std::stringify!($($run)+), $new,]
+            []
+            $($rest)*
+        )
+    };
+    (@internal munch $items:tt [$($run:tt)*] ($($inner:tt)*) $($rest:tt)*) => {
+        $crate::s!(
+            @internal flush $items [$($run)*]
+            [::std::concat!("(", $crate::s!($($inner)*), ")")]
+            $($rest)*
+        )
+    };
+    (@internal munch $items:tt [$($run:tt)*] [$($inner:tt)*] $($rest:tt)*) => {
+        $crate::s!(
+            @internal flush $items [$($run)*]
+            [::std::concat!("[", $crate::s!($($inner)*), "]")]
+            $($rest)*
+        )
+    };
+    (@internal munch $items:tt [$($run:tt)*] {$($inner:tt)*} $($rest:tt)*) => {
+        $crate::s!(
+            @internal flush $items [$($run)*]
+            [::std::concat!("{", $crate::s!($($inner)*), "}")]
+            $($rest)*
+        )
+    };
+    (@internal munch $items:tt [$($run:tt)*] $tt:tt $($rest:tt)*) => {
+        $crate::s!(@internal munch $items [$($run)* $tt] $($rest)*)
+    };
+    (@internal munch [$($items:expr,)*] []) => {
+        $crate::s!(@internal join $($items,)*)
+    };
+    (@internal munch [$($items:expr,)*] [$($run:tt)+]) => {
+        $crate::s!(@internal join $($items,)* ::std::stringify!($($run)+),)
+    };
+
+    (@internal join) => { "" };
+    (@internal join $only:expr,) => { $only };
+    (@internal join $head:expr, $($tail:expr,)+) => {
+        ::std::concat!($head, " ", $crate::s!(@internal join $($tail,)+))
+    };
+
+    ($($tree:tt)*) => {
+        $crate::s!(@internal munch [] [] $($tree)*)
+    };
 }
 
 /// Canonical `Debug` fingerprint used to compare ASTs across round-trips.
