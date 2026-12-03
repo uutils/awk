@@ -39,7 +39,7 @@ pub enum Token {
     Integer(i32),
     #[regex(r"\d+(\.\d*)?(?&order)?", parse_float, priority = 8)]
     #[regex(r"\.\d+(?&order)?", parse_float)]
-    Number(f64),
+    Number(BlobId),
     #[token("\"", parse_string)]
     String(BlobId),
     #[token("BEGIN", accept_expression)]
@@ -679,11 +679,12 @@ fn parse_ident(lex: &mut Lexer, index: impl SliceIndex<[u8], Output = [u8]>) -> 
     StaticInterner::intern_ident(ident)
 }
 
-fn parse_float(lex: &mut Lexer) -> f64 {
+fn parse_float(lex: &mut Lexer) -> BlobId {
     accept_operator(lex);
     // SAFETY: The regex matching ensures it is ASCII.
     let ident = unsafe { str::from_utf8_unchecked(lex.slice()) };
-    ident.parse().unwrap_or(0.)
+    let float = ident.parse::<f64>().unwrap_or(0.).to_ne_bytes();
+    StaticInterner::intern(&float)
 }
 
 fn parse_num(lex: &mut Lexer) -> Token {

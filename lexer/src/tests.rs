@@ -29,6 +29,10 @@ fn blob(bytes: impl AsRef<[u8]>) -> BlobId {
     StaticInterner::intern(bytes.as_ref())
 }
 
+fn float(num: f64) -> Token {
+    Token::Number(StaticInterner::intern(&num.to_ne_bytes()))
+}
+
 fn string(bytes: impl AsRef<[u8]>) -> Token {
     Token::String(blob(bytes))
 }
@@ -203,22 +207,22 @@ fn lexer_test_nums() {
         &lex(str, false, false),
         &[
             Token::Integer(1),
-            Token::Number(20.),
-            Token::Number(0.),
-            Token::Number(0.3),
-            Token::Number(2e4),
+            float(20.),
+            float(0.),
+            float(0.3),
+            float(2e4),
             Token::Minus,
-            Token::Number(3e2),
-            Token::Number(5e1),
-            Token::Number(2.1e-3),
+            float(3e2),
+            float(5e1),
+            float(2.1e-3),
             Token::Minus,
-            Token::Number(2_147_483_649.),
+            float(2_147_483_649.),
             Token::Minus,
             Token::Integer(128),
             Token::Minus,
             Token::Integer(0),
             Token::Integer(127),
-            Token::Number(2_147_483_648.)
+            float(2_147_483_648.)
         ]
     );
 }
@@ -308,7 +312,7 @@ fn lexer_test_regex_ambiguity() {
         &[
             Token::Integer(1),
             Token::SlashAssign,
-            Token::Number(1.),
+            float(1.),
             ident("a"),
             Token::SlashAssign,
             Token::Integer(1),
@@ -508,13 +512,13 @@ fn lexer_test_slash_after_number_divides() {
     assert_eq!(
         &lex(b"1./2 .5/2 2e3/4", false, false),
         &[
-            Token::Number(1.),
+            float(1.),
             Token::Slash,
             Token::Integer(2),
-            Token::Number(0.5),
+            float(0.5),
             Token::Slash,
             Token::Integer(2),
-            Token::Number(2e3),
+            float(2e3),
             Token::Slash,
             Token::Integer(4),
         ]

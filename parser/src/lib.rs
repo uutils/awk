@@ -914,7 +914,9 @@ impl<'a> Parser<'a> {
 
     fn parse_atom(&self, lex: &mut Lexer<'a>, token: Token, typed_regex: bool) -> Result<Atom> {
         match token {
-            Token::Number(n) => Ok(Atom::Number(n)),
+            Token::Number(n) => Ok(Atom::Number(StaticInterner::resolve(n, |bytes| {
+                f64::from_ne_bytes(bytes.try_into().unwrap())
+            }))),
             Token::Integer(n) => Ok(Atom::Integer(n)),
             Token::String(s) => Ok(Atom::String(s)),
             Token::Regex(r) => Ok(Atom::Regex(r)),
