@@ -46,6 +46,9 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
     let (mut cg, metadata, diagnostics) = {
         let ast_arena = Bump::with_capacity(4000);
         let mut parser = Parser::new(&ast_arena, args.pretty_print.is_some());
+        // Match gawk: `--posix` / `--traditional` put the lexer in POSIX-strict
+        // mode (no gawk octal/hex constants, GNU-only keywords, `\x`/`\u`, …).
+        parser.set_posix_strict(args.posix || args.traditional);
         let ast = if args.program.0.is_empty() {
             let code = args.code.as_ref().unwrap();
             parser.parse(FileCache::Cli(0), code.as_encoded_bytes())
