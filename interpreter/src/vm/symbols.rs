@@ -162,6 +162,18 @@ impl<'a, T> RawSymbolTable<'a, T> {
             .get_index_of(&ident)
             .map(|ix| (UserNonLocal(ix.try_into().unwrap()), &mut self.0[ix]))
     }
+
+    #[inline(always)]
+    pub(super) fn contains(&self, ident: Identifier) -> bool {
+        self.0.contains_key(&ident)
+    }
+
+    #[inline(always)]
+    pub(super) fn get_id(&self, ident: Identifier) -> Option<UserNonLocal> {
+        self.0
+            .get_index_of(&ident)
+            .map(|ix| UserNonLocal(ix.try_into().unwrap()))
+    }
 }
 
 impl<'a> SymbolTable<'a> {
@@ -247,6 +259,18 @@ impl<'a> SymbolTable<'a> {
         );
     }
 
+    /// Reserve a function name before its body is lowered so variable uses can
+    /// detect the shared function/variable name space.
+    #[inline(always)]
+    pub fn reserve_user_fun(&mut self, name: Identifier) -> UserNonLocal {
+        self.functions.register(name, None)
+    }
+
+    #[inline(always)]
+    pub fn is_user_fun(&self, name: Identifier) -> bool {
+        self.functions.contains(name)
+    }
+
     #[inline(always)]
     pub fn register_user_fun(&mut self, name: Identifier, fun: Function) -> UserNonLocal {
         if let Some((nl, f)) = self.functions.lookup(name) {
@@ -260,6 +284,11 @@ impl<'a> SymbolTable<'a> {
     #[inline(always)]
     pub fn get_user_fun(&mut self, name: Identifier) -> UserNonLocal {
         self.functions.register(name, None)
+    }
+
+    #[inline(always)]
+    pub fn user_var_id(&self, name: Identifier) -> Option<UserNonLocal> {
+        self.user.get_id(name)
     }
 
     pub fn get_btin(&self, var: BuiltInVar) -> &Value<'a> {

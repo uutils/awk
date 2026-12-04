@@ -788,6 +788,12 @@ impl<'a> Parser<'a> {
 
         loop {
             let arg = lex.expect_identifier()?.qualify(lex, self.namespace)?;
+            if arg == name {
+                return Err(ParsingError::FunctionNameAsParameter(
+                    lex.span(),
+                    name.literal.to_string(),
+                ));
+            }
             // Linear search is fine for the numbers we are working with.
             if args.contains(&arg) {
                 return Err(ParsingError::DuplicatedArgument(

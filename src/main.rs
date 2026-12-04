@@ -19,7 +19,7 @@ use std::{
 
 use bumpalo::Bump;
 use interpreter::{CodeGen, ExecMode, Interpreter};
-use parser::{FileCache, IncludeError, Parser};
+use parser::{Diagnostic, FileCache, IncludeError, Parser};
 
 use crate::{
     cli::{Args, KeyValue},
@@ -72,7 +72,11 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
         }
 
         let mut cg = CodeGen::new(&rt_arena);
-        cg.lower_ast(ast);
+        if let Err((span, err)) = cg.lower_ast(ast) {
+            err.add_diagnostic_cached(&mut ast.diagnostics, span);
+            ast.diagnostics.flush()?;
+            exit_err(Option::<&str>::None, EXIT_FAILURE)
+        }
         (cg, take(&mut ast.loc_metadata), take(&mut ast.diagnostics))
     };
 

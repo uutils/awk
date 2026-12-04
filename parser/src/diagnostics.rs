@@ -133,6 +133,8 @@ pub enum ParsingError {
     UnclosedSignature(Span, String),
     #[error("Duplicated function definition of `{}`!", .1)]
     DuplicatedFunction(Span, String),
+    #[error("function `{}': cannot use function name as parameter name", .1)]
+    FunctionNameAsParameter(Span, String),
     #[error("Missing closing parenthesis `(` in expression.")]
     UnclosedParenthesisExpression(Span),
     #[error("Missing closing bracket `]` in array access.")]
@@ -212,6 +214,7 @@ impl ParsingError {
             | &Self::NoFunctionSignature(span, _)
             | &Self::UnclosedSignature(span, _)
             | &Self::DuplicatedFunction(span, _)
+            | &Self::FunctionNameAsParameter(span, _)
             | &Self::UnclosedParenthesisExpression(span)
             | &Self::UnclosedArrayAccess(span)
             | &Self::OperatorExpectsVariable(span)
@@ -239,7 +242,9 @@ impl ParsingError {
     }
     const fn hint(&self) -> Option<&'static str> {
         match self {
-            Self::DuplicatedArgument(_, _, _) => Some("Consider giving the argument another name."),
+            Self::DuplicatedArgument(_, _, _) | Self::FunctionNameAsParameter(_, _) => {
+                Some("Consider giving the argument another name.")
+            }
             Self::ExpectedStatementEnd(_) => Some(
                 "Valid statement ends are newlines, semicolons `;` and right brackets `}` if on a block.",
             ),

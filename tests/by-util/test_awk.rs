@@ -650,6 +650,46 @@ fn spaced_function_call_reports_the_space() {
 }
 
 #[test]
+fn function_name_as_variable_is_an_error() {
+    ucmd()
+        .arg("BEGIN { g[1] = 1 } function g() { }")
+        .fails_with_code(1)
+        .stderr_contains("function `g' called with space between name and `(',")
+        .stderr_contains("used as a variable or an array");
+    ucmd()
+        .arg("function h(h) { } BEGIN { }")
+        .fails_with_code(1)
+        .stderr_contains("function `h': cannot use function name as parameter name");
+    ucmd()
+        .arg("function f() { return 1 } BEGIN { f = 2; print f }")
+        .fails_with_code(1)
+        .stderr_contains("function `f'")
+        .stderr_contains("used as a variable or an array");
+    ucmd()
+        .arg("function f(a) { a() } BEGIN { f(1) }")
+        .fails_with_code(1)
+        .stderr_contains("attempt to use non-function `a' in function call");
+}
+
+/// A parameter may shadow another function's name when used as a value (gawk
+/// accepts this); calling that parameter as a function is still an error.
+#[test]
+fn parameter_may_shadow_another_function_name() {
+    ucmd()
+        .arg("function f() { return 1 } function g(f) { return f + 1 } BEGIN { print g(2) }")
+        .succeeds()
+        .stdout_only("3\n");
+    ucmd()
+        .arg("function abc() { return 1 } function X(abc) { print abc } BEGIN { X(2) }")
+        .succeeds()
+        .stdout_only("2\n");
+    ucmd()
+        .arg("function abc() { return 1 } function X(abc) { abc() } BEGIN { X(2) }")
+        .fails_with_code(1)
+        .stderr_contains("attempt to use non-function `abc' in function call");
+}
+
+#[test]
 fn array_single_index_get_set() {
     ucmd()
         .arg("BEGIN { a[1] = 42; print a[1] }")

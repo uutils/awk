@@ -18,6 +18,44 @@ use minrx::RegexError;
 use parser::{AriadneSpan, Diagnostic, DiagnosticStore, Span};
 pub use vm::{CodeRange, CtrlSig, ExecMode, Interpreter, Signal, io};
 
+/// Compile-time name-space errors found while lowering (not parse syntax).
+/// The source span comes from expression/statement metadata, not from the error.
+#[derive(Debug, thiserror::Error)]
+pub enum LoweringError {
+    #[error(
+        "function `{}' called with space between name and `(',\nor used as a variable or an array",
+        .0
+    )]
+    FunctionUsedAsVariable(String),
+    #[error("attempt to use non-function `{}' in function call", .0)]
+    NonFunctionCall(String),
+}
+
+impl Diagnostic for LoweringError {
+    fn message(&self) -> &'static str {
+        "Syntax error"
+    }
+
+    fn span(&self) -> Option<Span> {
+        None
+    }
+
+    fn add_labels(&self, span: AriadneSpan, report: &mut ReportBuilder<AriadneSpan>) {
+        report.add_label(
+            Label::new(span)
+                .with_message(self.to_string())
+                .with_color(Color::Red)
+                .with_order(1),
+        );
+    }
+
+    fn add_help(&self, _report: &mut ReportBuilder<AriadneSpan>) {}
+
+    fn is_unrecoverable(&self) -> bool {
+        true
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum InterpreterError {
     #[error("Call to an undefined function!")]
