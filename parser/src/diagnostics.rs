@@ -74,6 +74,15 @@ impl DiagnosticStore {
         }
     }
 
+    /// Source text previously stored with [`Self::cache`], keyed by program file
+    /// / CLI text id. Used by `--debug` so spans resolve under `-f` / `--source`.
+    pub fn source_text(&self, file: &FileCache) -> Option<&str> {
+        self.cache
+            .0
+            .iter()
+            .find_map(|(f, src)| (f == file).then(|| src.text()))
+    }
+
     pub fn push(&mut self, report: Report<'static, AriadneSpan>) {
         self.storage.push(report);
     }

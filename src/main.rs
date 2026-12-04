@@ -87,24 +87,31 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
     let bc = cg.bytecode();
 
     // TODO: do away with this and get the actual debugger running.
+    // Until then, dump a bytecode table. Span text must come from the cached
+    // program source for that file (`-f` / `--source` / CLI), not `args.code`.
     #[cfg(not(target_arch = "wasm32"))]
     if args.debug.is_some() {
         use comfy_table::{ContentArrangement, Table, presets::UTF8_FULL_CONDENSED};
         use parser::AriadneSpan;
 
-        let code = args.code.unwrap();
-        let source = String::from_utf8_lossy(code.as_encoded_bytes());
         let mut out = BufWriter::new(stdout().lock());
         assert_eq!(bc.code.len(), bc.metadata.len());
 
         let bytecode = bc.code.iter().zip(bc.metadata.iter()).map(|(&x, &m)| {
-            let &AriadneSpan(ref file, span) = &metadata[m];
-            let span = source[span.ix()].to_string();
-
-            let span = source
+            let AriadneSpan(file, span) = &metadata[m];
+            let snippet = diagnostics
+                .source_text(file)
+                .and_then(|src| src.get(span.ix()))
+                .unwrap_or("");
+            let snippet = snippet
                 .split_once('\n')
-                .map_or(span, |(s, _)| format!("{s}..."));
-            [format!("{x:?}"), x.to_string(), span, format!("{file:?}")]
+                .map_or_else(|| snippet.to_string(), |(s, _)| format!("{s}..."));
+            [
+                format!("{x:?}"),
+                x.to_string(),
+                snippet,
+                format!("{file:?}"),
+            ]
         });
 
         let mut table = Table::new();
