@@ -219,6 +219,16 @@ impl<'a> SymbolTable<'a> {
         self.argv = Value::new_array(map);
     }
 
+    /// Bytes of `CONVFMT` for number-to-string conversion outside `print`.
+    pub fn convfmt_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        self.convfmt.to_bytes()
+    }
+
+    /// Bytes of `OFMT` for number-to-string conversion in `print`.
+    pub fn ofmt_bytes(&self) -> std::borrow::Cow<'_, [u8]> {
+        self.ofmt.to_bytes()
+    }
+
     #[inline(always)]
     pub(super) fn user_mut(&mut self, var: UserNonLocal) -> &mut Value<'a> {
         self.user.get_index_mut(var).unwrap()
@@ -279,6 +289,7 @@ impl<'a> SymbolTable<'a> {
             BuiltInVar::Fnr => &self.fnr,
             BuiltInVar::Argind => &self.argind,
             BuiltInVar::Ofmt => &self.ofmt,
+            BuiltInVar::Convfmt => &self.convfmt,
             BuiltInVar::Rstart => &self.rstart,
             BuiltInVar::Rlength => &self.rlength,
             _ => todo!(),
@@ -302,6 +313,7 @@ impl<'a> SymbolTable<'a> {
             BuiltInVar::Fnr => &mut self.fnr,
             BuiltInVar::Argind => &mut self.argind,
             BuiltInVar::Ofmt => &mut self.ofmt,
+            BuiltInVar::Convfmt => &mut self.convfmt,
             BuiltInVar::Rstart => &mut self.rstart,
             BuiltInVar::Rlength => &mut self.rlength,
             _ => todo!(),
@@ -566,7 +578,7 @@ impl Record {
         mode: ExecMode,
     ) -> Result<(), RegexError> {
         if n == 0 {
-            self.write_record_raw(val);
+            self.write_record_raw(val, symbols);
             Ok(())
         } else {
             self.write_field_raw(&val, n, symbols, mode)
@@ -574,10 +586,11 @@ impl Record {
     }
 
     /// Rewrites the entire record and invalidates the field splits.
-    fn write_record_raw(&mut self, val: Value) {
+    fn write_record_raw(&mut self, val: Value, symbols: &SymbolTable) {
         self.fields = None;
         self.raw.clear();
-        val.write_string(&mut self.raw);
+        let convfmt = symbols.convfmt_bytes();
+        val.write_string(&mut self.raw, &convfmt);
     }
 
     /// Writes to a field and reconstructs the record. Check the doc comment of
@@ -629,8 +642,11 @@ impl Record {
             fields.truncate(at + 1);
         }
 
+        let convfmt = symbols.convfmt_bytes().into_owned();
         let mut ofs = SmallVec::<[u8; 16]>::new_const();
-        symbols.ofs.write_string(&mut ofs);
+        symbols
+            .ofs
+            .write_string(&mut ofs, crate::vm::numfmt::DEFAULT_NUM_FMT);
         let val_size = new.map(Value::string_size_hint).unwrap_or_default();
         let mut buf = Vec::with_capacity(self.raw.len() + val_size + ofs.len());
 
@@ -641,7 +657,7 @@ impl Record {
 
             let start = buf.len();
             match new {
-                Some(val) if i == at => val.write_string(&mut buf),
+                Some(val) if i == at => val.write_string(&mut buf, &convfmt),
                 _ => buf.extend_from_slice(&self.raw()[span.ix()]),
             }
             *span = Span::from(start..buf.len());

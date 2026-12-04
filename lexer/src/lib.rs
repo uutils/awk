@@ -209,6 +209,8 @@ pub enum Token {
     ArgindVariable,
     #[regex("(awk::)?OFMT", accept_operator)]
     OfmtVariable,
+    #[regex("(awk::)?CONVFMT", accept_operator)]
+    ConvfmtVariable,
     #[regex("(awk::)?RSTART", accept_operator)]
     RstartVariable,
     #[regex("(awk::)?RLENGTH", accept_operator)]

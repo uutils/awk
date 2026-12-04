@@ -12,11 +12,14 @@
 #![allow(clippy::inline_always)]
 
 pub mod io;
+pub(crate) mod numfmt;
 mod regex;
 mod symbols;
 pub mod types;
 
-use std::{io::Result as IoResult, mem::MaybeUninit, ops::Range, vec::Vec as StdVec};
+use std::{
+    cmp::Ordering, io::Result as IoResult, mem::MaybeUninit, ops::Range, vec::Vec as StdVec,
+};
 
 use bumpalo::{Bump, collections::Vec};
 use parser::{
@@ -257,33 +260,58 @@ impl<'a> Interpreter<'a> {
                     self.write_reg(dest, val);
                 }
                 Instruction::Eq { dest, lhs, rhs, tyl, tyr } => {
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs == rhs)?;
+                    let convfmt = self.symbols.convfmt_bytes().into_owned();
+                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| {
+                        lhs.eq_with_num_fmt(rhs, &convfmt)
+                    })?;
                     self.write_reg(dest, val);
                 }
                 Instruction::NEq { dest, lhs, rhs, tyl, tyr } => {
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs != rhs)?;
+                    let convfmt = self.symbols.convfmt_bytes().into_owned();
+                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| {
+                        !lhs.eq_with_num_fmt(rhs, &convfmt)
+                    })?;
                     self.write_reg(dest, val);
                 }
                 Instruction::Gt { dest, lhs, rhs, tyl, tyr } => {
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs > rhs)?;
+                    let convfmt = self.symbols.convfmt_bytes().into_owned();
+                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| {
+                        lhs.cmp_with_num_fmt(rhs, &convfmt) == Some(Ordering::Greater)
+                    })?;
                     self.write_reg(dest, val);
                 }
                 Instruction::Lt { dest, lhs, rhs, tyl, tyr } => {
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs < rhs)?;
+                    let convfmt = self.symbols.convfmt_bytes().into_owned();
+                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| {
+                        lhs.cmp_with_num_fmt(rhs, &convfmt) == Some(Ordering::Less)
+                    })?;
                     self.write_reg(dest, val);
                 }
                 Instruction::LtE { dest, lhs, rhs, tyl, tyr } => {
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs <= rhs)?;
+                    let convfmt = self.symbols.convfmt_bytes().into_owned();
+                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| {
+                        matches!(
+                            lhs.cmp_with_num_fmt(rhs, &convfmt),
+                            Some(Ordering::Less | Ordering::Equal)
+                        )
+                    })?;
                     self.write_reg(dest, val);
                 }
                 Instruction::GtE { dest, lhs, rhs, tyl, tyr } => {
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs >= rhs)?;
+                    let convfmt = self.symbols.convfmt_bytes().into_owned();
+                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| {
+                        matches!(
+                            lhs.cmp_with_num_fmt(rhs, &convfmt),
+                            Some(Ordering::Greater | Ordering::Equal)
+                        )
+                    })?;
                     self.write_reg(dest, val);
                 }
                 Instruction::Matches { dest, lhs, rhs, tyl, tyr } => {
                     let mode = self.mode;
+                    let convfmt = self.symbols.convfmt_bytes().into_owned();
                     let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| {
-                        lhs.matches_regex(rhs, mode)
+                        lhs.matches_regex(rhs, mode, &convfmt)
                     })?;
                     let val =
                         val.map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))?;
@@ -292,8 +320,9 @@ impl<'a> Interpreter<'a> {
                 }
                 Instruction::MatchesNot { dest, lhs, rhs, tyl, tyr } => {
                     let mode = self.mode;
+                    let convfmt = self.symbols.convfmt_bytes().into_owned();
                     let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| {
-                        lhs.matches_regex(rhs, mode).map(|m| !m)
+                        lhs.matches_regex(rhs, mode, &convfmt).map(|m| !m)
                     })?;
                     let val =
                         val.map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))?;
@@ -341,13 +370,31 @@ impl<'a> Interpreter<'a> {
                     self.write_reg(dest, val);
                 }
                 Instruction::Concat { dest, lhs, rhs, tyl, tyr } => {
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| {
-                        let mut buf =
-                            RcVec::with_capacity(lhs.string_size_hint() + rhs.string_size_hint());
-                        lhs.write_string(&mut buf);
-                        rhs.write_string(&mut buf);
-                        buf
+                    // String-only concat never needs CONVFMT; only allocate the
+                    // format bytes when a numeric operand must be converted.
+                    let parts = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| {
+                        match (lhs.as_str(), rhs.as_str()) {
+                            (Some(a), Some(b)) => {
+                                let mut buf = RcVec::with_capacity(a.len() + b.len());
+                                buf.extend_from_slice(a);
+                                buf.extend_from_slice(b);
+                                Ok(buf)
+                            }
+                            _ => Err((lhs.clone(), rhs.clone())),
+                        }
                     })?;
+                    let val = match parts {
+                        Ok(buf) => buf,
+                        Err((lhs, rhs)) => {
+                            let convfmt = self.symbols.convfmt_bytes();
+                            let mut buf = RcVec::with_capacity(
+                                lhs.string_size_hint() + rhs.string_size_hint(),
+                            );
+                            lhs.write_string(&mut buf, &convfmt);
+                            rhs.write_string(&mut buf, &convfmt);
+                            buf
+                        }
+                    };
 
                     self.write_reg(dest, val);
                 }
@@ -402,7 +449,8 @@ impl<'a> Interpreter<'a> {
                 }
                 Instruction::In { dest, lhs, rhs, tyr, tyl } => {
                     let key = self.get_val(rhs, tyr, metadata, Value::clone)?;
-                    let key = key.to_bytes();
+                    let convfmt = self.symbols.convfmt_bytes();
+                    let key = key.to_bytes_fmt(&convfmt);
                     let place = Place::new(lhs, tyl);
                     let val = self.get_array(place, metadata, |arr| arr.has_array_elem(&key))?;
 
@@ -418,9 +466,15 @@ impl<'a> Interpreter<'a> {
                 Instruction::ConcatMany { dest, start, end } => {
                     let args = self.read_reg_range(start..end);
                     let mut buf = RcVec::with_capacity(4 * args.len()); // Heuristic
-
-                    for arg in args {
-                        arg.write_string(&mut buf);
+                    if args.iter().all(|a| a.as_str().is_some()) {
+                        for arg in args {
+                            buf.extend_from_slice(arg.as_str().unwrap());
+                        }
+                    } else {
+                        let convfmt = self.symbols.convfmt_bytes();
+                        for arg in args {
+                            arg.write_string(&mut buf, &convfmt);
+                        }
                     }
                     self.write_reg(dest, Value::new_string(buf));
                 }
@@ -652,23 +706,29 @@ impl<'a> Interpreter<'a> {
         let None = redir else { todo!() };
         let mut buf = StdVec::with_capacity(64);
         let range = self.read_reg_range(start..end);
+        let ofmt = self.symbols.ofmt_bytes().into_owned();
+        // OFS/ORS are strings; the format is ignored for them.
 
         if range.is_empty() {
             buf.extend_from_slice(self.record.raw());
         } else {
             let mut ofs = SmallVec::<[u8; 16]>::new_const();
-            self.symbols.ofs.write_string(&mut ofs);
+            self.symbols
+                .ofs
+                .write_string(&mut ofs, numfmt::DEFAULT_NUM_FMT);
 
             let mut range = range.iter();
             if let Some(reg) = range.next() {
-                reg.write_string(&mut buf);
+                reg.write_string(&mut buf, &ofmt);
             }
             for reg in range {
                 buf.extend_from_slice(&ofs);
-                reg.write_string(&mut buf);
+                reg.write_string(&mut buf, &ofmt);
             }
         }
-        self.symbols.ors.write_string(&mut buf);
+        self.symbols
+            .ors
+            .write_string(&mut buf, numfmt::DEFAULT_NUM_FMT);
 
         IoRequest::FileWrite { buf, at: FilePath::Stdout }
     }
@@ -676,12 +736,15 @@ impl<'a> Interpreter<'a> {
     /// Join index register values with `SUBSEP` into an array key (gawk-compatible).
     fn make_array_key(&mut self, start: Reg, end: Reg) -> StdVec<u8> {
         let range = self.read_reg_range(start..end);
+        let convfmt = self.symbols.convfmt_bytes();
         let mut buf = StdVec::with_capacity(8 * end.0.saturating_sub(start.0) as usize);
         for (i, value) in range.iter().enumerate() {
             if i > 0 {
-                self.symbols.subsep.write_string(&mut buf);
+                self.symbols
+                    .subsep
+                    .write_string(&mut buf, numfmt::DEFAULT_NUM_FMT);
             }
-            value.write_string(&mut buf);
+            value.write_string(&mut buf, &convfmt);
         }
         buf
     }

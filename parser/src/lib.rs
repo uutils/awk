@@ -948,6 +948,7 @@ impl<'a> Parser<'a> {
             Token::SubsepVariable => Ok(Variable::Subsep),
             Token::FnrVariable => Ok(Variable::Fnr),
             Token::OfmtVariable => Ok(Variable::Ofmt),
+            Token::ConvfmtVariable => Ok(Variable::Convfmt),
             Token::RstartVariable => Ok(Variable::Rstart),
             Token::RlengthVariable => Ok(Variable::Rlength),
             Token::EnvironVariable => Ok(Variable::Environ),
