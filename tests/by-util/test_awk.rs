@@ -1812,3 +1812,26 @@ fn fatal_error_skips_end() {
         .fails_with_code(2)
         .no_stdout();
 }
+
+#[test]
+fn debug_with_program_file_does_not_panic() {
+    let ts = uutests::util::TestScenario::new("awk");
+    ts.fixtures.write("prog.awk", "BEGIN { y = 2 }\n");
+    ts.cmd(crate::TESTS_BINARY)
+        .args(&["--debug", "-f", "prog.awk"])
+        .succeeds()
+        .stdout_contains("y = 2")
+        .stderr_does_not_contain("panicked");
+    // Longer program: previously panicked slicing CLI text with file spans.
+    ts.fixtures.write(
+        "long.awk",
+        "BEGIN {\n  a = 1\n  b = 2\n  c = 3\n  print a + b + c\n}\n",
+    );
+    ts.fixtures.write("input.txt", "x\n");
+    ts.cmd(crate::TESTS_BINARY)
+        .args(&["-D", "-f", "long.awk", "input.txt"])
+        .succeeds()
+        .stdout_contains("a = 1")
+        .stdout_contains("print a + b + c")
+        .stderr_does_not_contain("panicked");
+}
