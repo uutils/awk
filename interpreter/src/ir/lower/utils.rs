@@ -9,7 +9,7 @@ use parser::{BuiltinFunction, Expr, ExprNode, Identifier, PlacingFunction, Varia
 use smallvec::SmallVec;
 
 use crate::{
-    CodeGen,
+    CodeGen, LoweringError,
     ir::{Arg, ArgTy, BuiltInVar, PlaceTy, Reg, RegWidth},
     vm::types::Value,
 };
@@ -93,6 +93,14 @@ impl TypedPlace {
     }
 
     pub fn new_user(code: &mut CodeGen, ident: Identifier) -> Self {
+        // Function and variable names share one namespace. Locals may shadow a
+        // different function's name; the function's own name as a parameter is
+        // rejected while parsing the signature.
+        if !code.is_local_name(ident) && code.symbols.is_user_fun(ident) {
+            code.fail_namespace(LoweringError::FunctionUsedAsVariable(
+                ident.literal.to_string(),
+            ));
+        }
         let usr = code.symbols.register_user_var(ident);
         if let Some(reg) = code.get_local_arg(usr) {
             Self(Arg { reg }, PlaceTy::Reg)

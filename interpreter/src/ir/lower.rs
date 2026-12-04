@@ -21,6 +21,7 @@ use parser::{
 };
 use smallvec::SmallVec;
 
+use crate::LoweringError;
 use crate::{
     CodeRange,
     ir::{
@@ -32,6 +33,7 @@ use crate::{
     },
     vm::{Consts, Function, SymbolTable, types::Value},
 };
+use parser::AriadneSpan;
 
 #[derive(Debug)]
 pub struct Bytecode<'a> {
@@ -56,6 +58,8 @@ pub struct CodeGen<'a> {
     break_exits: Option<SmallVec<[Label; 4]>>,
     continue_label: Option<Label>,
     local_args: SmallVec<[UserNonLocal; 4]>,
+    /// First name-space error found while lowering (function vs variable).
+    lowering_error: Option<(MetaId, LoweringError)>,
 }
 
 impl<'a> CodeGen<'a> {
@@ -76,10 +80,17 @@ impl<'a> CodeGen<'a> {
             break_exits: None,
             continue_label: None,
             local_args: SmallVec::new(),
+            lowering_error: None,
         }
     }
 
-    pub fn lower_ast(&mut self, ast: &Ast) {
+    pub fn lower_ast(&mut self, ast: &Ast) -> Result<(), (AriadneSpan, LoweringError)> {
+        // Populate the function name space before any bodies or rules so
+        // `TypedPlace::new_user` can reject function names used as variables.
+        for &name in ast.functions.keys() {
+            self.symbols.reserve_user_fun(name);
+        }
+
         self.bc.funs_label = Label(self.bc.len());
         self.lower_functions(&ast.functions);
 
@@ -92,6 +103,23 @@ impl<'a> CodeGen<'a> {
         for rule in &ast.rules {
             self.lower_rule(rule);
         }
+
+        if let Some((meta, err)) = self.lowering_error.take() {
+            return Err((ast.loc_metadata[meta].clone(), err));
+        }
+        Ok(())
+    }
+
+    pub(super) fn fail_namespace(&mut self, err: LoweringError) {
+        if self.lowering_error.is_none() {
+            self.lowering_error = Some((self.current_metadata, err));
+        }
+    }
+
+    pub(super) fn is_local_name(&self, ident: Identifier) -> bool {
+        self.symbols
+            .user_var_id(ident)
+            .is_some_and(|nl| self.get_local_arg(nl).is_some())
     }
 
     fn lower_special_rules(&mut self, rules: &[Body]) -> Label {
@@ -641,6 +669,11 @@ impl<'a> CodeGen<'a> {
                         }
                     }
                     &ExprNode::FunctionCall(name, ref args) => {
+                        if this.is_local_name(name) {
+                            this.fail_namespace(LoweringError::NonFunctionCall(
+                                name.literal.to_string(),
+                            ));
+                        }
                         let name = this.symbols.get_user_fun(name);
                         let range = this.gen_call_convention(RtType::Any, args);
                         let (start, end) = range.as_range();
