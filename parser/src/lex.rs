@@ -23,9 +23,13 @@ type LexItem<'a> = <Lexer<'a> as Iterator>::Item;
 
 impl<'a> Lexer<'a> {
     pub fn new(source: &'a [u8]) -> Self {
+        Self::new_with(source, false)
+    }
+
+    pub fn new_with(source: &'a [u8], posix_strict: bool) -> Self {
         Self {
-            // TODO: wire in POSIX & GNU strict conformance.
-            inner: Token::lex(source, false, false).spanned().peekable(),
+            // `gnu_strict` is still default-off; wire when GNU-only syntax needs it.
+            inner: Token::lex(source, posix_strict, false).spanned().peekable(),
             span: Span::default(),
             source,
         }

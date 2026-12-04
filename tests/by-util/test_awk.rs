@@ -1812,3 +1812,42 @@ fn fatal_error_skips_end() {
         .fails_with_code(2)
         .no_stdout();
 }
+
+#[test]
+fn octal_and_hex_source_constants() {
+    ucmd()
+        .arg("BEGIN { print 017, 0X10, 019, 0 }")
+        .succeeds()
+        .stdout_only("15 16 19 0\n");
+    ucmd()
+        .arg("BEGIN { print 010, 0x1f, 018 }")
+        .succeeds()
+        .stdout_only("8 31 18\n");
+    // Bare `0x` is not a hex constant: `0` then identifier `xg`.
+    ucmd()
+        .arg("BEGIN { xg = 5; print 0xg }")
+        .succeeds()
+        .stdout_only("05\n");
+    // Long octal matches gawk's double accumulation (no panic / wrap).
+    ucmd()
+        .arg("BEGIN { print 012345670123456701234567 }")
+        .succeeds()
+        .stdout_only("96374504495306326016\n");
+    // `--posix` / `--traditional` keep decimal leading zeros and split `0x…`.
+    for flag in ["--posix", "--traditional"] {
+        ucmd()
+            .args(&[flag, "BEGIN { print 010, 0x1f }"])
+            .succeeds()
+            .stdout_only("10 0\n");
+    }
+    // Wiring `posix_strict` is intentional for the whole lexer, not only
+    // number constants: GNU-only builtins/escapes match gawk --posix.
+    ucmd()
+        .args(&["--posix", "BEGIN { print typeof(1) }"])
+        .fails_with_code(2)
+        .stderr_contains("undefined function");
+    ucmd()
+        .args(&["--posix", r#"BEGIN { print "\x41" }"#])
+        .succeeds()
+        .stdout_only("x41\n");
+}

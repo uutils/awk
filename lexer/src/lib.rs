@@ -649,12 +649,68 @@ fn parse_float(lex: &mut Lexer) -> f64 {
 
 fn parse_num(lex: &mut Lexer) -> Token {
     accept_operator(lex);
+    let slice = lex.slice();
+
+    // POSIX/traditional: no gawk octal/hex source constants.
+    if lex.extras.posix_strict {
+        return parse_num_decimal(lex, slice);
+    }
+
+    // gawk: `0x…` / `0X…` are hexadecimal only when a hex digit follows.
+    // Bare `0x` / `0xg` leave a decimal `0` and the following identifier.
+    if slice == b"0"
+        && lex
+            .remainder()
+            .first()
+            .is_some_and(|&b| b == b'x' || b == b'X')
+        && lex.remainder().get(1).is_some_and(u8::is_ascii_hexdigit)
+    {
+        lex.bump(1);
+        let mut val = 0.0_f64;
+        while let Some(&b) = lex.remainder().first() {
+            let digit = match b {
+                b'0'..=b'9' => f64::from(b - b'0'),
+                b'a'..=b'f' => f64::from(b - b'a' + 10),
+                b'A'..=b'F' => f64::from(b - b'A' + 10),
+                _ => break,
+            };
+            lex.bump(1);
+            val = val.mul_add(16.0, digit);
+        }
+        return f64_to_num_token(val);
+    }
+
+    // gawk: a digit run with a leading `0` is octal when every digit is in
+    // `0..=7`; otherwise (e.g. `018`) it stays decimal. Accumulate in f64
+    // like gawk so long literals do not overflow integer math.
+    if slice.len() > 1 && slice[0] == b'0' && slice[1..].iter().all(|b| (b'0'..=b'7').contains(b)) {
+        let val = slice
+            .iter()
+            .fold(0.0_f64, |acc, &d| acc.mul_add(8.0, f64::from(d - b'0')));
+        return f64_to_num_token(val);
+    }
+
+    parse_num_decimal(lex, slice)
+}
+
+fn parse_num_decimal(lex: &mut Lexer, slice: &[u8]) -> Token {
     // SAFETY: The regex matching ensures it is ASCII.
-    let ident = unsafe { str::from_utf8_unchecked(lex.slice()) };
+    let ident = unsafe { str::from_utf8_unchecked(slice) };
     if let Ok(num) = ident.parse() {
         Token::Integer(num)
     } else {
         Token::Number(parse_float(lex))
+    }
+}
+
+fn f64_to_num_token(val: f64) -> Token {
+    if val.fract() == 0.0 && (i32::MIN as f64..=i32::MAX as f64).contains(&val) {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            Token::Integer(val as i32)
+        }
+    } else {
+        Token::Number(val)
     }
 }
 

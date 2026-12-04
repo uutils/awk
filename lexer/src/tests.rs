@@ -224,6 +224,51 @@ fn lexer_test_nums() {
 }
 
 #[test]
+fn lexer_test_octal_and_hex_constants() {
+    assert_eq!(
+        &lex(b"010 0x1f 0X10 018 019 0", false, false),
+        &[
+            Token::Integer(8),
+            Token::Integer(31),
+            Token::Integer(16),
+            Token::Integer(18),
+            Token::Integer(19),
+            Token::Integer(0),
+        ]
+    );
+    // Bare `0x` / `0xg` leave decimal `0`; the `x…` stays an identifier.
+    assert_eq!(
+        &lex(b"0xg 0x; 0x", false, false),
+        &[
+            Token::Integer(0),
+            ident("xg"),
+            Token::Integer(0),
+            ident("x"),
+            Token::Semicolon,
+            Token::Integer(0),
+            ident("x"),
+        ]
+    );
+    // Long octal/hex accumulate in f64 (no integer overflow).
+    assert_eq!(
+        &lex(
+            b"012345670123456701234567 0xFFFFFFFFFFFFFFFFF",
+            false,
+            false
+        ),
+        &[
+            Token::Number(96_374_504_495_306_326_016.0),
+            Token::Number(295_147_905_179_352_825_856.0),
+        ]
+    );
+    // POSIX: leading zeros stay decimal; `0x1f` is `0` then identifier `x1f`.
+    assert_eq!(
+        &lex(b"010 0x1f", true, false),
+        &[Token::Integer(10), Token::Integer(0), ident("x1f")]
+    );
+}
+
+#[test]
 fn lexer_test_directive_escaping() {
     let str = br#" @include "aa\"a\ta" @nsinclude "b\"\nb" "#;
     assert_eq!(

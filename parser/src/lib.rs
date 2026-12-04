@@ -64,6 +64,10 @@ pub struct Parser<'a> {
     next_allowed: bool,
     /// Whether `nextfile` is allowed (allowed in rules and BEGINFILE only).
     nextfile_allowed: bool,
+    /// When set (`--posix` / `--traditional`), the lexer runs in POSIX-strict
+    /// mode: no gawk octal/hex source constants, GNU-only keywords become
+    /// identifiers, and GNU string/regex escapes such as `\x` / `\u` are off.
+    posix_strict: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -81,7 +85,12 @@ impl<'a> Parser<'a> {
             return_allowed: false,
             next_allowed: true,
             nextfile_allowed: true,
+            posix_strict: false,
         }
+    }
+
+    pub const fn set_posix_strict(&mut self, posix_strict: bool) {
+        self.posix_strict = posix_strict;
     }
 
     pub fn parse(
@@ -91,7 +100,7 @@ impl<'a> Parser<'a> {
     ) -> Result<&mut Ast<'a>, DiagnosticStore> {
         self.file.clone_from(&file);
         self.ast.diagnostics.cache(self.file.clone(), source);
-        let mut lex = Lexer::new(source);
+        let mut lex = Lexer::new_with(source, self.posix_strict);
         match self.parse_top(&mut lex, true) {
             Ok(_) => Ok(&mut self.ast),
             Err(error) => {
@@ -974,7 +983,7 @@ impl<'a> Parser<'a> {
     ) -> (T, FileCache) {
         let old = replace(&mut self.file, file);
         self.ast.diagnostics.cache(self.file.clone(), source);
-        let mut lex = Lexer::new(source);
+        let mut lex = Lexer::new_with(source, self.posix_strict);
 
         let ret = f(self, &mut lex);
         (ret, replace(&mut self.file, old))
