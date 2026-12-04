@@ -10,12 +10,13 @@
 # testsuite is a (GPL) make-driven suite: test/Makefile.am + a generated
 # Maketests, where each test target runs `$(AWK)` and compares the output
 # against a committed `<name>.ok` file, leaving a `_<name>` file behind on
-# mismatch. We drive gawk's own Makefile with `make check AWK=<wrapper>`, where
-# the wrapper execs our Rust `awk` — the faithful analog of grep injecting its
-# binary via PATH. gawk's Makefile is never copied into our repo; it is fetched
-# fresh at test time. Classification mirrors gawk's own `pass-fail` target: a
-# leftover `_<name>` file is a FAIL, its absence a PASS; tests that never ran
-# (group-skipped: locale/MPFR/shared-lib) are SKIP.
+# mismatch. We drive gawk's own Makefile with `make check AWKPROG=<wrapper>`
+# (shell recipes use AWKPROG; see #166), where the wrapper execs our Rust
+# `awk` — the faithful analog of grep injecting its binary via PATH. gawk's
+# Makefile is never copied into our repo; it is fetched fresh at test time.
+# Classification mirrors gawk's own `pass-fail` target: a leftover `_<name>`
+# file is a FAIL, its absence a PASS; tests that never ran (group-skipped:
+# locale/MPFR/shared-lib) are SKIP.
 #
 # Get the GNU awk sources with:
 #   mkdir -p ../gnu.awk && (cd ../gnu.awk && bash ../awk/util/fetch-gnu.sh)
@@ -195,13 +196,27 @@ fi
 # invoked under that name (several tests print ARGV[0]), so naming it `awk`
 # would spuriously fail those tests on argv[0] alone.
 TEST_WORK_DIR=$(mktemp -d)
-trap 'rm -rf "$TEST_WORK_DIR"' EXIT
+# beginfile2/fflush call `../gawk` from test/; link the wrapper there when
+# the configured (not built) tree has no gawk binary yet.
+GAWK_LINK="$GNU_AWK_DIR/gawk"
+GAWK_LINK_CREATED=
+cleanup_gnu_runner() {
+    if [[ -n "$GAWK_LINK_CREATED" ]]; then
+        rm -f "$GAWK_LINK"
+    fi
+    rm -rf "$TEST_WORK_DIR"
+}
+trap cleanup_gnu_runner EXIT
 WRAPPER="$TEST_WORK_DIR/gawk"
 cat > "$WRAPPER" <<WRAPPER_EOF
 #!/bin/sh
 exec "$RUST_AWK_BIN" "\$@"
 WRAPPER_EOF
 chmod +x "$WRAPPER"
+if [[ ! -e "$GAWK_LINK" && ! -L "$GAWK_LINK" ]]; then
+    ln -s "$WRAPPER" "$GAWK_LINK"
+    GAWK_LINK_CREATED=1
+fi
 log_info "Wrapper awk: $WRAPPER"
 
 GAWK_VERSION=$(basename "$GNU_AWK_DIR" | sed 's/^gawk-//')
@@ -227,7 +242,7 @@ start_time=$(date +%s)
 
 timeout --kill-after=30 "$PER_RUN_TIMEOUT" \
     make -k -C "$GNU_TESTS_DIR" check \
-        AWK="$WRAPPER" \
+        AWKPROG="$WRAPPER" \
         LC_ALL=C \
     </dev/null >"$RUN_LOG" 2>&1
 make_exit=$?
