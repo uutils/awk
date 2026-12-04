@@ -56,6 +56,7 @@ impl<'a> Interpreter<'a> {
         fun: BuiltinFunction,
         args: &[Value<'a>],
     ) -> Result<Value<'a>, BuiltinError> {
+        let convfmt = self.symbols.convfmt_bytes();
         match fun {
             BuiltinFunction::Int => {
                 Ok(Value::new_num(require_args(args, 1, 1)?[0].to_int() as f64))
@@ -71,13 +72,13 @@ impl<'a> Interpreter<'a> {
                 let args = require_args(args, 2, 2)?;
                 Ok(Value::new_num(args[0].to_num().atan2(args[1].to_num())))
             }
-            BuiltinFunction::Length => self.builtin_length(args),
-            BuiltinFunction::Index => index(args),
-            BuiltinFunction::Substr => substr(args),
-            BuiltinFunction::Toupper => Ok(map_string(require_args(args, 1, 1)?, |b| {
+            BuiltinFunction::Length => self.builtin_length(args, &convfmt),
+            BuiltinFunction::Index => index(args, &convfmt),
+            BuiltinFunction::Substr => substr(args, &convfmt),
+            BuiltinFunction::Toupper => Ok(map_string(require_args(args, 1, 1)?, &convfmt, |b| {
                 b.to_ascii_uppercase()
             })),
-            BuiltinFunction::Tolower => Ok(map_string(require_args(args, 1, 1)?, |b| {
+            BuiltinFunction::Tolower => Ok(map_string(require_args(args, 1, 1)?, &convfmt, |b| {
                 b.to_ascii_lowercase()
             })),
             BuiltinFunction::And => bitwise_variadic(args, |a, b| a & b),
@@ -89,9 +90,10 @@ impl<'a> Interpreter<'a> {
             }
             BuiltinFunction::Lshift => shift(args, true),
             BuiltinFunction::Rshift => shift(args, false),
-            BuiltinFunction::Strtonum => {
-                Ok(Value::new_num(strtonum(&require_args(args, 1, 1)?[0])))
-            }
+            BuiltinFunction::Strtonum => Ok(Value::new_num(strtonum(
+                &require_args(args, 1, 1)?[0],
+                &convfmt,
+            ))),
             BuiltinFunction::Typeof => Ok(require_args(args, 1, 1)?[0].type_of()),
             BuiltinFunction::Isarray => {
                 let v = &require_args(args, 1, 1)?[0];
@@ -118,15 +120,19 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn builtin_length(&self, args: &[Value<'a>]) -> Result<Value<'a>, BuiltinError> {
+    fn builtin_length(
+        &self,
+        args: &[Value<'a>],
+        convfmt: &[u8],
+    ) -> Result<Value<'a>, BuiltinError> {
         match args {
             [] => {
                 // `length()` — length of `$0`. Unassigned/`$0` before input → 0.
                 Ok(Value::new_num(
-                    value_length(&Value::new_str(self.record.raw())) as f64,
+                    value_length(&Value::new_str(self.record.raw()), convfmt) as f64,
                 ))
             }
-            [v] => Ok(Value::new_num(value_length(v) as f64)),
+            [v] => Ok(Value::new_num(value_length(v, convfmt) as f64)),
             _ => Err(BuiltinError::Arity { expected: 1, given: args.len() as u8 }),
         }
     }
@@ -145,20 +151,20 @@ const fn require_args<'a, 'b>(
     Ok(args)
 }
 
-fn value_length(v: &Value) -> usize {
+fn value_length(v: &Value, convfmt: &[u8]) -> usize {
     if let Some(len) = v.array_len() {
         len
     } else {
         let mut buf = Vec::new();
-        v.write_string(&mut buf);
+        v.write_string(&mut buf, convfmt);
         buf.len()
     }
 }
 
-fn index<'a>(args: &[Value<'a>]) -> Result<Value<'a>, BuiltinError> {
+fn index<'a>(args: &[Value<'a>], convfmt: &[u8]) -> Result<Value<'a>, BuiltinError> {
     let args = require_args(args, 2, 2)?;
-    let hay = value_bytes(&args[0]);
-    let needle = value_bytes(&args[1]);
+    let hay = value_bytes(&args[0], convfmt);
+    let needle = value_bytes(&args[1], convfmt);
     if needle.is_empty() {
         return Ok(Value::new_num(1.));
     }
@@ -169,9 +175,9 @@ fn index<'a>(args: &[Value<'a>]) -> Result<Value<'a>, BuiltinError> {
     Ok(Value::new_num(pos as f64))
 }
 
-fn substr<'a>(args: &[Value<'a>]) -> Result<Value<'a>, BuiltinError> {
+fn substr<'a>(args: &[Value<'a>], convfmt: &[u8]) -> Result<Value<'a>, BuiltinError> {
     let args = require_args(args, 2, 3)?;
-    let s = value_bytes(&args[0]);
+    let s = value_bytes(&args[0], convfmt);
     let start = args[1].to_int();
     // gawk/POSIX: start < 1 is treated as 1.
     let start_idx = if start <= 0 {
@@ -195,8 +201,8 @@ fn substr<'a>(args: &[Value<'a>]) -> Result<Value<'a>, BuiltinError> {
     Ok(Value::new_string(s[start_idx..end].into()))
 }
 
-fn map_string<'a>(args: &[Value<'a>], map: impl Fn(u8) -> u8) -> Value<'a> {
-    let mut buf = value_bytes(&args[0]);
+fn map_string<'a>(args: &[Value<'a>], convfmt: &[u8], map: impl Fn(u8) -> u8) -> Value<'a> {
+    let mut buf = value_bytes(&args[0], convfmt);
     for b in &mut buf {
         *b = map(*b);
     }
@@ -243,8 +249,8 @@ fn to_bits(v: &Value) -> u64 {
     (n.trunc() as u64) & BIT_MASK
 }
 
-fn strtonum(v: &Value) -> f64 {
-    let bytes = value_bytes(v);
+fn strtonum(v: &Value, convfmt: &[u8]) -> f64 {
+    let bytes = value_bytes(v, convfmt);
     // As in gawk, a hex or octal prefix only counts at the very start; an 8,
     // 9, `.` or exponent after the leading 0 makes it a decimal number.
     match bytes.as_slice() {
@@ -268,9 +274,9 @@ fn strtonum(v: &Value) -> f64 {
     }
 }
 
-fn value_bytes(v: &Value) -> Vec<u8> {
+fn value_bytes(v: &Value, convfmt: &[u8]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(v.string_size_hint());
-    v.write_string(&mut buf);
+    v.write_string(&mut buf, convfmt);
     buf
 }
 
@@ -360,7 +366,7 @@ mod tests {
                 )
                 .unwrap();
             let mut buf = Vec::new();
-            s.write_string(&mut buf);
+            s.write_string(&mut buf, crate::vm::numfmt::DEFAULT_NUM_FMT);
             assert_eq!(buf, b"bcd");
         });
     }

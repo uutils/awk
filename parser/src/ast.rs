@@ -104,6 +104,7 @@ pub enum Variable {
     Fnr,
     Argind,
     Ofmt,
+    Convfmt,
     Rstart,
     Rlength,
     Environ,

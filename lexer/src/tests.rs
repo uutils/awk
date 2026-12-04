@@ -587,7 +587,7 @@ fn lexer_test_control_flow_keywords() {
 #[test]
 fn lexer_test_builtin_variables() {
     let str = b"NR FNR NF FS FPAT FIELDWIDTHS RS RT OFS ORS FILENAME ARGC ARGV SUBSEP ARGIND OFMT \
-                RSTART RLENGTH ENVIRON PROCINFO SYMTAB FUNCTAB";
+                CONVFMT RSTART RLENGTH ENVIRON PROCINFO SYMTAB FUNCTAB";
     assert_eq!(
         &lex(str, false, false),
         &[
@@ -607,6 +607,7 @@ fn lexer_test_builtin_variables() {
             Token::SubsepVariable,
             Token::ArgindVariable,
             Token::OfmtVariable,
+            Token::ConvfmtVariable,
             Token::RstartVariable,
             Token::RlengthVariable,
             Token::EnvironVariable,

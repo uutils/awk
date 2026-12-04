@@ -759,6 +759,18 @@ fn test_parser_builtin_variables() {
 }
 
 #[test]
+fn test_parser_convfmt_builtin() {
+    let source = r"
+        { CONVFMT }
+    ";
+    test_parser!(source => {
+        rules: [
+            s![(body CONVFMT)]
+        ],
+    });
+}
+
+#[test]
 fn test_parser_concurrent() {
     let source = r"
         @concurrent { print 1 }

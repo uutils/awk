@@ -233,9 +233,11 @@ impl<'a> Value<'a> {
         Self(self.0.type_of())
     }
 
+    /// Write the string form of this value. Non-integer numbers use `num_fmt`
+    /// (`CONVFMT` / `OFMT`); integer-valued numbers are always plain decimals.
     #[inline(always)]
-    pub fn write_string(&self, out: &mut impl VecAdaptor<u8>) {
-        self.0.write_string(out);
+    pub fn write_string(&self, out: &mut impl VecAdaptor<u8>, num_fmt: &[u8]) {
+        self.0.write_string(out, num_fmt);
     }
 
     #[inline(always)]
@@ -243,18 +245,42 @@ impl<'a> Value<'a> {
         self.0.string_size_hint()
     }
 
+    /// String bytes using the default `%.6g` for bare numbers.
+    /// Prefer [`Self::to_bytes_fmt`] with `CONVFMT` when coercing numbers for
+    /// awk semantics (array keys, `==` with strings, `~`, concat, `$0 = n`, …).
+    /// Built-in string values (`FS`, `RS`, the `CONVFMT`/`OFMT` strings themselves)
+    /// can keep this helper — they do not need a numeric format.
     pub fn to_bytes(&self) -> Cow<'_, [u8]> {
+        self.to_bytes_fmt(crate::vm::numfmt::DEFAULT_NUM_FMT)
+    }
+
+    pub fn to_bytes_fmt(&self, num_fmt: &[u8]) -> Cow<'_, [u8]> {
         if let Some(s) = self.as_str() {
             s.into()
         } else {
             let mut buf = Vec::with_capacity(self.string_size_hint());
-            self.write_string(&mut buf);
+            self.write_string(&mut buf, num_fmt);
             buf.into()
         }
     }
 
-    pub fn matches_regex(&self, pattern: &Self, mode: ExecMode) -> Result<bool, RegexError> {
-        self.0.matches_regex(&pattern.0, mode)
+    pub fn matches_regex(
+        &self,
+        pattern: &Self,
+        mode: ExecMode,
+        num_fmt: &[u8],
+    ) -> Result<bool, RegexError> {
+        self.0.matches_regex(&pattern.0, mode, num_fmt)
+    }
+
+    /// Equality using `num_fmt` (`CONVFMT`) when a number is compared to a string.
+    pub fn eq_with_num_fmt(&self, other: &Self, num_fmt: &[u8]) -> bool {
+        self.0.eq_fmt(&other.0, num_fmt)
+    }
+
+    /// Ordering using `num_fmt` (`CONVFMT`) when a number is compared to a string.
+    pub fn cmp_with_num_fmt(&self, other: &Self, num_fmt: &[u8]) -> Option<Ordering> {
+        self.0.partial_cmp_fmt(&other.0, num_fmt)
     }
 
     /// Find the first non-empty match of this regex `Value` in `haystack`.
@@ -389,9 +415,14 @@ impl<'a> AwkValue<'a> {
         }
     }
 
-    fn matches_regex(&self, pattern: &Self, mode: ExecMode) -> Result<bool, RegexError> {
+    fn matches_regex(
+        &self,
+        pattern: &Self,
+        mode: ExecMode,
+        num_fmt: &[u8],
+    ) -> Result<bool, RegexError> {
         let mut subject = Vec::with_capacity(self.string_size_hint());
-        self.write_string(&mut subject);
+        self.write_string(&mut subject, num_fmt);
         let Self::Regex(pattern) = pattern else {
             todo!("Conversion via lexer!")
         };
@@ -461,24 +492,16 @@ impl<'a> AwkValue<'a> {
         })
     }
 
-    fn write_string(&self, out: &mut impl VecAdaptor<u8>) {
+    fn write_string(&self, out: &mut impl VecAdaptor<u8>, num_fmt: &[u8]) {
         if let Some(s) = self.as_str() {
             out.extend_from_slice(s);
             return;
         }
         match self {
-            // TODO: NaN and infinities.
-            // An integral value is written as an integer, as by "%d" (POSIX),
-            // so 2^64 and 1e16 keep all their digits and -0 is "0".
-            Self::Float(f) if f.0.is_finite() && f.0.fract() == 0.0 => {
-                let n = if f.0 == 0.0 { 0.0 } else { f.0 };
-                out.extend_from_slice(format!("{n:.0}").as_bytes());
-            }
-            Self::Float(f) => {
-                let mut buf = zmij::Buffer::new();
-                let s = buf.format(f.0);
-                out.extend_from_slice(s.strip_suffix(".0").unwrap_or(s).as_bytes());
-            }
+            // Integers (and integer-valued floats) ignore OFMT/CONVFMT and use
+            // a plain decimal form, as by "%d" (POSIX): 2^64 / 1e16 keep all
+            // their digits and -0 is "0".
+            Self::Float(f) => crate::vm::numfmt::write_number(f.0, num_fmt, out),
             Self::Int(i) => {
                 let mut buf = itoa::Buffer::new();
                 out.extend_from_slice(buf.format(i.0).as_bytes());
@@ -576,8 +599,8 @@ impl<'a> Rem for &'_ Value<'a> {
     }
 }
 
-impl PartialEq for AwkValue<'_> {
-    fn eq(&self, other: &Self) -> bool {
+impl AwkValue<'_> {
+    fn eq_fmt(&self, other: &Self, num_fmt: &[u8]) -> bool {
         match (self, other) {
             // Numeric comparisons
             (&Self::Float(AwkNum(lhs)), &Self::Float(AwkNum(rhs))) => lhs == rhs,
@@ -597,10 +620,10 @@ impl PartialEq for AwkValue<'_> {
             // String-based comparisons
             _ if let (Some(lhs), Some(rhs)) = (self.as_str(), other.as_str()) => lhs == rhs,
             (&Self::Float(AwkNum(f)), _) if let Some(s) = other.as_str() => {
-                f.to_string().as_bytes() == s
+                float_string_eq(f, s, num_fmt)
             }
             (_, &Self::Float(AwkNum(f))) if let Some(s) = self.as_str() => {
-                f.to_string().as_bytes() == s
+                float_string_eq(f, s, num_fmt)
             }
             (&Self::Int(AwkInt(i)), _) if let Some(s) = other.as_str() => {
                 i.to_string().as_bytes() == s
@@ -625,10 +648,8 @@ impl PartialEq for AwkValue<'_> {
             _ => unreachable!(),
         }
     }
-}
 
-impl PartialOrd for AwkValue<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+    fn partial_cmp_fmt(&self, other: &Self, num_fmt: &[u8]) -> Option<Ordering> {
         match (self, other) {
             // Numeric comparisons
             (&Self::Float(AwkNum(lhs)), Self::Float(AwkNum(rhs))) => lhs.partial_cmp(rhs),
@@ -651,10 +672,10 @@ impl PartialOrd for AwkValue<'_> {
                 lhs.as_ref().partial_cmp(rhs)
             }
             (&Self::Float(AwkNum(f)), _) if let Some(s) = other.as_str() => {
-                f.to_string().as_bytes().partial_cmp(s)
+                float_string_cmp(f, s, num_fmt)
             }
             (_, &Self::Float(AwkNum(f))) if let Some(s) = self.as_str() => {
-                s.partial_cmp(f.to_string().as_bytes())
+                float_string_cmp(f, s, num_fmt).map(Ordering::reverse)
             }
             (&Self::Int(AwkInt(i)), _) if let Some(s) = other.as_str() => {
                 i.to_string().as_bytes().partial_cmp(s)
@@ -684,12 +705,24 @@ impl PartialOrd for AwkValue<'_> {
             (lhs, rhs) => {
                 let mut str_buf: Vec<u8> = Vec::new();
                 str_buf.reserve_exact(lhs.string_size_hint() + rhs.string_size_hint());
-                lhs.write_string(&mut str_buf);
+                lhs.write_string(&mut str_buf, num_fmt);
                 let midpoint = str_buf.len();
-                rhs.write_string(&mut str_buf);
+                rhs.write_string(&mut str_buf, num_fmt);
                 str_buf[0..midpoint].partial_cmp(&str_buf[midpoint..])
             }
         }
+    }
+}
+
+impl PartialEq for AwkValue<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.eq_fmt(other, crate::vm::numfmt::DEFAULT_NUM_FMT)
+    }
+}
+
+impl PartialOrd for AwkValue<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.partial_cmp_fmt(other, crate::vm::numfmt::DEFAULT_NUM_FMT)
     }
 }
 
@@ -760,6 +793,20 @@ impl From<RcVec<u8>> for Value<'_> {
     fn from(value: RcVec<u8>) -> Self {
         Value::new_string(value)
     }
+}
+
+fn float_to_conv_bytes(f: f64, num_fmt: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(16);
+    crate::vm::numfmt::write_number(f, num_fmt, &mut buf);
+    buf
+}
+
+fn float_string_eq(f: f64, s: &[u8], num_fmt: &[u8]) -> bool {
+    float_to_conv_bytes(f, num_fmt) == s
+}
+
+fn float_string_cmp(f: f64, s: &[u8], num_fmt: &[u8]) -> Option<Ordering> {
+    float_to_conv_bytes(f, num_fmt).as_slice().partial_cmp(s)
 }
 
 pub trait VecAdaptor<T> {

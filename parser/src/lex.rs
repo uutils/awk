@@ -280,6 +280,7 @@ impl TokenExt for Token {
                 | Self::SubsepVariable
                 | Self::FnrVariable
                 | Self::OfmtVariable
+                | Self::ConvfmtVariable
                 | Self::RstartVariable
                 | Self::RlengthVariable
                 | Self::EnvironVariable

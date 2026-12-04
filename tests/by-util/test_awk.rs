@@ -1812,3 +1812,40 @@ fn fatal_error_skips_end() {
         .fails_with_code(2)
         .no_stdout();
 }
+
+#[test]
+fn print_uses_ofmt_and_concat_uses_convfmt() {
+    ucmd()
+        .arg("BEGIN { v = 2 / 7; print v; print v \"\"; OFMT = \"%.3f\"; print v; print v \"\" }")
+        .succeeds()
+        .stdout_only("0.285714\n0.285714\n0.286\n0.285714\n");
+}
+
+#[test]
+fn ofmt_g_rounds_before_choosing_exponent() {
+    // C / gawk: 999999.5 with %.6g → 1e+06 (exponent after rounding).
+    ucmd()
+        .arg("BEGIN { print 999999.5 }")
+        .succeeds()
+        .stdout_only("1e+06\n");
+}
+
+#[test]
+fn convfmt_controls_equality_match_concat_keys_and_record() {
+    ucmd()
+        .arg(
+            r#"BEGIN {
+                CONVFMT = "%.2f"
+                x = 0.1
+                print (x == "0.10")
+                print (x ~ /^0\.10$/)
+                print x ""
+                a[x] = 1
+                print (0.1 in a)
+                $0 = x
+                print $0
+            }"#,
+        )
+        .succeeds()
+        .stdout_only("1\n1\n0.10\n1\n0.10\n");
+}
