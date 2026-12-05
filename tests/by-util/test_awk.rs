@@ -1690,6 +1690,20 @@ fn strtonum_reads_the_leading_number() {
 }
 
 #[test]
+fn assigning_a_scalar_to_an_array_is_fatal() {
+    for program in [
+        r#"BEGIN { x[1] = 1; x = 2; print "alive" }"#,
+        r#"BEGIN { x["a"]; x = "s"; print "alive" }"#,
+    ] {
+        ucmd()
+            .arg(program)
+            .fails_with_code(2)
+            .stdout_is("")
+            .stderr_contains("Attempted to use an array as a scalar value!");
+    }
+}
+
+#[test]
 fn negative_nf_is_fatal() {
     // (program, input, reported value)
     let cases = [

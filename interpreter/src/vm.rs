@@ -923,7 +923,11 @@ impl Place {
                 Ok(())
             }
             PlaceTy::UserVal => {
-                *intrp.symbols.user_mut(unsafe { self.arg.usr }) = val;
+                let var = intrp.symbols.user_mut(unsafe { self.arg.usr });
+                if var.is_array() {
+                    return Err(InterpreterError::ScalarUseOfArrary(span));
+                }
+                *var = val;
                 Ok(())
             }
             PlaceTy::BtInVal => intrp.sync_btin_write(unsafe { self.arg.sys }, val, span),
