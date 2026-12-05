@@ -1938,7 +1938,7 @@ fn negative_field_index_is_fatal() {
             .pipe_in(input)
             .fails_with_code(2)
             .stdout_is("")
-            .stderr_contains("Attempt to access field")
+            .stderr_contains("Attempted to access negative field")
             .stderr_does_not_contain("panicked");
     }
 }
