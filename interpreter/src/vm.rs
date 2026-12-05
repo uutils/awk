@@ -562,7 +562,12 @@ impl<'a> Interpreter<'a> {
                 let _ = self.record.resize(n, &mut self.symbols, self.mode);
                 return Ok(()); // auto-updated
             }
-            BuiltInVar::Fs => self.record.enable_fs_splitting(&val, self.mode),
+            BuiltInVar::Fs => {
+                // The new FS only applies to the next record: split the current
+                // one with the old FS before it changes.
+                let _ = self.record.nf(&mut self.symbols, self.mode);
+                self.record.enable_fs_splitting(&val, self.mode);
+            }
             BuiltInVar::Fpat => self.record.enable_fpat_splitting(),
             BuiltInVar::Fieldwidths => self
                 .record

@@ -353,8 +353,8 @@ impl Record {
     }
 
     pub fn enable_fs_splitting(&mut self, fs: &Value, mode: ExecMode) {
+        // Fields already split keep the old FS: the new one is for the next record.
         self.split_mode = SplitMode::from_fs(fs, mode);
-        self.invalidate();
     }
 
     pub fn enable_fpat_splitting(&mut self) {
