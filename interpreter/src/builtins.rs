@@ -92,6 +92,10 @@ impl<'a> Interpreter<'a> {
             BuiltinFunction::Strtonum => {
                 Ok(Value::new_num(strtonum(&require_args(args, 1, 1)?[0])))
             }
+            BuiltinFunction::Systime => {
+                require_args(args, 0, 0)?;
+                Ok(Value::new_num(systime()))
+            }
             BuiltinFunction::Typeof => Ok(require_args(args, 1, 1)?[0].type_of()),
             BuiltinFunction::Isarray => {
                 let v = &require_args(args, 1, 1)?[0];
@@ -110,7 +114,6 @@ impl<'a> Interpreter<'a> {
             | BuiltinFunction::System
             | BuiltinFunction::Rand
             | BuiltinFunction::Srand
-            | BuiltinFunction::Systime
             | BuiltinFunction::Mktime
             | BuiltinFunction::Strftime
             | BuiltinFunction::Asort
@@ -143,6 +146,15 @@ const fn require_args<'a, 'b>(
         return Err(BuiltinError::Arity { expected, given });
     }
     Ok(args)
+}
+
+/// Seconds since the Epoch, as `systime()` returns them.
+fn systime() -> f64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs() as f64)
 }
 
 fn value_length(v: &Value) -> usize {

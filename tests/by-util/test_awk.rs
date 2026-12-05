@@ -1917,6 +1917,39 @@ fn debug_with_program_file_does_not_panic() {
 }
 
 #[test]
+fn systime_is_the_current_time_in_whole_seconds() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let now = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let before = now();
+    let out = ucmd().arg("BEGIN { print systime() }").succeeds();
+    let after = now();
+    let secs: u64 = out.stdout_str().trim_end().parse().unwrap();
+    assert!(
+        (before..=after).contains(&secs),
+        "{secs} not in {before}..={after}"
+    );
+
+    ucmd()
+        .arg("BEGIN { t = systime(); print (t == int(t)), typeof(t) }")
+        .succeeds()
+        .stdout_only("1 number\n");
+}
+
+#[test]
+fn systime_takes_no_arguments() {
+    ucmd()
+        .arg("BEGIN { print systime(1) }")
+        .fails()
+        .stdout_is("");
+}
+
+#[test]
 fn int_keeps_values_beyond_i32() {
     ucmd()
         .arg("BEGIN { print int(3000000000.7), int(-3000000000.7), int(2^31) + 1 }")
