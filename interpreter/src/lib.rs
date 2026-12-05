@@ -78,6 +78,8 @@ pub enum InterpreterError {
     NegativeNf(AriadneSpan, i32),
     #[error("Attempted to access negative field `{1}`!")]
     NegativeField(AriadneSpan, i32),
+    #[error("Attempted to use negative value `{1}` in a bitwise operation!")]
+    NegativeBitwiseOperand(AriadneSpan, String),
     #[error("{1}")]
     Regex(AriadneSpan, RegexError),
 }
@@ -95,7 +97,10 @@ impl InterpreterError {
             | Self::UnknownFunction(span)
             | Self::InvalidFieldwidths(span)
             | Self::NegativeNf(span, _)
-            | Self::NegativeField(span, _) => self.add_diagnostic_cached(store, span.clone()),
+            | Self::NegativeField(span, _)
+            | Self::NegativeBitwiseOperand(span, _) => {
+                self.add_diagnostic_cached(store, span.clone());
+            }
         }
     }
 }
@@ -116,7 +121,8 @@ impl Diagnostic for InterpreterError {
             | &Self::UnknownFunction(AriadneSpan(_, span))
             | &Self::InvalidFieldwidths(AriadneSpan(_, span))
             | &Self::NegativeNf(AriadneSpan(_, span), _)
-            | &Self::NegativeField(AriadneSpan(_, span), _) => Some(span),
+            | &Self::NegativeField(AriadneSpan(_, span), _)
+            | &Self::NegativeBitwiseOperand(AriadneSpan(_, span), _) => Some(span),
         }
     }
     fn add_labels(&self, span: AriadneSpan, report: &mut ReportBuilder<AriadneSpan>) {
@@ -173,6 +179,11 @@ impl Diagnostic for InterpreterError {
                 so the range of existing fields is `$1` to `$NF`.\nIf subtracting from a field \
                 index, compare against `NF` first to avoid negative field reads;\ne.g., by \
                 checking `NF > 2` before reading `$(NF - 2)`."
+            }
+            Self::NegativeBitwiseOperand(_, _) => {
+                "`and`, `or`, `xor`, `compl`, `lshift` and `rshift` operate on non-negative \
+                integers, so a negative operand or shift count is always fatal.\nUse a \
+                non-negative value, e.g. `and(x, 255)` instead of `and(-1, 255)`."
             }
             _ => return,
         };
