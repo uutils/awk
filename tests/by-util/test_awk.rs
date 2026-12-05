@@ -1970,3 +1970,23 @@ fn non_negative_bitwise_operands_still_work() {
         .succeeds()
         .stdout_is("8 14 6 16 4\n");
 }
+
+#[test]
+fn fs_assignment_applies_to_the_next_record() {
+    // The record already read keeps the FS it was read with.
+    ucmd()
+        .arg(r#"{ FS = ":"; print $1 }"#)
+        .pipe_in("a:b c\nd:e f\n")
+        .succeeds()
+        .stdout_is("a:b\nd\n");
+    ucmd()
+        .arg(r#"BEGIN { $0 = "a:b"; FS = ":"; print $1; $0 = "c:d"; print $1 }"#)
+        .succeeds()
+        .stdout_is("a:b\nc\n");
+    // Assigning $0 again re-splits with the new FS.
+    ucmd()
+        .arg(r#"{ FS = ":"; $0 = $0; print $1 }"#)
+        .pipe_in("a:b c\nd:e f\n")
+        .succeeds()
+        .stdout_is("a\nd\n");
+}
