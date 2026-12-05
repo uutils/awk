@@ -1942,3 +1942,31 @@ fn negative_field_index_is_fatal() {
             .stderr_does_not_contain("panicked");
     }
 }
+
+#[test]
+fn negative_bitwise_operand_is_fatal() {
+    for program in [
+        "BEGIN { print lshift(1, -1) }",
+        "BEGIN { print rshift(8, -1) }",
+        "BEGIN { print lshift(-1, 1) }",
+        "BEGIN { print and(-1, 3) }",
+        "BEGIN { print or(1, -2) }",
+        "BEGIN { print xor(1, 2, -3) }",
+        "BEGIN { print compl(-1) }",
+    ] {
+        ucmd()
+            .arg(program)
+            .fails_with_code(2)
+            .stdout_is("")
+            .stderr_contains("Attempted to use negative value")
+            .stderr_does_not_contain("panicked");
+    }
+}
+
+#[test]
+fn non_negative_bitwise_operands_still_work() {
+    ucmd()
+        .arg("BEGIN { print and(12, 10), or(12, 10), xor(12, 10), lshift(1, 4), rshift(16, 2) }")
+        .succeeds()
+        .stdout_is("8 14 6 16 4\n");
+}
