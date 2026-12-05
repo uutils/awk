@@ -76,7 +76,7 @@ pub enum InterpreterError {
     InvalidFieldwidths(AriadneSpan),
     #[error("NF set to negative value `{1}`!")]
     NegativeNf(AriadneSpan, i32),
-    #[error("Attempt to access field `{1}`!")]
+    #[error("Attempted to access negative field `{1}`!")]
     NegativeField(AriadneSpan, i32),
     #[error("{1}")]
     Regex(AriadneSpan, RegexError),
@@ -168,8 +168,11 @@ impl Diagnostic for InterpreterError {
                 empties it (matching gawk)."
             }
             Self::NegativeField(_, _) => {
-                "Fields are numbered from 0 (the whole record), so a negative index such as \
-                `$(NF - 5)` on a short record is an error (matching gawk)."
+                "Record fields are numbered with positive integers starting at one, with `$0` \
+                being the whole record.\nThe built-in variable `NF` holds the number of fields, \
+                so the range of existing fields is `$1` to `$NF`.\nIf subtracting from a field \
+                index, compare against `NF` first to avoid negative field reads;\ne.g., by \
+                checking `NF > 2` before reading `$(NF - 2)`."
             }
             _ => return,
         };
