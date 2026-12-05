@@ -385,10 +385,16 @@ impl Record {
             // An empty record has no fields, whatever FS is
             self.init_fields().1
         } else {
+            // In paragraph mode (`RS = ""`) a newline also separates fields
+            // when `FS` is a single character (a regexp `FS` is used as is).
+            let paragraph = symbols.rs.to_bytes().is_empty();
             match self.split_mode {
                 SplitMode::FsWhitespace => self.fs_whitespace_split(),
                 SplitMode::FsRegex => {
                     return self.fs_regex_split(&symbols.fs.to_bytes(), mode);
+                }
+                SplitMode::FsSingleChar(c) if paragraph && c != '\n' => {
+                    return self.fs_regex_split(&char_or_newline_regex(c), mode);
                 }
                 SplitMode::FsSingleChar(c) => self.fs_char_split(c),
                 SplitMode::FsFieldPerChar => self.fs_all_split(),
@@ -711,6 +717,21 @@ impl SplitMode {
             _ => Self::FsRegex,
         }
     }
+}
+
+/// Regex matching the literal character `c` or a newline.
+fn char_or_newline_regex(c: char) -> Vec<u8> {
+    let mut re = Vec::new();
+    if matches!(c, '^' | ']' | '\\') {
+        re.push(b'\\');
+        re.extend_from_slice(c.to_string().as_bytes());
+    } else {
+        re.push(b'[');
+        re.extend_from_slice(c.to_string().as_bytes());
+        re.push(b']');
+    }
+    re.extend_from_slice(b"|\n");
+    re
 }
 
 trait SplitByExt {

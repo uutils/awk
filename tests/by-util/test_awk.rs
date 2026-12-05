@@ -1923,3 +1923,25 @@ fn int_keeps_values_beyond_i32() {
         .succeeds()
         .stdout_is("3000000000 -3000000000 2147483649\n");
 }
+
+#[test]
+fn paragraph_mode_newline_separates_fields() {
+    // With RS = "", a newline also separates fields when FS is one character.
+    // (FS, input, expected NF per record)
+    for (fs, input, expected) in [
+        (":", "a:b\nc:d\n\n\ne\n", "4\n1\n"),
+        ("|", "a|b\nc|d\n\ne\n", "4\n1\n"),
+        ("\\t", "a\tb\nc\n\nd\n", "3\n1\n"),
+    ] {
+        ucmd()
+            .args(&["-F", fs, r#"BEGIN { RS = "" } { print NF }"#])
+            .pipe_in(input)
+            .succeeds()
+            .stdout_is(expected);
+    }
+    ucmd()
+        .arg(r#"BEGIN { RS = ""; FS = ":" } { print $3 }"#)
+        .pipe_in("a:b\nc:d\n")
+        .succeeds()
+        .stdout_is("c\n");
+}
