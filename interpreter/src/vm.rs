@@ -199,7 +199,9 @@ impl<'a> Interpreter<'a> {
             match instr {
                 Instruction::LoadF { dest, arg, ty } => {
                     let place = self.get_val(arg, ty, metadata, Value::to_int)?;
-                    let place = usize::try_from(place).unwrap(); // TODO: error handle
+                    let place = usize::try_from(place).map_err(|_| {
+                        InterpreterError::NegativeField(self.get_span(metadata), place)
+                    })?;
                     let val = match self.record.get_val(place, &mut self.symbols, self.mode) {
                         Ok(val) => val,
                         Err(e) => return Err(InterpreterError::Regex(self.get_span(metadata), e)),
@@ -374,7 +376,9 @@ impl<'a> Interpreter<'a> {
                 }
                 Instruction::StoreF { dest, src, arg, ty, tys } => {
                     let place = self.get_val(src, tys, metadata, Value::to_int)?;
-                    let place = usize::try_from(place).unwrap(); // TODO: error handle
+                    let place = usize::try_from(place).map_err(|_| {
+                        InterpreterError::NegativeField(self.get_span(metadata), place)
+                    })?;
                     let val = self.get_val(arg, ty, metadata, Value::clone)?;
 
                     self.record
