@@ -25,11 +25,15 @@ use parser::ProgramSource;
 #[clap(version, name = "uutils AWK")]
 #[clap(about = ::std::concat!("uutils awk ", ::std::env!("CARGO_PKG_VERSION")))]
 pub struct Args {
-    #[arg(required_unless_present_any = ["file", "source"])]
+    /// The program text unless -f or --source gives it, then the inputs and assignments,
+    /// kept as typed for `ARGV`. Options end at the first of them, as in gawk.
+    #[arg(required_unless_present_any = ["file", "source"], trailing_var_arg = true)]
+    pub operands: Vec<OsString>,
+    #[arg(skip)]
     pub code: Option<OsString>,
     #[command(flatten)]
     pub program: ProgramSources,
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    #[arg(skip)]
     pub read_queue: Vec<ArgQueueItem>,
     #[arg(short = 'F', long)]
     pub field_separator: Option<OsString>,
@@ -101,19 +105,21 @@ pub struct Args {
 
 impl Args {
     /// Parses the command line like `try_parse_from`, then settles the operands:
-    /// with -f or --source the first operand is an input, and no inputs means stdin.
+    /// without -f or --source the first one is the program text, and no inputs means stdin.
     pub fn try_parse_args<I, T>(itr: I) -> Result<Self, Error>
     where
         I: IntoIterator<Item = T>,
         T: Into<OsString> + Clone,
     {
         let mut args = Self::try_parse_from(itr)?;
-        if !args.program.0.is_empty()
-            && let Some(operand) = args.code.take()
-        {
-            args.read_queue
-                .insert(0, ArgQueueItem::from_operand(&operand));
+        if args.program.0.is_empty() && !args.operands.is_empty() {
+            args.code = Some(args.operands.remove(0));
         }
+        args.read_queue = args
+            .operands
+            .iter()
+            .map(|operand| ArgQueueItem::from_operand(operand))
+            .collect();
         if args.read_queue.is_empty() {
             args.read_queue.push(ArgQueueItem::Stdio);
         }
@@ -276,30 +282,6 @@ impl TypedValueParser for KeyValueFactory {
         value: &OsStr,
     ) -> Result<Self::Value, Error> {
         KeyValue::parse_from(value)
-    }
-}
-
-impl TypedValueParser for ArgQueueItemFactory {
-    type Value = ArgQueueItem;
-
-    fn parse_ref(
-        &self,
-        _cmd: &clap::Command,
-        _arg: Option<&clap::Arg>,
-        value: &OsStr,
-    ) -> Result<Self::Value, Error> {
-        Ok(ArgQueueItem::from_operand(value))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ArgQueueItemFactory;
-
-impl ValueParserFactory for ArgQueueItem {
-    type Parser = ArgQueueItemFactory;
-
-    fn value_parser() -> Self::Parser {
-        ArgQueueItemFactory
     }
 }
 
