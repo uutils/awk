@@ -76,6 +76,8 @@ pub enum InterpreterError {
     InvalidFieldwidths(AriadneSpan),
     #[error("NF set to negative value `{1}`!")]
     NegativeNf(AriadneSpan, i32),
+    #[error("Attempted to use negative value `{1}` in a bitwise operation!")]
+    NegativeBitwiseOperand(AriadneSpan, String),
     #[error("{1}")]
     Regex(AriadneSpan, RegexError),
 }
@@ -92,7 +94,10 @@ impl InterpreterError {
             | Self::ArityMismatch(span, _, _)
             | Self::UnknownFunction(span)
             | Self::InvalidFieldwidths(span)
-            | Self::NegativeNf(span, _) => self.add_diagnostic_cached(store, span.clone()),
+            | Self::NegativeNf(span, _)
+            | Self::NegativeBitwiseOperand(span, _) => {
+                self.add_diagnostic_cached(store, span.clone());
+            }
         }
     }
 }
@@ -112,7 +117,8 @@ impl Diagnostic for InterpreterError {
             | &Self::ArityMismatch(AriadneSpan(_, span), _, _)
             | &Self::UnknownFunction(AriadneSpan(_, span))
             | &Self::InvalidFieldwidths(AriadneSpan(_, span))
-            | &Self::NegativeNf(AriadneSpan(_, span), _) => Some(span),
+            | &Self::NegativeNf(AriadneSpan(_, span), _)
+            | &Self::NegativeBitwiseOperand(AriadneSpan(_, span), _) => Some(span),
         }
     }
     fn add_labels(&self, span: AriadneSpan, report: &mut ReportBuilder<AriadneSpan>) {
@@ -162,6 +168,11 @@ impl Diagnostic for InterpreterError {
                 "NF is the number of fields in the current record, so it cannot be negative. \
                 Assigning a smaller\nnon-negative value truncates the record, and assigning 0 \
                 empties it (matching gawk)."
+            }
+            Self::NegativeBitwiseOperand(_, _) => {
+                "`and`, `or`, `xor`, `compl`, `lshift` and `rshift` operate on non-negative \
+                integers, so a negative operand or shift count is always fatal.\nUse a \
+                non-negative value, e.g. `and(x, 255)` instead of `and(-1, 255)`."
             }
             _ => return,
         };
