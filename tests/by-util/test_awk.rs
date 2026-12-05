@@ -1923,3 +1923,22 @@ fn int_keeps_values_beyond_i32() {
         .succeeds()
         .stdout_is("3000000000 -3000000000 2147483649\n");
 }
+
+#[test]
+fn negative_field_index_is_fatal() {
+    // (program, input)
+    let cases = [
+        ("{ print $-1 }", "a b\n"),
+        ("{ print $(NF - 5) }", "a b\n"),
+        (r#"{ $-2 = "x"; print "alive" }"#, "a b\n"),
+    ];
+    for (program, input) in cases {
+        ucmd()
+            .arg(program)
+            .pipe_in(input)
+            .fails_with_code(2)
+            .stdout_is("")
+            .stderr_contains("Attempt to access field")
+            .stderr_does_not_contain("panicked");
+    }
+}
