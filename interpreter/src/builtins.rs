@@ -57,9 +57,9 @@ impl<'a> Interpreter<'a> {
         args: &[Value<'a>],
     ) -> Result<Value<'a>, BuiltinError> {
         match fun {
-            BuiltinFunction::Int => {
-                Ok(Value::new_num(require_args(args, 1, 1)?[0].to_int() as f64))
-            }
+            BuiltinFunction::Int => Ok(Value::new_num(
+                require_args(args, 1, 1)?[0].to_num().trunc(),
+            )),
             BuiltinFunction::Sqrt => {
                 Ok(Value::new_num(require_args(args, 1, 1)?[0].to_num().sqrt()))
             }
@@ -318,6 +318,21 @@ mod tests {
                     .unwrap()
                     .to_num(),
                 -3.
+            );
+            // Values beyond the i32 range, and NaN, are kept as they are.
+            assert_eq!(
+                intrp
+                    .call_builtin(BuiltinFunction::Int, &[Value::new_num(3e9 + 0.5)])
+                    .unwrap()
+                    .to_num(),
+                3e9
+            );
+            assert!(
+                intrp
+                    .call_builtin(BuiltinFunction::Int, &[Value::new_num(f64::NAN)])
+                    .unwrap()
+                    .to_num()
+                    .is_nan()
             );
         });
     }

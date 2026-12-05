@@ -1948,3 +1948,11 @@ fn systime_takes_no_arguments() {
         .fails()
         .stdout_is("");
 }
+
+#[test]
+fn int_keeps_values_beyond_i32() {
+    ucmd()
+        .arg("BEGIN { print int(3000000000.7), int(-3000000000.7), int(2^31) + 1 }")
+        .succeeds()
+        .stdout_is("3000000000 -3000000000 2147483649\n");
+}
