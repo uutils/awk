@@ -32,13 +32,18 @@ const BIT_MASK: u64 = (1u64 << 53) - 1;
 pub(crate) enum BuiltinError {
     /// Wrong number of arguments; `expected` is the arity bound shown to the user.
     Arity { expected: u8, given: u8 },
+    /// A negative number was passed to a bitwise function.
+    NegativeOperand(f64),
 }
 
 impl BuiltinError {
-    pub(crate) const fn into_interpreter_error(self, span: AriadneSpan) -> InterpreterError {
+    pub(crate) fn into_interpreter_error(self, span: AriadneSpan) -> InterpreterError {
         match self {
             Self::Arity { expected, given } => {
                 InterpreterError::ArityMismatch(span, expected, given)
+            }
+            Self::NegativeOperand(n) => {
+                InterpreterError::NegativeBitwiseOperand(span, n.to_string())
             }
         }
     }
@@ -84,7 +89,7 @@ impl<'a> Interpreter<'a> {
             BuiltinFunction::Or => bitwise_variadic(args, |a, b| a | b),
             BuiltinFunction::Xor => bitwise_variadic(args, |a, b| a ^ b),
             BuiltinFunction::Compl => {
-                let n = to_bits(&require_args(args, 1, 1)?[0]);
+                let n = to_bits(&require_args(args, 1, 1)?[0])?;
                 Ok(Value::new_num((BIT_MASK ^ n) as f64))
             }
             BuiltinFunction::Lshift => shift(args, true),
@@ -208,22 +213,21 @@ fn bitwise_variadic<'a>(
     op: impl Fn(u64, u64) -> u64,
 ) -> Result<Value<'a>, BuiltinError> {
     let args = require_args(args, 2, u8::MAX)?;
-    let mut acc = to_bits(&args[0]);
+    let mut acc = to_bits(&args[0])?;
     for arg in &args[1..] {
-        acc = op(acc, to_bits(arg)) & BIT_MASK;
+        acc = op(acc, to_bits(arg)?) & BIT_MASK;
     }
     Ok(Value::new_num(acc as f64))
 }
 
 fn shift<'a>(args: &[Value<'a>], left: bool) -> Result<Value<'a>, BuiltinError> {
     let args = require_args(args, 2, 2)?;
-    let shift = args[1].to_int();
-    if shift < 0 {
-        // FIXME: gawk fatals on negative shift counts; wire a proper runtime error.
-        return Ok(Value::new_num(0.));
+    let n = to_bits(&args[0])?;
+    let count = args[1].to_num();
+    if count < 0. {
+        return Err(BuiltinError::NegativeOperand(count.trunc()));
     }
-    let shift = shift as u32;
-    let n = to_bits(&args[0]);
+    let shift = args[1].to_int() as u32;
     let result = if shift >= 64 {
         0
     } else if left {
@@ -234,13 +238,15 @@ fn shift<'a>(args: &[Value<'a>], left: bool) -> Result<Value<'a>, BuiltinError> 
     Ok(Value::new_num(result as f64))
 }
 
-fn to_bits(v: &Value) -> u64 {
+fn to_bits(v: &Value) -> Result<u64, BuiltinError> {
     let n = v.to_num();
-    // FIXME: gawk fatals on negative bitwise operands; do not coerce to 0.
-    if !n.is_finite() || n < 0. {
-        return 0;
+    if n < 0. {
+        return Err(BuiltinError::NegativeOperand(n.trunc()));
     }
-    (n.trunc() as u64) & BIT_MASK
+    if !n.is_finite() {
+        return Ok(0);
+    }
+    Ok((n.trunc() as u64) & BIT_MASK)
 }
 
 fn strtonum(v: &Value) -> f64 {
@@ -443,7 +449,6 @@ mod tests {
         ));
     }
 
-    #[ignore = "FIXME: gawk fatals on negative shift counts"]
     #[test]
     fn negative_shift_is_fatal() {
         with_intrp(|intrp| {
@@ -458,7 +463,6 @@ mod tests {
         });
     }
 
-    #[ignore = "FIXME: gawk fatals on negative bitwise operands"]
     #[test]
     fn negative_bitwise_operand_is_fatal() {
         with_intrp(|intrp| {
