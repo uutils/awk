@@ -11,7 +11,7 @@ use ahash::RandomState;
 use bumpalo::Bump;
 use indexmap_allocator_api::IndexMap;
 use itertools::Itertools;
-use memchr::{memchr_iter, memchr3_iter};
+use memchr::{memchr_iter, memchr2_iter, memchr3_iter};
 use minrx::RegexError;
 use parser::{Identifier, Span, SpanExt};
 use smallvec::SmallVec;
@@ -122,6 +122,10 @@ enum SplitMode {
     FsWhitespace,
     FsRegex,
     FsSingleChar(char),
+    /// A single-byte `FS` in paragraph mode (`RS = ""`), where a newline
+    /// separates fields too (not for a multibyte `FS`, which gawk treats as a
+    /// regexp).
+    FsCharOrNewline(char),
     FsFieldPerChar,
     FsPosixEmpty,
     Fpat,
@@ -352,8 +356,19 @@ impl Record {
         Ok(Value::new_int(fields.len() as i32 - 1))
     }
 
-    pub fn enable_fs_splitting(&mut self, fs: &Value, mode: ExecMode) {
-        self.split_mode = SplitMode::from_fs(fs, mode);
+    pub fn enable_fs_splitting(&mut self, fs: &Value, rs: &Value, mode: ExecMode) {
+        self.split_mode = SplitMode::from_fs(fs, rs, mode);
+    }
+
+    /// Follows `RS` for the splitting mode: in paragraph mode (`RS = ""`) a
+    /// newline also separates fields when `FS` is a single character.
+    pub fn sync_rs_splitting(&mut self, rs: &Value) {
+        self.split_mode = match self.split_mode {
+            SplitMode::FsSingleChar(c) | SplitMode::FsCharOrNewline(c) => {
+                SplitMode::single_char(c, rs)
+            }
+            other => other,
+        };
     }
 
     pub const fn enable_fpat_splitting(&mut self) {
@@ -382,18 +397,13 @@ impl Record {
             // An empty record has no fields, whatever FS is
             self.init_fields().1
         } else {
-            // In paragraph mode (`RS = ""`) a newline also separates fields
-            // when `FS` is a single character (a regexp `FS` is used as is).
-            let paragraph = symbols.rs.to_bytes().is_empty();
             match self.split_mode {
                 SplitMode::FsWhitespace => self.fs_whitespace_split(),
                 SplitMode::FsRegex => {
                     return self.fs_regex_split(&symbols.fs.to_bytes(), mode);
                 }
-                SplitMode::FsSingleChar(c) if paragraph && c != '\n' => {
-                    return self.fs_regex_split(&char_or_newline_regex(c), mode);
-                }
                 SplitMode::FsSingleChar(c) => self.fs_char_split(c),
+                SplitMode::FsCharOrNewline(c) => self.fs_char_or_newline_split(c as u8),
                 SplitMode::FsFieldPerChar => self.fs_all_split(),
                 SplitMode::FsPosixEmpty => self.fs_empty_posix_split(),
                 SplitMode::Fpat => {
@@ -474,6 +484,17 @@ impl Record {
                 .split_by(raw.len())
                 // Leading and trailing blanks don't start or end a field
                 .filter(|span| !span.is_empty()),
+        );
+        buf
+    }
+
+    /// Splits on an ASCII character or a newline (paragraph mode).
+    fn fs_char_or_newline_split(&mut self, c: u8) -> &mut Vec<Span> {
+        let (raw, buf) = self.init_fields();
+        buf.extend(
+            memchr2_iter(c, b'\n', raw)
+                .map(|i| Span::from(i..i + 1))
+                .split_by(raw.len()),
         );
         buf
     }
@@ -697,30 +718,23 @@ impl Record {
 }
 
 impl SplitMode {
-    fn from_fs(fs: &Value, mode: ExecMode) -> Self {
+    fn from_fs(fs: &Value, rs: &Value, mode: ExecMode) -> Self {
         match &*fs.to_bytes() {
             b" " => Self::FsWhitespace,
-            fs if let Some(c) = exactly_one_char(fs) => Self::FsSingleChar(c),
+            fs if let Some(c) = exactly_one_char(fs) => Self::single_char(c, rs),
             b"" if let ExecMode::Posix = mode => Self::FsPosixEmpty,
             b"" => Self::FsFieldPerChar,
             _ => Self::FsRegex,
         }
     }
-}
 
-/// Regex matching the literal character `c` or a newline.
-fn char_or_newline_regex(c: char) -> Vec<u8> {
-    let mut re = Vec::new();
-    if matches!(c, '^' | ']' | '\\') {
-        re.push(b'\\');
-        re.extend_from_slice(c.to_string().as_bytes());
-    } else {
-        re.push(b'[');
-        re.extend_from_slice(c.to_string().as_bytes());
-        re.push(b']');
+    fn single_char(c: char, rs: &Value) -> Self {
+        if c.is_ascii() && c != '\n' && rs.to_bytes().is_empty() {
+            Self::FsCharOrNewline(c)
+        } else {
+            Self::FsSingleChar(c)
+        }
     }
-    re.extend_from_slice(b"|\n");
-    re
 }
 
 trait SplitByExt {
