@@ -1990,3 +1990,85 @@ fn fs_assignment_applies_to_the_next_record() {
         .succeeds()
         .stdout_is("a\nd\n");
 }
+
+#[test]
+fn fpat_and_fieldwidths_assignment_apply_to_the_next_record() {
+    // Like FS, a new FPAT or FIELDWIDTHS only applies from the next record on.
+    // (program, input, expected stdout)
+    let cases = [
+        (
+            r#"{ FPAT = "[^:]+"; print $1 }"#,
+            "a:b c\nd:e f\n",
+            "a:b\nd\n",
+        ),
+        (
+            r#"{ FIELDWIDTHS = "2 2"; print $1 }"#,
+            "a:b c\nd:e f\n",
+            "a:b\nd:\n",
+        ),
+        (
+            r#"BEGIN { FPAT = "[^:]+" } { print $1; FPAT = "[^ ]+"; print $1 }"#,
+            "a:b c\n",
+            "a\na\n",
+        ),
+        (
+            r#"BEGIN { FIELDWIDTHS = "1 1" } { print $1; FIELDWIDTHS = "3 1"; print $1 }"#,
+            "a:b c\n",
+            "a\na\n",
+        ),
+        // Assigning $0 again re-splits with the new setting.
+        (r#"{ FPAT = "[^:]+"; $0 = $0; print $1 }"#, "a:b c\n", "a\n"),
+    ];
+    for (program, input, expected) in cases {
+        ucmd()
+            .arg(program)
+            .pipe_in(input)
+            .succeeds()
+            .stdout_is(expected);
+    }
+}
+
+#[test]
+fn separator_mode_switch_applies_to_the_next_record() {
+    // Going from one splitting mode to another keeps the current record's fields.
+    // (program, input, expected stdout)
+    let cases = [
+        (
+            r#"{ FS = ":"; print $1; FPAT = "[^ ]+"; print $1 }"#,
+            "a:b c\n",
+            "a:b\na:b\n",
+        ),
+        (
+            r#"BEGIN { FPAT = "[^:]+" } { print $1; FS = ":"; print $1 }"#,
+            "a:b c\n",
+            "a\na\n",
+        ),
+        (
+            r#"BEGIN { FIELDWIDTHS = "1 1" } { print $1; FS = ":"; print $1 }"#,
+            "a:b c\n",
+            "a\na\n",
+        ),
+        (
+            r#"{ FIELDWIDTHS = "3 1"; print $1; FS = ":"; print $1 }"#,
+            "a:b c\n",
+            "a:b\na:b\n",
+        ),
+        (
+            r#"BEGIN { FS = ":" } { FIELDWIDTHS = "3 1"; print $1 }"#,
+            "a:b c\n",
+            "a\n",
+        ),
+        (
+            r#"{ FS = ":"; FPAT = "[^ ]+"; print $1 }"#,
+            "a:b c\nd:e f\n",
+            "a:b\nd:e\n",
+        ),
+    ];
+    for (program, input, expected) in cases {
+        ucmd()
+            .arg(program)
+            .pipe_in(input)
+            .succeeds()
+            .stdout_is(expected);
+    }
+}
