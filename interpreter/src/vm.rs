@@ -187,12 +187,20 @@ impl<'a> Interpreter<'a> {
         self.run_chunk(&bc.code, &bc.metadata)
     }
 
+    fn run_chunk(&mut self, bytecode: &[Instruction], metadata: &[MetaId]) -> Result<Signal> {
+        let sig = self.eval_loop(bytecode, metadata);
+        if let Ok(Signal::Terminal(_)) = sig {
+            self.unwind();
+        }
+        sig
+    }
+
     /// This giant function executes instructions. Right now it handles
     /// instruction fetch and decode; operator fetch and decode; and includes
     /// all instruction handlers. We really want to move this to computed goto
     /// by using tail-calls into a handler table, but the feature is yet to be
     /// finished.
-    fn run_chunk(&mut self, bytecode: &[Instruction], metadata: &[MetaId]) -> Result<Signal> {
+    fn eval_loop(&mut self, bytecode: &[Instruction], metadata: &[MetaId]) -> Result<Signal> {
         while let Some(&instr) = bytecode.get(self.program_counter as usize)
             && self.program_counter < self.code_end
         {
@@ -650,6 +658,13 @@ impl<'a> Interpreter<'a> {
     ) -> IoResult<Result<Signal>> {
         self.program_counter += 1;
         Ok(self.run_chunk(&bytecode.code, &bytecode.metadata))
+    }
+
+    fn unwind(&mut self) {
+        if let Some(btm) = self.frames.first() {
+            self.reg_offset = btm.prev_reg_offset;
+        }
+        self.frames.clear();
     }
 
     fn print_req(
