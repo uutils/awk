@@ -651,7 +651,8 @@ impl<'a> Interpreter<'a> {
     /// Sets FS before any rule runs, as `-F` does.
     pub fn set_field_separator(&mut self, fs: &[u8]) {
         let val = Value::new_string(fs.into());
-        self.record.enable_fs_splitting(&val, self.mode);
+        self.record
+            .enable_fs_splitting(&val, &self.symbols.rs, self.mode);
         *self.symbols.get_btin_mut(BuiltInVar::Fs) = val;
     }
 
@@ -662,9 +663,12 @@ impl<'a> Interpreter<'a> {
         val: Value<'a>,
         span: AriadneSpan,
     ) -> Result<()> {
-        // A new FS, FPAT or FIELDWIDTHS only applies from the next record on:
+        // A new FS, RS, FPAT or FIELDWIDTHS only applies from the next record on:
         // split the current record with the old settings before they change.
-        if let BuiltInVar::Fs | BuiltInVar::Fpat | BuiltInVar::Fieldwidths = sys {
+        if matches!(
+            sys,
+            BuiltInVar::Fs | BuiltInVar::Rs | BuiltInVar::Fpat | BuiltInVar::Fieldwidths
+        ) {
             self.record
                 .nf(&mut self.symbols, self.mode)
                 .map_err(|e| InterpreterError::Regex(span.clone(), e))?;
@@ -680,7 +684,11 @@ impl<'a> Interpreter<'a> {
                 let _ = self.record.resize(n, &mut self.symbols, self.mode);
                 return Ok(()); // auto-updated
             }
-            BuiltInVar::Fs => self.record.enable_fs_splitting(&val, self.mode),
+            BuiltInVar::Fs => {
+                self.record
+                    .enable_fs_splitting(&val, &self.symbols.rs, self.mode);
+            }
+            BuiltInVar::Rs => self.record.sync_rs_splitting(&val),
             BuiltInVar::Fpat => self.record.enable_fpat_splitting(),
             BuiltInVar::Fieldwidths => self
                 .record

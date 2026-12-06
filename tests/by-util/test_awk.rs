@@ -2159,3 +2159,45 @@ fn paragraph_mode_newline_separates_fields() {
         .succeeds()
         .stdout_is("c\n");
 }
+
+#[test]
+fn paragraph_mode_follows_rs_changes_from_the_next_record() {
+    // (program, input, expected stdout)
+    let cases = [
+        // The record already read keeps the RS it was read with...
+        (
+            r#"BEGIN { FS = ":"; RS = "" } { RS = "\n"; print NF; $0 = $0; print NF }"#,
+            "a:b\nc:d\n\n\ne:f\ng\n",
+            "4\n3\n2\n2\n1\n1\n",
+        ),
+        // ...and leaving or entering paragraph mode is picked up on the way.
+        (
+            r#"BEGIN { FS = ":" } { RS = ""; print NF; $0 = $0; print NF }"#,
+            "a:b\nc:d\ne\n",
+            "2\n2\n3\n3\n",
+        ),
+        (
+            r#"BEGIN { RS = "" } { FS = ":"; print NF; $0 = $0; print NF }"#,
+            "a:b\nc:d\n\ne:f\ng\n",
+            "2\n4\n3\n3\n",
+        ),
+        // A regexp or multibyte FS is used as is.
+        (
+            r#"BEGIN { RS = ""; FS = "::" } { print NF }"#,
+            "a::b\nc::d\n\ne\n",
+            "3\n1\n",
+        ),
+        (
+            r#"BEGIN { RS = ""; FS = "é" } { print NF }"#,
+            "aéb\ncéd\n",
+            "3\n",
+        ),
+    ];
+    for (program, input, expected) in cases {
+        ucmd()
+            .arg(program)
+            .pipe_in(input)
+            .succeeds()
+            .stdout_is(expected);
+    }
+}
