@@ -353,13 +353,11 @@ impl Record {
     }
 
     pub fn enable_fs_splitting(&mut self, fs: &Value, mode: ExecMode) {
-        // Fields already split keep the old FS: the new one is for the next record.
         self.split_mode = SplitMode::from_fs(fs, mode);
     }
 
-    pub fn enable_fpat_splitting(&mut self) {
+    pub const fn enable_fpat_splitting(&mut self) {
         self.split_mode = SplitMode::Fpat;
-        self.invalidate();
     }
 
     /// Enables FIELDWIDTHS mode after validating/parsing `val` once.
@@ -368,7 +366,6 @@ impl Record {
     pub fn enable_fieldwidths_splitting(&mut self, val: &Value) -> Result<(), ()> {
         self.fieldwidths = parse_fieldwidths(&val.to_bytes()).ok_or(())?;
         self.split_mode = SplitMode::Fieldwidths;
-        self.invalidate();
         Ok(())
     }
 
