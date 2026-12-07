@@ -2072,3 +2072,15 @@ fn separator_mode_switch_applies_to_the_next_record() {
             .stdout_is(expected);
     }
 }
+
+#[test]
+fn help_and_version_succeed() {
+    for flag in ["--help", "--version", "-V"] {
+        ucmd().arg(flag).succeeds().stdout_contains("uutils");
+    }
+}
+
+#[test]
+fn unknown_option_fails_with_one() {
+    ucmd().arg("--no-such-option").fails_with_code(1);
+}

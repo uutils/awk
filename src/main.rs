@@ -24,7 +24,7 @@ use parser::{Diagnostic, FileCache, IncludeError, Parser};
 use crate::{
     cli::{Args, KeyValue},
     event::AwkRt,
-    utils::{AWK_FATAL_CODE, EXIT_FAILURE, ensure_consistent_panic, exit_err},
+    utils::{AWK_FATAL_CODE, EXIT_FAILURE, EXIT_SUCCESS, ensure_consistent_panic, exit_err},
 };
 
 fn main() {
@@ -38,7 +38,13 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
         Ok(args) => args,
         Err(msg) => {
             msg.print()?;
-            exit_err(Option::<&str>::None, EXIT_FAILURE)
+            // `--help` and `--version` succeed; a bad command line does not.
+            let code = if msg.use_stderr() {
+                EXIT_FAILURE
+            } else {
+                EXIT_SUCCESS
+            };
+            exit_err(Option::<&str>::None, code)
         }
     };
 
