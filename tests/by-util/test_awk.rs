@@ -2441,3 +2441,10 @@ fn attached_field_separator_keeps_leading_equals() {
         .succeeds()
         .stdout_only("b:c\n");
 }
+
+#[test]
+fn help_and_version_succeed() {
+    for flag in ["--help", "--version", "-V"] {
+        ucmd().arg(flag).succeeds().stdout_contains("uutils");
+    }
+}
