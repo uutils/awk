@@ -557,11 +557,10 @@ impl<'a> Interpreter<'a> {
     ) -> Result<()> {
         // A new FS, FPAT or FIELDWIDTHS only applies from the next record on:
         // split the current record with the old settings before they change.
-        if matches!(
-            sys,
-            BuiltInVar::Fs | BuiltInVar::Fpat | BuiltInVar::Fieldwidths
-        ) {
-            let _ = self.record.nf(&mut self.symbols, self.mode);
+        if let BuiltInVar::Fs | BuiltInVar::Fpat | BuiltInVar::Fieldwidths = sys {
+            self.record
+                .nf(&mut self.symbols, self.mode)
+                .map_err(|e| InterpreterError::Regex(span.clone(), e))?;
         }
         // Apply side effects before writing the value
         match sys {
