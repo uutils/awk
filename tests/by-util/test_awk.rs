@@ -2192,6 +2192,13 @@ fn paragraph_mode_follows_rs_changes_from_the_next_record() {
             "aéb\ncéd\n",
             "3\n",
         ),
+        // Only whole codepoints match: the trailing byte of `©` is not `é`,
+        // and a newline doesn't separate fields.
+        (
+            r#"BEGIN { RS = ""; FS = "é" } { print NF; print $1 "|" $2 }"#,
+            "a©béc\nd\n\néé\n",
+            "2\na©b|c\nd\n3\n|\n",
+        ),
     ];
     for (program, input, expected) in cases {
         ucmd()
