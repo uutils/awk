@@ -2457,3 +2457,10 @@ fn pretty_print_does_not_run_the_program() {
         .no_output();
     assert!(ts.fixtures.read("prog.out").contains(r#"print "ran""#));
 }
+
+#[test]
+fn help_and_version_succeed() {
+    for flag in ["--help", "--version", "-V"] {
+        ucmd().arg(flag).succeeds().stdout_contains("uutils");
+    }
+}
