@@ -2123,3 +2123,17 @@ fn regex_field_separator_skips_null_matches() {
             .stdout_is(expected);
     }
 }
+
+#[test]
+fn ofs_assignment_keeps_the_fields_of_the_record() {
+    // Changing OFS must not split the record again from its rebuilt text.
+    ucmd()
+        .arg(r#"BEGIN { $0 = "a b"; OFS = "-"; $1 = $1; OFS = ":"; print NF, $2; $1 = $1; print }"#)
+        .succeeds()
+        .stdout_is("2:b\na:b\n");
+    ucmd()
+        .arg(r#"{ OFS = "-"; $1 = $1; print; OFS = ":"; $2 = $2; print }"#)
+        .pipe_in("a b\n")
+        .succeeds()
+        .stdout_is("a-b\na:b\n");
+}

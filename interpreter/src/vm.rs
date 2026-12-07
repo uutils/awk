@@ -686,7 +686,6 @@ impl<'a> Interpreter<'a> {
                 .record
                 .enable_fieldwidths_splitting(&val)
                 .map_err(|()| InterpreterError::InvalidFieldwidths(span))?,
-            BuiltInVar::Ofs => self.record.invalidate(),
             _ => {}
         }
         *self.symbols.get_btin_mut(sys) = val;
