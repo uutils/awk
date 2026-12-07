@@ -2072,3 +2072,25 @@ fn separator_mode_switch_applies_to_the_next_record() {
             .stdout_is(expected);
     }
 }
+
+#[test]
+fn regex_field_separator_skips_null_matches() {
+    // A match of the empty string never separates fields, but the search
+    // goes on after it.
+    // (FS, record, expected NF and fields)
+    let cases = [
+        ("a*", "baac", "2 b c\n"),
+        ("b*", "abbc", "2 a c\n"),
+        ("ab|()", "xxab12", "2 xx 12\n"),
+        ("ab|()", "abc def", "2  c def\n"),
+        ("ab|()", "12 34", "1 12 34 \n"),
+    ];
+    for (fs, record, expected) in cases {
+        ucmd()
+            .arg(format!(
+                r#"BEGIN {{ FS = "{fs}"; $0 = "{record}"; print NF, $1, $2 }}"#
+            ))
+            .succeeds()
+            .stdout_is(expected);
+    }
+}
