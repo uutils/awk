@@ -493,22 +493,18 @@ impl Record {
     /// value separator.
     //
     /// # Note:
-    /// GNU appears to finish after the first null match. This is undefined by
-    /// POSIX and gawk behaves the same in POSIX mode. Essentially, this means
-    /// that for `FS = "ab|()"`:
+    /// A null match never separates fields: it is skipped and the search goes
+    /// on after it. For `FS = "ab|()"`:
     ///   * `$0 = "abc def"` is split as `$1 = ""`, `$2 = "c def"`.
     ///   * `$0 = "12 34"` is split as `$1 = "12 34"`.
-    ///
-    /// This may be a bug and is historically inconsistent; we encapsulate this
-    /// in the `let matches = ...` statement below. Removing it matches just
-    /// like the empty `FS`, except for a possible leading null match.
+    ///   * `$0 = "xxab12"` is split as `$1 = "xx"`, `$2 = "12"`.
     fn fs_regex_split(&mut self, fs: &[u8], mode: ExecMode) -> Result<&mut Vec<Span>, RegexError> {
         let (raw, buf) = self.init_fields();
         regex::automaton(fs, mode, false)?
             .find_iter(&raw)
             .map(|m| m.map(|m| Span::new(m.start as u32, m.end as u32)))
             .process_results(|matches| {
-                let matches = matches.take_while(|s| !s.is_empty());
+                let matches = matches.filter(|s| !s.is_empty());
                 buf.extend(split_by(matches, raw.len()));
             })?;
         Ok(buf)
