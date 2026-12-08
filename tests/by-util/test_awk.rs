@@ -648,12 +648,17 @@ fn write_to_dev_full_does_not_panic() {
         .stderr(Stdio::piped())
         .output()
         .expect("failed to spawn awk");
-    // Must not panic (panic exits with code 2).
-    assert_ne!(output.status.code(), Some(2));
+    // A panic also exits with 2, so tell them apart by the message. The write
+    // error must be reported as a fatal error rather than silently dropped.
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         !stderr.contains("panicked"),
         "awk panicked on write to /dev/full: stderr={stderr}"
+    );
+    assert_eq!(output.status.code(), Some(2), "stderr={stderr}");
+    assert!(
+        stderr.contains("No space left on device"),
+        "write error was not reported: stderr={stderr}"
     );
 }
 

@@ -12,7 +12,7 @@ use std::{
 };
 
 use interpreter::{
-    Bytecode, CodeRange, CtrlSig, Interpreter, Signal,
+    Bytecode, CodeRange, CtrlSig, Interpreter, InterpreterError, Signal, Task,
     io::{FilePath, IoRequest, IoResponse},
 };
 use parser::DiagnosticStore;
@@ -24,6 +24,10 @@ use crate::{
 
 pub struct AwkRt<'a> {
     intrp: Interpreter<'a>,
+    /// The task every rule chunk runs on. Today the driver is sequential, so a
+    /// single task is reused (see [`Task::recycle`]); a concurrent driver
+    /// would keep a set of these instead.
+    task: Task<'a>,
     // Owned (not `&'a Bytecode<'a>`) so arena-invariant values like
     // `Rc<RefCell<_>>` arrays do not force a self-borrow of a local.
     bc: Bytecode<'a>,
@@ -32,13 +36,14 @@ pub struct AwkRt<'a> {
 }
 
 impl<'a> AwkRt<'a> {
-    pub const fn new(
+    pub fn new(
         intrp: Interpreter<'a>,
         bc: Bytecode<'a>,
         queue: &'a [ArgQueueItem],
         diagnostics: DiagnosticStore,
     ) -> Self {
-        Self { intrp, bc, queue, diagnostics }
+        let task = intrp.spawn(CodeRange::default());
+        Self { intrp, task, bc, queue, diagnostics }
     }
 
     pub fn main_event_loop(&mut self) -> Result<()> {
@@ -51,23 +56,27 @@ impl<'a> AwkRt<'a> {
 
     /// Runs `code` to completion, dispatching I/O signals from the VM.
     fn drive(&mut self, code: CodeRange) -> Result<CtrlSig> {
-        let mut sig = self.intrp.run_code(&self.bc, code.clone());
+        self.task.recycle(code);
+        let mut wake = None;
         loop {
-            let req = match sig {
-                Ok(Signal::Suspend(req)) => req,
+            match self.intrp.poll(&mut self.task, &self.bc, wake.take()) {
+                Ok(Signal::Suspend(req)) => wake = Some(self.perform_io(&req)),
                 Ok(Signal::Terminal(t)) => return Ok(t),
-                Err(ref err) => {
-                    err.emit_diagnostic(&mut self.diagnostics);
-                    self.diagnostics.flush()?;
-                    if self.diagnostics.is_unrecoverable() {
-                        exit_err(Option::<io::Error>::None, AWK_FATAL_CODE);
-                    }
-                    continue;
-                }
-            };
-            let res = self.perform_io(&req);
-            sig = self.intrp.resume(&self.bc, req, res)?;
+                Err(err) => return self.report(&err),
+            }
         }
+    }
+
+    /// Reports a runtime error. The task that raised it is dead, so the chunk
+    /// is abandoned either way; all errors are fatal today, but if one is ever
+    /// not, execution carries on with the next chunk.
+    fn report(&mut self, err: &InterpreterError) -> Result<CtrlSig> {
+        err.emit_diagnostic(&mut self.diagnostics);
+        self.diagnostics.flush()?;
+        if self.diagnostics.is_unrecoverable() {
+            exit_err(Option::<io::Error>::None, AWK_FATAL_CODE);
+        }
+        Ok(CtrlSig::End)
     }
 
     pub fn begin_event_loop(&mut self) -> Result<()> {

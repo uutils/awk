@@ -16,7 +16,7 @@ pub use ir::{
 };
 use minrx::RegexError;
 use parser::{AriadneSpan, Diagnostic, DiagnosticStore, Span};
-pub use vm::{CodeRange, CtrlSig, ExecMode, Interpreter, Signal, io};
+pub use vm::{CodeRange, CtrlSig, ExecMode, Interpreter, Signal, Task, io};
 
 /// Compile-time name-space errors found while lowering (not parse syntax).
 /// The source span comes from expression/statement metadata, not from the error.
@@ -82,12 +82,16 @@ pub enum InterpreterError {
     NegativeBitwiseOperand(AriadneSpan, String),
     #[error("{1}")]
     Regex(AriadneSpan, RegexError),
+    /// The driver failed to perform an I/O request (e.g. a write error).
+    #[error("I/O error: {1}")]
+    Io(AriadneSpan, std::io::Error),
 }
 
 impl InterpreterError {
     pub fn emit_diagnostic(&self, store: &mut DiagnosticStore) {
         match self {
             Self::Regex(span, _)
+            | Self::Io(span, _)
             | Self::ArrayUseOfScalar(span)
             | Self::ScalarUseOfArrary(span)
             | Self::DivByZeroAttempted(span, _)
@@ -112,6 +116,7 @@ impl Diagnostic for InterpreterError {
     fn span(&self) -> Option<Span> {
         match self {
             &Self::Regex(AriadneSpan(_, span), _)
+            | &Self::Io(AriadneSpan(_, span), _)
             | &Self::ArrayUseOfScalar(AriadneSpan(_, span))
             | &Self::ScalarUseOfArrary(AriadneSpan(_, span))
             | &Self::DivByZeroAttempted(AriadneSpan(_, span), _)
