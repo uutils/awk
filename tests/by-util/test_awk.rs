@@ -2182,6 +2182,8 @@ fn paragraph_mode_follows_rs_changes_from_the_next_record() {
             "2\n4\n3\n3\n",
         ),
         // A regexp or multibyte FS is used as is.
+        // BUG(gawk): POSIX would also split a multibyte single-character FS
+        // on newline; gawk doesn't, and we match gawk for now.
         (
             r#"BEGIN { RS = ""; FS = "::" } { print NF }"#,
             "a::b\nc::d\n\ne\n",
