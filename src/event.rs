@@ -6,7 +6,10 @@
 use std::{
     convert::Infallible,
     fs::File,
-    io::{self, BufRead, BufReader, Read, Result, StdinLock, Write, stdin, stdout},
+    io::{
+        self, BufRead, BufReader, BufWriter, IsTerminal, Read, Result, StdinLock, Write, stdin,
+        stdout,
+    },
     path::Path,
     process::exit,
 };
@@ -28,6 +31,9 @@ pub struct AwkRt<'a> {
     /// single task is reused (see [`Task::recycle`]); a concurrent driver
     /// would keep a set of these instead.
     task: Task<'a>,
+    /// Program output is line-buffered when stdout is a terminal; otherwise,
+    /// it is block-buffered.
+    out: Box<dyn Write>,
     // Owned (not `&'a Bytecode<'a>`) so arena-invariant values like
     // `Rc<RefCell<_>>` arrays do not force a self-borrow of a local.
     bc: Bytecode<'a>,
@@ -43,15 +49,35 @@ impl<'a> AwkRt<'a> {
         diagnostics: DiagnosticStore,
     ) -> Self {
         let task = intrp.spawn(CodeRange::default());
-        Self { intrp, task, bc, queue, diagnostics }
+        let out: Box<dyn Write> = if stdout().is_terminal() {
+            Box::new(stdout())
+        } else {
+            Box::new(BufWriter::new(stdout()))
+        };
+        Self { intrp, task, out, bc, queue, diagnostics }
     }
 
     pub fn main_event_loop(&mut self) -> Result<()> {
         // Only fatal errors are `?` up the call stack. These include I/O errors
         // the VM does not handle, as well as runtime errors like div by zero.
+        let res = self.run_phases();
+        // A fatal error must not lose the output that came before it.
+        let _ = self.out.flush();
+        res
+    }
+
+    fn run_phases(&mut self) -> Result<()> {
         self.begin_event_loop()?;
         self.rule_event_loop()?;
-        self.end_event_loop(None)?
+        match self.end_event_loop(None)? {}
+    }
+
+    /// Flushes the output and exits.
+    fn finish(&mut self, code: i32) -> ! {
+        match self.out.flush() {
+            Ok(()) => exit(code),
+            Err(err) => exit_err(Some(err), AWK_FATAL_CODE),
+        }
     }
 
     /// Runs `code` to completion, dispatching I/O signals from the VM.
@@ -71,6 +97,8 @@ impl<'a> AwkRt<'a> {
     /// is abandoned either way; all errors are fatal today, but if one is ever
     /// not, execution carries on with the next chunk.
     fn report(&mut self, err: &InterpreterError) -> Result<CtrlSig> {
+        // Keep stdout and stderr in program order.
+        let _ = self.out.flush();
         err.emit_diagnostic(&mut self.diagnostics);
         self.diagnostics.flush()?;
         if self.diagnostics.is_unrecoverable() {
@@ -122,8 +150,8 @@ impl<'a> AwkRt<'a> {
     /// `exit` in END keeps it, and with neither the status is 0.
     pub fn end_event_loop(&mut self, code: Option<i32>) -> Result<Infallible> {
         match self.drive(self.bc.end_code())? {
-            CtrlSig::Exit(end_code) => exit(end_code.or(code).unwrap_or(0)),
-            CtrlSig::End => exit(code.unwrap_or(0)),
+            CtrlSig::Exit(end_code) => self.finish(end_code.or(code).unwrap_or(0)),
+            CtrlSig::End => self.finish(code.unwrap_or(0)),
             sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
                 Err(misplaced_ctrl_sig(&sig, "END").into())
             }
@@ -188,7 +216,7 @@ impl<'a> AwkRt<'a> {
     fn perform_io(&mut self, req: &IoRequest) -> Result<IoResponse> {
         match req {
             IoRequest::FileWrite { buf, at: FilePath::Stdout } => {
-                stdout().lock().write_all(buf).map(|()| IoResponse::Empty)
+                self.out.write_all(buf).map(|()| IoResponse::Empty)
             }
             _ => todo!(),
         }

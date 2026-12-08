@@ -662,6 +662,16 @@ fn write_to_dev_full_does_not_panic() {
     );
 }
 
+// Buffered output must still come out before a fatal runtime error.
+#[test]
+fn output_before_a_fatal_error_is_kept() {
+    ucmd()
+        .arg("BEGIN { print \"before\"; x = 1 / 0; print \"after\" }")
+        .fails()
+        .code_is(2)
+        .stdout_is("before\n");
+}
+
 // Chaining non-associative operators must report this help text.
 #[test]
 fn chained_comparison_reports_help_text() {
