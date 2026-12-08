@@ -647,6 +647,7 @@ dependencies = [
  "indexmap-allocator-api",
  "itertools",
  "itoa",
+ "lexer",
  "memchr",
  "minrx",
  "parser",

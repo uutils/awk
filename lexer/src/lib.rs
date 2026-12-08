@@ -568,6 +568,33 @@ pub fn unescape(bytes: &[u8], posix_strict: bool) -> Vec<u8> {
     out
 }
 
+/// Decodes the escape sequences of a regex that comes from a string value
+/// (such as `FS = "\\t"`, whose value is the two bytes `\t`) the way the lexer
+/// does for a regex literal. `\\` and the escapes of regex operators are kept
+/// for the regex engine; a trailing lone backslash is kept as is.
+pub fn unescape_regex(bytes: &[u8], posix_strict: bool) -> Vec<u8> {
+    let encoding = LocaleEncoding::detect();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut start = 0;
+    while let Some(rel_i) = memchr(b'\\', &bytes[start..]) {
+        let i = start + rel_i;
+        out.extend_from_slice(&bytes[start..i]);
+        if bytes.get(i + 1) == Some(&b'\\') {
+            out.extend_from_slice(b"\\\\");
+            start = i + 2;
+        } else if let Ok(consumed) =
+            parse_escape::<true>(&bytes[i..], &mut out, posix_strict, encoding)
+        {
+            start = i + consumed;
+        } else {
+            out.push(b'\\');
+            start = i + 1;
+        }
+    }
+    out.extend_from_slice(&bytes[start..]);
+    out
+}
+
 /// And you might ask, why do we do this, _especially_ on regexes, where our
 /// engine probably would support this? Conformance, unsurprisingly. This is
 /// tricky to get right; GNU is very specific about this behavior and their
@@ -590,7 +617,7 @@ fn parse_escape<const REGEX: bool>(
     let is_regex_operator = |c: char| {
         matches!(
             c,
-            '[' | ']' | '{' | '}' | '(' | ')' | '*' | '+' | '^' | '$' | '.' | '?'
+            '[' | ']' | '{' | '}' | '(' | ')' | '*' | '+' | '^' | '$' | '.' | '?' | '|'
         )
     };
     let is_gnu_regex_op = |c: char| {
