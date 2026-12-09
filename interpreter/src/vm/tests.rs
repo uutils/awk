@@ -12,6 +12,7 @@ use parser::{FileCache, Parser};
 
 use crate::{
     Bytecode, CodeGen, ExecMode, Interpreter, InterpreterError, Signal, Task,
+    io::{FlushBehavior, Stream},
     vm::io::{IoRequest, IoResponse},
 };
 
@@ -133,5 +134,47 @@ fn completion_for_a_running_task_is_rejected() {
         let mut t: Task = intrp.spawn(bc.begin_code());
         let stray = Ok(IoResponse::Empty);
         let _ = intrp.poll(&mut t, bc, Some(stray));
+    });
+}
+
+fn push(s: &mut Stream, bytes: &[u8]) -> Option<String> {
+    s.fill_with(|buf| buf.extend_from_slice(bytes))
+        .map(|b| String::from_utf8(b).unwrap())
+}
+
+#[test]
+fn line_flushes_through_the_last_newline_and_keeps_the_tail() {
+    let mut s = Stream::new(FlushBehavior::Line);
+    assert_eq!(push(&mut s, b"a"), None);
+    assert_eq!(push(&mut s, b"b\nc"), Some("ab\n".into()));
+    assert_eq!(push(&mut s, b"d\n"), Some("cd\n".into()));
+    assert_eq!(s.take(), None);
+}
+
+#[test]
+fn block_flushes_at_exactly_the_block_size() {
+    let mut s = Stream::new(FlushBehavior::Block(4));
+    assert_eq!(push(&mut s, b"abc"), None);
+    assert_eq!(push(&mut s, b"d"), Some("abcd".into()));
+    assert_eq!(s.take(), None);
+}
+
+#[test]
+fn unbuffered_flushes_every_print() {
+    let mut s = Stream::new(FlushBehavior::Unbuffered);
+    assert_eq!(push(&mut s, b"x"), Some("x".into()));
+}
+
+#[test]
+fn block_prints_do_not_suspend_until_flushed() {
+    with_vm(r#"BEGIN { print "x"; print "y" }"#, |intrp, bc| {
+        intrp.set_stdout_tty(false);
+        let mut t = intrp.spawn(bc.begin_code());
+        expect_terminal(intrp.poll(&mut t, bc, None));
+        let Some(IoRequest::Write { buf, .. }) = intrp.flush_one() else {
+            panic!("expected buffered output");
+        };
+        assert_eq!(buf, b"x\ny\n");
+        assert!(intrp.flush_one().is_none());
     });
 }
