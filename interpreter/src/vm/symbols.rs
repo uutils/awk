@@ -491,11 +491,7 @@ impl Record {
     /// Splits on an ASCII character or a newline (paragraph mode).
     fn fs_char_or_newline_split(&mut self, c: u8) -> &mut Vec<Span> {
         let (raw, buf) = self.init_fields();
-        buf.extend(
-            memchr2_iter(c, b'\n', raw)
-                .map(|i| Span::from(i..i + 1))
-                .split_by(raw.len()),
-        );
+        buf.extend(memchr2_iter(c, b'\n', raw).map(to_span).split_by(raw.len()));
         buf
     }
 
