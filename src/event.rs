@@ -25,8 +25,8 @@ use crate::{
     utils::{AWK_FATAL_CODE, exit_err},
 };
 
-pub struct AwkRt<'a> {
-    intrp: Interpreter<'a>,
+pub struct AwkRt<'a, 'b> {
+    intrp: &'b mut Interpreter<'a>,
     /// The task every rule chunk runs on. Today the driver is sequential, so a
     /// single task is reused (see [`Task::recycle`]); a concurrent driver
     /// would keep a set of these instead.
@@ -41,9 +41,9 @@ pub struct AwkRt<'a> {
     diagnostics: DiagnosticStore,
 }
 
-impl<'a> AwkRt<'a> {
+impl<'a, 'b> AwkRt<'a, 'b> {
     pub fn new(
-        intrp: Interpreter<'a>,
+        intrp: &'b mut Interpreter<'a>,
         bc: Bytecode<'a>,
         queue: &'a [ArgQueueItem],
         diagnostics: DiagnosticStore,
