@@ -8,7 +8,6 @@ use std::{
     fs::File,
     io::{self, BufRead, BufReader, IsTerminal, Read, Result, StdinLock, Write, stderr, stdin},
     mem::ManuallyDrop,
-    os::fd::FromRawFd,
     path::Path,
     process::exit,
 };
@@ -229,8 +228,17 @@ impl<'a, 'b> AwkRt<'a, 'b> {
 }
 
 #[inline]
+#[cfg(unix)]
 fn stdout() -> ManuallyDrop<File> {
-    ManuallyDrop::new(unsafe { File::from_raw_fd(1) })
+    use std::os::fd::{AsRawFd, FromRawFd};
+    ManuallyDrop::new(unsafe { File::from_raw_fd(io::stdout().as_raw_fd()) })
+}
+
+#[inline]
+#[cfg(windows)]
+fn stdout() -> ManuallyDrop<File> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    ManuallyDrop::new(unsafe { File::from_raw_handle(io::stdout().as_raw_handle()) })
 }
 
 #[derive(Debug, thiserror::Error)]
