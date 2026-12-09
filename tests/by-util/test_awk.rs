@@ -676,26 +676,19 @@ fn output_before_a_fatal_error_is_kept() {
 // fatal error there too, not a panic (which also exits with 2).
 #[test]
 fn nf_with_an_invalid_split_regex_is_a_fatal_error() {
-    for prog in [
-        "BEGIN { FS = \"a(\" } { print NF }",
-        "BEGIN { FPAT = \"a(\" } { print NF }",
-        "BEGIN { FS = \"a(\" } { NF++ }",
+    for args in [
+        &["BEGIN { FS = \"a(\" } { print NF }"][..],
+        &["BEGIN { FPAT = \"a(\" } { print NF }"],
+        &["BEGIN { FS = \"a(\" } { NF++ }"],
+        &["-F", "a(", "{ x = NF }"],
     ] {
         ucmd()
-            .arg(prog)
+            .args(args)
             .pipe_in("xaxbx\n")
-            .fails()
-            .code_is(2)
+            .fails_with_code(2)
             .stderr_does_not_contain("panicked")
             .stderr_contains("unbalanced (");
     }
-    ucmd()
-        .args(&["-F", "a(", "{ x = NF }"])
-        .pipe_in("xaxbx\n")
-        .fails()
-        .code_is(2)
-        .stderr_does_not_contain("panicked")
-        .stderr_contains("unbalanced (");
 }
 
 // Chaining non-associative operators must report this help text.
