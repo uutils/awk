@@ -729,8 +729,12 @@ impl SplitMode {
     }
 
     fn single_char(c: char, rs: &Value) -> Self {
-        // BUG(gawk): in paragraph mode gawk only adds newline as a field
-        // separator for a single-byte FS; we follow it for a multibyte FS.
+        // BUG(gawk): in paragraph mode, gawk only adds newline as a field
+        // separator for a single-byte FS, even if in the current locale it is
+        // a single codepoint. Instead, we use the "proper" behavior since this
+        // will most likely be fixed in a future version of gawk.
+        // Report:
+        // <https://lists.gnu.org/archive/html/bug-gawk/2026-12/msg00002.html>
         if c.is_ascii() && c != '\n' && rs.to_bytes().is_empty() {
             Self::FsCharOrNewline(c)
         } else {
