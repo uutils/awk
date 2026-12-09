@@ -228,17 +228,17 @@ impl<'a, 'b> AwkRt<'a, 'b> {
 }
 
 #[inline]
-#[cfg(unix)]
 fn stdout() -> ManuallyDrop<File> {
-    use std::os::fd::{AsRawFd, FromRawFd};
-    ManuallyDrop::new(unsafe { File::from_raw_fd(io::stdout().as_raw_fd()) })
-}
-
-#[inline]
-#[cfg(windows)]
-fn stdout() -> ManuallyDrop<File> {
-    use std::os::windows::io::{AsRawHandle, FromRawHandle};
-    ManuallyDrop::new(unsafe { File::from_raw_handle(io::stdout().as_raw_handle()) })
+    cfg_select! {
+        windows => {
+            use std::os::windows::io::{AsRawHandle, FromRawHandle};
+            ManuallyDrop::new(unsafe { File::from_raw_handle(io::stdout().as_raw_handle()) })
+        }
+        _ => {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            ManuallyDrop::new(unsafe { File::from_raw_fd(io::stdout().as_raw_fd()) })
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
