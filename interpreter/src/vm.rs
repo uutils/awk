@@ -34,6 +34,7 @@ pub use symbols::SymbolTable;
 
 use crate::{
     InterpreterError,
+    io::IoTable,
     ir::{
         Arg, ArgTy, BuiltInVar, Instruction, IxWidth, Label, PlaceTy, Reg, RegWidth, UserNonLocal,
         lower::{Bytecode, CodeGen},
@@ -86,6 +87,7 @@ pub struct Interpreter<'a> {
     /// Cached regexp `Value` for multi-character `RS`; invalidated when `RS` changes.
     rs_regex_cache: Option<Value<'a>>,
     consts: Consts<'a>,
+    io: IoTable,
     mode: ExecMode,
     metadata: MetadataStore<AriadneSpan>,
 }
@@ -221,6 +223,7 @@ impl<'a> Interpreter<'a> {
             rs_leftover: StdVec::new(),
             rs_regex_cache: None,
             consts: code.consts,
+            io: IoTable::new(),
             mode,
             metadata,
         }
@@ -545,8 +548,10 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 Instruction::OutputCall { start, end, cmd, redir } => {
-                    self.ctx.pending = Some(Pending::Generic);
-                    return Ok(Signal::Suspend(self.print_req(start, end, cmd, redir)));
+                    if let Some(req) = self.print_req(start, end, cmd, redir) {
+                        self.ctx.pending = Some(Pending::Generic);
+                        return Ok(Signal::Suspend(req));
+                    }
                 }
                 Instruction::UserCall { dest, start, end, name } => {
                     self.user_call(dest, start, end, name, metadata)?;
@@ -752,36 +757,40 @@ impl<'a> Interpreter<'a> {
         self.ctx.reg_offset = prev_reg_offset;
     }
 
+    /// Formats a `print` straight into the stream's buffer and returns a write
+    /// request only when the stream's flush policy says the bytes are due.
     fn print_req(
         &mut self,
         start: Reg,
         end: Reg,
         fun: Command,
         redir: Option<Redirection>,
-    ) -> IoRequest {
+    ) -> Option<IoRequest> {
         let Command::Print = fun else { todo!() };
         let None = redir else { todo!() };
-        let mut buf = StdVec::with_capacity(64);
-        let range = self.read_reg_range(start..end);
+        let offset = self.ctx.reg_offset;
+        let range = self.ctx.registers.get_range(start..end, offset);
 
-        if range.is_empty() {
-            buf.extend_from_slice(self.record.raw());
-        } else {
-            let mut ofs = SmallVec::<[u8; 16]>::new_const();
-            self.symbols.ofs.write_string(&mut ofs);
+        let stream = self.io.get_mut(StreamId::STDOUT);
+        let flush = stream.fill_with(|buf| {
+            if range.is_empty() {
+                buf.extend_from_slice(self.record.raw());
+            } else {
+                let mut ofs = SmallVec::<[u8; 16]>::new_const();
+                self.symbols.ofs.write_string(&mut ofs);
 
-            let mut range = range.iter();
-            if let Some(reg) = range.next() {
-                reg.write_string(&mut buf);
+                let mut range = range.iter();
+                if let Some(reg) = range.next() {
+                    reg.write_string(buf);
+                }
+                for reg in range {
+                    buf.extend_from_slice(&ofs);
+                    reg.write_string(buf);
+                }
             }
-            for reg in range {
-                buf.extend_from_slice(&ofs);
-                reg.write_string(&mut buf);
-            }
-        }
-        self.symbols.ors.write_string(&mut buf);
-
-        IoRequest::Write { id: StreamId::STDOUT, buf }
+            self.symbols.ors.write_string(buf);
+        });
+        flush.map(|buf| IoRequest::Write { id: StreamId::STDOUT, buf })
     }
 
     /// Join index register values with `SUBSEP` into an array key (gawk-compatible).

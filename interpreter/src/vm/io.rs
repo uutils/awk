@@ -7,12 +7,16 @@
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 use std::{
     io::{self, BufRead, ErrorKind},
+    mem::{self},
     num::NonZero,
     path::{Path, PathBuf},
 };
 
 use atoi::atoi;
+use hashbrown::HashMap;
 use memchr::memmem;
+use slab::Slab;
+use smallvec::SmallVec;
 
 use super::ExecMode;
 use crate::{Interpreter, exactly_one_char, first_char, vm::types::Value};
@@ -31,6 +35,8 @@ pub enum FilePath {
 pub enum IoRequest {
     Read { id: StreamId, buf: Vec<u8> },
     Write { id: StreamId, buf: Vec<u8> },
+    Dependent(Box<[Self]>),
+    Batched(Box<[Self]>),
 }
 
 #[derive(Debug)]
@@ -38,7 +44,8 @@ pub enum IoResponse {
     Empty,
 }
 
-/// Identifies an open stream. The first three ids are stdio.
+/// Identifies a stream in the VM's [`IoTable`]. The first three are stdio and
+/// registered when the table is created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamId(usize);
 
@@ -46,6 +53,132 @@ impl StreamId {
     pub const STDIN: Self = Self(0);
     pub const STDOUT: Self = Self(1);
     pub const STDERR: Self = Self(2);
+}
+
+/// Default buffer size for block-buffered streams.
+const DEFAULT_BLOCK_SIZE: usize = 8 * 1024;
+
+/// It is a bit unfortunate that the VM has to own the flushing logic IMO.
+/// Unfortunately, it's the only sensible way to keep a fast path for buffered
+/// I/O and not blow up the memory in the process. The driver could own this,
+/// but perf for block-buffered I/O in hot loops would probably plummet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlushBehavior {
+    Block(usize),
+    Line,
+    Unbuffered,
+}
+
+pub(crate) struct IoTable {
+    // bikeshed: there might be a read and write stream.
+    _by_name: HashMap<Box<[u8]>, SmallVec<[StreamId; 2]>>,
+    slots: Slab<Stream>,
+}
+
+pub(crate) struct Stream {
+    // kind: StreamKind,
+    // state: StreamState,      // bikeshed: Opening | Open { flush } | Closed
+    /// Bytes printed but not yet handed to the driver.
+    out: Vec<u8>,
+    // input: Option<InputBuf>, // buffer + eof + RS leftover
+    flush: FlushBehavior,
+}
+
+impl Stream {
+    #[inline]
+    pub(crate) const fn new(flush: FlushBehavior) -> Self {
+        Self { out: Vec::new(), flush }
+    }
+
+    /// Enables write access to the inner buffer; returns the inner buffer if it
+    /// needs flushing.
+    #[inline]
+    pub(crate) fn fill_with(&mut self, f: impl FnOnce(&mut Vec<u8>)) -> Option<Vec<u8>> {
+        let mid = self.out.len();
+        f(&mut self.out);
+        self.flush_new(mid)
+    }
+
+    /// Applies the flush flushing after `out[mid..]` was appended, and
+    /// returns the bytes to send to the driver, if any.
+    fn flush_new(&mut self, mid: usize) -> Option<Vec<u8>> {
+        match self.flush {
+            FlushBehavior::Unbuffered => self.take(),
+            FlushBehavior::Block(n) => (self.out.len() >= n).then(|| self.take()).flatten(),
+            FlushBehavior::Line => {
+                let nl = memchr::memrchr(b'\n', &self.out[mid..])?;
+                let end = mid + nl + 1;
+                if end == self.out.len() {
+                    self.take()
+                } else {
+                    // Keep the partial line for the next flush.
+                    let tail = self.out.split_off(end);
+                    Some(mem::replace(&mut self.out, tail))
+                }
+            }
+        }
+    }
+
+    /// Replaces the inner buffer with a fresh one if it is not empty.
+    pub(crate) fn take(&mut self) -> Option<Vec<u8>> {
+        if self.out.is_empty() {
+            return None;
+        }
+        let cap = match self.flush {
+            FlushBehavior::Block(n) => n,
+            FlushBehavior::Line | FlushBehavior::Unbuffered => 128,
+        };
+        Some(mem::replace(&mut self.out, Vec::with_capacity(cap)))
+    }
+}
+
+impl IoTable {
+    pub fn new() -> Self {
+        let mut slots = Slab::new();
+        for flush in [
+            FlushBehavior::Unbuffered, // stdin: never written to
+            FlushBehavior::Line,       // stdout: the driver sets it by tty-ness
+            FlushBehavior::Unbuffered, // stderr
+        ] {
+            slots.insert(Stream::new(flush));
+        }
+        Self { _by_name: HashMap::new(), slots }
+    }
+
+    pub(crate) fn get_mut(&mut self, id: StreamId) -> &mut Stream {
+        &mut self.slots[id.0]
+    }
+
+    pub(crate) fn set_flush(&mut self, id: StreamId, flush: FlushBehavior) {
+        self.get_mut(id).flush = flush;
+    }
+
+    /// Takes the buffered output of the first stream that has any.
+    pub(crate) fn flush_one(&mut self) -> Option<IoRequest> {
+        self.slots.iter_mut().find_map(|(i, s)| {
+            s.take()
+                .map(|buf| IoRequest::Write { id: StreamId(i), buf })
+        })
+    }
+
+    /// Takes the buffered output of all open writable streams.
+    pub(crate) fn flush_all(&mut self) -> IoRequest {
+        IoRequest::Batched(
+            self.slots
+                .iter_mut()
+                .filter_map(|(i, s)| {
+                    s.take()
+                        .map(|buf| IoRequest::Write { id: StreamId(i), buf })
+                })
+                .collect(),
+        )
+    }
+}
+
+impl Default for IoTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl From<&[u8]> for FilePath {
@@ -70,6 +203,24 @@ impl From<&[u8]> for FilePath {
 }
 
 impl Interpreter<'_> {
+    /// A bit dirty, but does the trick.
+    pub fn set_stdout_tty(&mut self, is_a_tty: bool) {
+        let flush = if is_a_tty {
+            FlushBehavior::Line
+        } else {
+            FlushBehavior::Block(DEFAULT_BLOCK_SIZE)
+        };
+        self.io.set_flush(StreamId::STDOUT, flush);
+    }
+
+    pub fn flush_one(&mut self) -> Option<IoRequest> {
+        self.io.flush_one()
+    }
+
+    pub fn flush_all(&mut self) -> IoRequest {
+        self.io.flush_all()
+    }
+
     /// sets the built-in variables about the new file and handles errors from the I/O layer
     /// appropriately. Note that the VM is sans-io, so such logic lives separated here.
     ///
@@ -278,7 +429,7 @@ impl Interpreter<'_> {
     /// Any `rs_leftover` from a previous regexp `RS` is consumed first.
     pub fn read_record_blank_lines(&mut self, mut reader: impl BufRead) -> io::Result<bool> {
         // Merge leftover into a working buffer so mid-file RS changes keep bytes.
-        let mut pending = std::mem::take(&mut self.rs_leftover);
+        let mut pending = mem::take(&mut self.rs_leftover);
         let start = pending
             .iter()
             .position(|&b| b != b'\n')
