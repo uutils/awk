@@ -25,6 +25,7 @@ use std::{
 };
 
 use bumpalo::{Bump, collections::Vec};
+use minrx::RegexError;
 use parser::{
     AriadneSpan, Command, Identifier, MetaId, MetadataStore, Redirection, StaticInterner,
 };
@@ -361,7 +362,10 @@ impl<'a> Interpreter<'a> {
                     self.write_reg(dest, val);
                 }
                 Instruction::CopyP { dest, arg, ty } => {
-                    let val = arg.get_pure(ty, self, &mut MaybeUninit::uninit()).clone();
+                    let val = arg
+                        .get_pure(ty, self, &mut MaybeUninit::uninit())
+                        .cloned()
+                        .map_err(|e| self.read_error(e, metadata))?;
                     self.write_reg(dest, val);
                 }
                 Instruction::Eq { dest, lhs, rhs, tyl, tyr } => {
@@ -619,8 +623,8 @@ impl<'a> Interpreter<'a> {
         f: impl FnOnce(&Value<'a>) -> T,
     ) -> Result<T> {
         match arg.get_val(ty, self, &mut MaybeUninit::uninit()) {
-            Some(x) => Ok(f(x)),
-            None => Err(InterpreterError::ScalarUseOfArrary(self.get_span(metadata))),
+            Ok(x) => Ok(f(x)),
+            Err(e) => Err(self.read_error(e, metadata)),
         }
     }
 
@@ -636,16 +640,26 @@ impl<'a> Interpreter<'a> {
         f: impl FnOnce(&Value<'a>, &Value<'a>) -> T,
     ) -> Result<T> {
         match Arg::get_val2(lhs, tyl, rhs, tyr, self, f) {
-            Some(x) => Ok(x),
-            None => Err(InterpreterError::ScalarUseOfArrary(self.get_span(metadata))),
+            Ok(x) => Ok(x),
+            Err(e) => Err(self.read_error(e, metadata)),
+        }
+    }
+
+    fn read_error(&self, err: ReadError, metadata: &[MetaId]) -> InterpreterError {
+        let span = self.get_span(metadata);
+        match err {
+            ReadError::NotScalar => InterpreterError::ScalarUseOfArrary(span),
+            ReadError::Regex(e) => InterpreterError::Regex(span, e),
         }
     }
 
     /// Reads and triggers side-effects of built-in variables on read.
-    pub fn sync_nf_read(&mut self) -> Value<'a> {
+    ///
+    /// Splitting the record to count its fields fails if `FS` or `FPAT` is
+    /// not a valid regex.
+    pub fn sync_nf_read(&mut self) -> std::result::Result<Value<'a>, RegexError> {
         // Materialize fields if record is unsplit
-        // TODO: refactor so there are no errors at this point
-        self.record.nf(&mut self.symbols, self.mode).unwrap()
+        self.record.nf(&mut self.symbols, self.mode)
     }
 
     /// Sets FS before any rule runs, as `-F` does.
@@ -885,6 +899,14 @@ impl<'a> Registers<'a> {
     }
 }
 
+/// Why an argument could not be read.
+enum ReadError {
+    /// An array was used where a scalar is expected.
+    NotScalar,
+    /// Counting the fields for `NF` hit an invalid `FS` or `FPAT` regex.
+    Regex(RegexError),
+}
+
 impl Arg {
     #[inline(always)]
     fn get_val<'v, 'a>(
@@ -893,11 +915,11 @@ impl Arg {
         intrp: &'v mut Interpreter<'a>,
         // We have super let at home.
         stack_space: &'v mut MaybeUninit<Value<'a>>,
-    ) -> Option<&'v Value<'a>> {
+    ) -> Result<&'v Value<'a>, ReadError> {
         self.prepare(ty, intrp, stack_space)?;
 
         // SAFETY: called `Arg::prepare` beforehand with the right args.
-        Some(unsafe { self.read_already_prepared(ty, intrp, stack_space) })
+        Ok(unsafe { self.read_already_prepared(ty, intrp, stack_space) })
     }
 
     #[inline(always)]
@@ -908,7 +930,7 @@ impl Arg {
         tyr: ArgTy,
         intrp: &mut Interpreter<'a>,
         f: impl FnOnce(&Value<'a>, &Value<'a>) -> T,
-    ) -> Option<T> {
+    ) -> Result<T, ReadError> {
         let mut stack_space_lhs = MaybeUninit::uninit();
         let mut stack_space_rhs = MaybeUninit::uninit();
         lhs.prepare(tyl, intrp, &mut stack_space_lhs)?;
@@ -918,7 +940,7 @@ impl Arg {
         let lhs = unsafe { lhs.read_already_prepared(tyl, intrp, &stack_space_lhs) };
         let rhs = unsafe { rhs.read_already_prepared(tyr, intrp, &stack_space_rhs) };
 
-        Some(f(lhs, rhs))
+        Ok(f(lhs, rhs))
     }
 
     /// Gets a value without scalar/array side-effects.
@@ -928,17 +950,17 @@ impl Arg {
         ty: ArgTy,
         intrp: &'v mut Interpreter<'a>,
         stack_space: &'v mut MaybeUninit<Value<'a>>,
-    ) -> &'v Value<'a> {
-        match ty {
+    ) -> Result<&'v Value<'a>, ReadError> {
+        Ok(match ty {
             ArgTy::Reg => intrp.read_reg(unsafe { self.reg }),
             ArgTy::Imm => stack_space.write(Value::new_int(unsafe { self.imm })),
             ArgTy::Cnt => &intrp.consts.0[unsafe { self.cnt.0 } as usize],
             ArgTy::UserVal => intrp.symbols.user(unsafe { self.usr }),
             ArgTy::BtInVal if unsafe { self.sys } == BuiltInVar::Nf => {
-                stack_space.write(intrp.sync_nf_read())
+                stack_space.write(intrp.sync_nf_read().map_err(ReadError::Regex)?)
             }
             ArgTy::BtInVal => intrp.symbols.get_btin(unsafe { self.sys }),
-        }
+        })
     }
 
     /// Only exists to make the borrow checker happy. To be used in conjunction
@@ -952,22 +974,23 @@ impl Arg {
         ty: ArgTy,
         intrp: &mut Interpreter<'a>,
         stack_space: &mut MaybeUninit<Value<'a>>,
-    ) -> Option<()> {
+    ) -> Result<(), ReadError> {
         match ty {
             ArgTy::Reg => intrp.read_reg_mut(unsafe { self.reg }),
             ArgTy::Imm => {
                 stack_space.write(Value::new_int(unsafe { self.imm }));
-                return Some(());
+                return Ok(());
             }
-            ArgTy::Cnt => return Some(()),
+            ArgTy::Cnt => return Ok(()),
             ArgTy::UserVal => intrp.symbols.user_mut(unsafe { self.usr }),
             ArgTy::BtInVal if unsafe { self.sys } == BuiltInVar::Nf => {
-                stack_space.write(intrp.sync_nf_read())
+                stack_space.write(intrp.sync_nf_read().map_err(ReadError::Regex)?)
             }
             ArgTy::BtInVal => intrp.symbols.get_btin_mut(unsafe { self.sys }),
         }
         .scalar_context()
         .map(drop)
+        .ok_or(ReadError::NotScalar)
     }
 
     /// # SAFETY
