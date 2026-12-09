@@ -39,7 +39,7 @@ use crate::{
         lower::{Bytecode, CodeGen},
     },
     vm::{
-        io::{FilePath, IoRequest, IoResponse},
+        io::{IoRequest, IoResponse, StreamId},
         symbols::Record,
         types::Value,
     },
@@ -781,7 +781,7 @@ impl<'a> Interpreter<'a> {
         }
         self.symbols.ors.write_string(&mut buf);
 
-        IoRequest::FileWrite { buf, at: FilePath::Stdout }
+        IoRequest::Write { id: StreamId::STDOUT, buf }
     }
 
     /// Join index register values with `SUBSEP` into an array key (gawk-compatible).

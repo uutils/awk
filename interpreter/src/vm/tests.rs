@@ -35,7 +35,7 @@ fn expect_write(res: crate::vm::Result<Signal>) -> (IoRequest, String) {
     let Ok(Signal::Suspend(req)) = res else {
         panic!("expected the task to suspend, got {res:?}");
     };
-    let IoRequest::FileWrite { ref buf, .. } = req else {
+    let IoRequest::Write { ref buf, .. } = req else {
         panic!("expected a write, got {req:?}");
     };
     let text = String::from_utf8(buf.clone()).unwrap();
@@ -44,7 +44,7 @@ fn expect_write(res: crate::vm::Result<Signal>) -> (IoRequest, String) {
 
 #[allow(clippy::unnecessary_wraps)]
 fn done(req: IoRequest) -> io::Result<IoResponse> {
-    let IoRequest::FileWrite { .. } = req else {
+    let IoRequest::Write { .. } = req else {
         unreachable!()
     };
     Ok(IoResponse::Empty)

@@ -16,7 +16,7 @@ use std::{
 
 use interpreter::{
     Bytecode, CodeRange, CtrlSig, Interpreter, InterpreterError, Signal, Task,
-    io::{FilePath, IoRequest, IoResponse},
+    io::{IoRequest, IoResponse, StreamId},
 };
 use parser::DiagnosticStore;
 
@@ -215,7 +215,7 @@ impl<'a, 'b> AwkRt<'a, 'b> {
 
     fn perform_io(&mut self, req: &IoRequest) -> Result<IoResponse> {
         match req {
-            IoRequest::FileWrite { buf, at: FilePath::Stdout } => {
+            IoRequest::Write { id: StreamId::STDOUT, buf } => {
                 self.out.write_all(buf).map(|()| IoResponse::Empty)
             }
             _ => todo!(),

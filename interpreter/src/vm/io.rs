@@ -26,15 +26,26 @@ pub enum FilePath {
     Path(PathBuf),
 }
 
+/// An I/O operation the VM hands to the driver.
 #[derive(Debug)]
 pub enum IoRequest {
-    FileRead { buf: Vec<u8>, at: FilePath },
-    FileWrite { buf: Vec<u8>, at: FilePath },
+    Read { id: StreamId, buf: Vec<u8> },
+    Write { id: StreamId, buf: Vec<u8> },
 }
 
 #[derive(Debug)]
 pub enum IoResponse {
     Empty,
+}
+
+/// Identifies an open stream. The first three ids are stdio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamId(usize);
+
+impl StreamId {
+    pub const STDIN: Self = Self(0);
+    pub const STDOUT: Self = Self(1);
+    pub const STDERR: Self = Self(2);
 }
 
 impl From<&[u8]> for FilePath {
