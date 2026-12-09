@@ -122,9 +122,6 @@ enum SplitMode {
     FsWhitespace,
     FsRegex,
     FsSingleChar(char),
-    /// A single-byte `FS` in paragraph mode (`RS = ""`), where a newline
-    /// separates fields too (not for a multibyte `FS`, which gawk treats as a
-    /// regexp).
     FsCharOrNewline(char),
     FsFieldPerChar,
     FsPosixEmpty,
@@ -403,7 +400,7 @@ impl Record {
                     return self.fs_regex_split(&symbols.fs.to_bytes(), mode);
                 }
                 SplitMode::FsSingleChar(c) => self.fs_char_split(c),
-                SplitMode::FsCharOrNewline(c) => self.fs_char_or_newline_split(c as u8),
+                SplitMode::FsCharOrNewline(c) => self.fs_char_or_newline_split_utf8(c),
                 SplitMode::FsFieldPerChar => self.fs_all_split(),
                 SplitMode::FsPosixEmpty => self.fs_empty_posix_split(),
                 SplitMode::Fpat => {
@@ -468,7 +465,6 @@ impl Record {
         let buf = self.fields.get_or_insert_default();
         buf.clear();
         buf.push(Span::from(0..self.raw.len())); // $0
-
         (&mut self.raw, buf)
     }
 
@@ -488,8 +484,31 @@ impl Record {
         buf
     }
 
-    /// Splits on an ASCII character or a newline (paragraph mode).
-    fn fs_char_or_newline_split(&mut self, c: u8) -> &mut Vec<Span> {
+    /// Splits on a character or a newline (paragraph mode).
+    fn fs_char_or_newline_split_utf8(&mut self, c: char) -> &mut Vec<Span> {
+        let mut bytes = [0; 4];
+        let bytes = c.encode_utf8(&mut bytes).as_bytes();
+        let last_i = bytes.len() - 1;
+        let last = bytes[last_i];
+        let (raw, buf) = self.init_fields();
+
+        buf.extend(
+            memchr2_iter(last, b'\n', raw)
+                .filter_map(|i| {
+                    if raw[i] == b'\n' {
+                        return Some(to_span(i));
+                    }
+                    let span = Span::from(i.saturating_sub(last_i)..i + 1);
+                    raw[span.ix()].ends_with(bytes).then_some(span)
+                })
+                .split_by(raw.len()),
+        );
+        buf
+    }
+
+    /// Splits on a one-byte character or a newline (C paragraph mode).
+    // TODO: to be used once we have distinct C & UTF-8 split modes.
+    fn _fs_char_or_newline_split_c(&mut self, c: u8) -> &mut Vec<Span> {
         let (raw, buf) = self.init_fields();
         buf.extend(memchr2_iter(c, b'\n', raw).map(to_span).split_by(raw.len()));
         buf
@@ -731,7 +750,7 @@ impl SplitMode {
         // will most likely be fixed in a future version of gawk.
         // Report:
         // <https://lists.gnu.org/archive/html/bug-gawk/2026-12/msg00002.html>
-        if c.is_ascii() && c != '\n' && rs.to_bytes().is_empty() {
+        if c != '\n' && rs.to_bytes().is_empty() {
             Self::FsCharOrNewline(c)
         } else {
             Self::FsSingleChar(c)
