@@ -680,6 +680,7 @@ fn nf_with_an_invalid_split_regex_is_a_fatal_error() {
         "BEGIN { FS = \"a(\" } { print NF }",
         "BEGIN { FPAT = \"a(\" } { print NF }",
         "BEGIN { FS = \"a(\" } { NF++ }",
+        "BEGIN { FS = \"a(\" } { NF = 2 }",
     ] {
         ucmd()
             .arg(prog)

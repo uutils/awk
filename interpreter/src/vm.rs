@@ -694,8 +694,11 @@ impl<'a> Interpreter<'a> {
                 // `NF = 1e20` silently becomes `i32::MAX`. Report it as an error
                 // too once errors here are more comprehensive.
                 let nf = val.to_int();
-                let n = usize::try_from(nf).map_err(|_| InterpreterError::NegativeNf(span, nf))?;
-                let _ = self.record.resize(n, &mut self.symbols, self.mode);
+                let n = usize::try_from(nf)
+                    .map_err(|_| InterpreterError::NegativeNf(span.clone(), nf))?;
+                self.record
+                    .resize(n, &mut self.symbols, self.mode)
+                    .map_err(|e| InterpreterError::Regex(span, e))?;
                 return Ok(()); // auto-updated
             }
             BuiltInVar::Fs => {
