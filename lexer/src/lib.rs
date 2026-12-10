@@ -62,6 +62,8 @@ pub enum Token {
     Concurrent,
     #[token("join", |lex| parse_uu_keyword(lex, Token::Join))]
     Join,
+    #[token("yield", |lex| parse_uu_keyword(lex, Token::Yield))]
+    Yield,
     #[token("if", accept_expression)]
     If,
     #[token("else", accept_expression)]
