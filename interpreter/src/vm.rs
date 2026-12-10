@@ -116,11 +116,10 @@ impl TaskId {
     /// use rather than spawning a new task each time.
     #[inline]
     pub fn recycle(self, intrp: &mut Interpreter, code: CodeRange) {
+        let n_regs = IxWidth::from(intrp.global_reg_hwm) + 1;
         let task = &mut intrp.tasks[self.0];
-        task.program_counter = code.0.start;
-        task.code_end = code.0.end;
-        task.pending = None;
-        task.unwind();
+        task.recycle(code);
+        task.registers.reserve(n_regs);
     }
 
     /// Whether the task is suspended and waiting for an [`IoResponse`].
