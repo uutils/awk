@@ -662,10 +662,7 @@ fn lexer_test_indirect_call_posix() {
 
 #[test]
 fn lexer_test_concurrent_directive() {
-    assert_eq!(
-        &lex(b"@concurrent", false, false),
-        &[Token::ConcurrentDirective]
-    );
+    assert_eq!(&lex(b"@concurrent", false, false), &[Token::Concurrent]);
 }
 
 #[test]
