@@ -94,13 +94,19 @@ impl<'a, 'b> AwkRt<'a, 'b> {
     }
 
     fn drive_task(&mut self, mut task: SyncTask) -> Result<CtrlSig> {
+        let root_task = task.inner;
         loop {
             match self.intrp.poll(task.inner, &self.bc, task.waker.take()) {
                 Ok(Signal::Suspend(req)) => {
                     task.waker = Some(self.perform_io(&req));
                     cycle(&mut self.spawned, &mut task);
                 }
-                Ok(Signal::Terminal(t)) => return Ok(t),
+                Ok(Signal::Terminal(t)) => {
+                    if task.inner == root_task || matches!(t, CtrlSig::Exit(_)) {
+                        return Ok(t);
+                    }
+                    task = self.spawned.pop_front().unwrap();
+                }
                 Ok(Signal::Spawn(task)) => self.spawned.push_back(task.into()),
                 Err(err) => return self.report(&err),
             }
@@ -163,19 +169,27 @@ impl<'a, 'b> AwkRt<'a, 'b> {
     /// Runs the END rules and exits. `code` is the status of an earlier `exit`, if any; a bare
     /// `exit` in END keeps it, and with neither the status is 0.
     pub fn end_event_loop(&mut self, mut code: Option<i32>) -> Result<Infallible> {
+        code = self.drive_all_tasks(code)?;
+        match self.drive(self.bc.end_code())? {
+            CtrlSig::Exit(end_code) => code = end_code.or(code),
+            CtrlSig::End => {}
+            sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
+                return Err(misplaced_ctrl_sig(&sig, "END").into());
+            }
+        }
+        // END may have spawned tasks too.
+        code = self.drive_all_tasks(code)?;
+        self.finish(code.unwrap_or(0))
+    }
+
+    /// Runs every queued task and returns an exit status.
+    fn drive_all_tasks(&mut self, mut code: Option<i32>) -> Result<Option<i32>> {
         while let Some(task) = self.spawned.pop_front() {
             if let CtrlSig::Exit(other) = self.drive_task(task)? {
                 code = other.or(code);
             }
         }
-
-        match self.drive(self.bc.end_code())? {
-            CtrlSig::Exit(end_code) => self.finish(end_code.or(code).unwrap_or(0)),
-            CtrlSig::End => self.finish(code.unwrap_or(0)),
-            sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
-                Err(misplaced_ctrl_sig(&sig, "END").into())
-            }
-        }
+        Ok(code)
     }
 
     /// Executes the user's regular rules. Will consume the arguments queue and dispatch as needed.
