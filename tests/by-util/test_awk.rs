@@ -2139,6 +2139,77 @@ fn ofs_assignment_keeps_the_fields_of_the_record() {
 }
 
 #[test]
+fn paragraph_mode_newline_separates_fields() {
+    // With RS = "", a newline also separates fields when FS is one character.
+    // (FS, input, expected NF per record)
+    for (fs, input, expected) in [
+        (":", "a:b\nc:d\n\n\ne\n", "4\n1\n"),
+        ("|", "a|b\nc|d\n\ne\n", "4\n1\n"),
+        ("\\t", "a\tb\nc\n\nd\n", "3\n1\n"),
+    ] {
+        ucmd()
+            .args(&["-F", fs, r#"BEGIN { RS = "" } { print NF }"#])
+            .pipe_in(input)
+            .succeeds()
+            .stdout_is(expected);
+    }
+    ucmd()
+        .arg(r#"BEGIN { RS = ""; FS = ":" } { print $3 }"#)
+        .pipe_in("a:b\nc:d\n")
+        .succeeds()
+        .stdout_is("c\n");
+}
+
+#[test]
+fn paragraph_mode_follows_rs_changes_from_the_next_record() {
+    // (program, input, expected stdout)
+    let cases = [
+        // The record already read keeps the RS it was read with...
+        (
+            r#"BEGIN { FS = ":"; RS = "" } { RS = "\n"; print NF; $0 = $0; print NF }"#,
+            "a:b\nc:d\n\n\ne:f\ng\n",
+            "4\n3\n2\n2\n1\n1\n",
+        ),
+        // ...and leaving or entering paragraph mode is picked up on the way.
+        (
+            r#"BEGIN { FS = ":" } { RS = ""; print NF; $0 = $0; print NF }"#,
+            "a:b\nc:d\ne\n",
+            "2\n2\n3\n3\n",
+        ),
+        (
+            r#"BEGIN { RS = "" } { FS = ":"; print NF; $0 = $0; print NF }"#,
+            "a:b\nc:d\n\ne:f\ng\n",
+            "2\n4\n3\n3\n",
+        ),
+        // A regexp or multibyte FS is used as is.
+        (
+            r#"BEGIN { RS = ""; FS = "::" } { print NF }"#,
+            "a::b\nc::d\n\ne\n",
+            "3\n1\n",
+        ),
+        (
+            r#"BEGIN { RS = ""; FS = "é" } { print NF }"#,
+            "aéb\ncéd\n",
+            "4\n",
+        ),
+        // Only whole codepoints match: the trailing byte of `©` is not `é`,
+        // and a newline doesn't separate fields.
+        (
+            r#"BEGIN { RS = ""; FS = "é" } { print NF; print $1 "|" $2 }"#,
+            "a©béc\nd\n\néé\n",
+            "3\na©b|c\n3\n|\n",
+        ),
+    ];
+    for (program, input, expected) in cases {
+        ucmd()
+            .arg(program)
+            .pipe_in(input)
+            .succeeds()
+            .stdout_is(expected);
+    }
+}
+
+#[test]
 fn escape_in_regex_field_separator_string() {
     // The string "\\t" is the two bytes `\t`: a regex escape for a tab, not
     // the letter `t`.

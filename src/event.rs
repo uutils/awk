@@ -6,17 +6,15 @@
 use std::{
     convert::Infallible,
     fs::File,
-    io::{
-        self, BufRead, BufReader, BufWriter, IsTerminal, Read, Result, StdinLock, Write, stdin,
-        stdout,
-    },
+    io::{self, BufRead, BufReader, IsTerminal, Read, Result, StdinLock, Write, stderr, stdin},
+    mem::ManuallyDrop,
     path::Path,
     process::exit,
 };
 
 use interpreter::{
     Bytecode, CodeRange, CtrlSig, Interpreter, InterpreterError, Signal, Task,
-    io::{FilePath, IoRequest, IoResponse},
+    io::{IoRequest, IoResponse, StreamId},
 };
 use parser::DiagnosticStore;
 
@@ -25,15 +23,12 @@ use crate::{
     utils::{AWK_FATAL_CODE, exit_err},
 };
 
-pub struct AwkRt<'a> {
-    intrp: Interpreter<'a>,
+pub struct AwkRt<'a, 'b> {
+    intrp: &'b mut Interpreter<'a>,
     /// The task every rule chunk runs on. Today the driver is sequential, so a
     /// single task is reused (see [`Task::recycle`]); a concurrent driver
     /// would keep a set of these instead.
     task: Task<'a>,
-    /// Program output is line-buffered when stdout is a terminal; otherwise,
-    /// it is block-buffered.
-    out: Box<dyn Write>,
     // Owned (not `&'a Bytecode<'a>`) so arena-invariant values like
     // `Rc<RefCell<_>>` arrays do not force a self-borrow of a local.
     bc: Bytecode<'a>,
@@ -41,20 +36,16 @@ pub struct AwkRt<'a> {
     diagnostics: DiagnosticStore,
 }
 
-impl<'a> AwkRt<'a> {
+impl<'a, 'b> AwkRt<'a, 'b> {
     pub fn new(
-        intrp: Interpreter<'a>,
+        intrp: &'b mut Interpreter<'a>,
         bc: Bytecode<'a>,
         queue: &'a [ArgQueueItem],
         diagnostics: DiagnosticStore,
     ) -> Self {
         let task = intrp.spawn(CodeRange::default());
-        let out: Box<dyn Write> = if stdout().is_terminal() {
-            Box::new(stdout())
-        } else {
-            Box::new(BufWriter::new(stdout()))
-        };
-        Self { intrp, task, out, bc, queue, diagnostics }
+        intrp.set_stdout_tty(stdout().is_terminal());
+        Self { intrp, task, bc, queue, diagnostics }
     }
 
     pub fn main_event_loop(&mut self) -> Result<()> {
@@ -62,7 +53,7 @@ impl<'a> AwkRt<'a> {
         // the VM does not handle, as well as runtime errors like div by zero.
         let res = self.run_phases();
         // A fatal error must not lose the output that came before it.
-        let _ = self.out.flush();
+        let _ = self.flush_streams();
         res
     }
 
@@ -74,7 +65,7 @@ impl<'a> AwkRt<'a> {
 
     /// Flushes the output and exits.
     fn finish(&mut self, code: i32) -> ! {
-        match self.out.flush() {
+        match self.flush_streams() {
             Ok(()) => exit(code),
             Err(err) => exit_err(Some(err), AWK_FATAL_CODE),
         }
@@ -98,7 +89,7 @@ impl<'a> AwkRt<'a> {
     /// not, execution carries on with the next chunk.
     fn report(&mut self, err: &InterpreterError) -> Result<CtrlSig> {
         // Keep stdout and stderr in program order.
-        let _ = self.out.flush();
+        let _ = self.flush_streams();
         err.emit_diagnostic(&mut self.diagnostics);
         self.diagnostics.flush()?;
         if self.diagnostics.is_unrecoverable() {
@@ -213,12 +204,39 @@ impl<'a> AwkRt<'a> {
         Ok(())
     }
 
+    /// Writes out everything the VM still buffers.
+    fn flush_streams(&mut self) -> Result<()> {
+        // on a sync driver, draining each stream is less wasteful since it
+        // doesn't incur the batched request for io_uring.
+        while let Some(req) = self.intrp.flush_one() {
+            self.perform_io(&req)?;
+        }
+        Ok(())
+    }
+
     fn perform_io(&mut self, req: &IoRequest) -> Result<IoResponse> {
         match req {
-            IoRequest::FileWrite { buf, at: FilePath::Stdout } => {
-                self.out.write_all(buf).map(|()| IoResponse::Empty)
+            IoRequest::Write { id: StreamId::STDOUT, buf } => {
+                stdout().write_all(buf).map(|()| IoResponse::Empty)
+            }
+            IoRequest::Write { id: StreamId::STDERR, buf } => {
+                stderr().write_all(buf).map(|()| IoResponse::Empty)
             }
             _ => todo!(),
+        }
+    }
+}
+
+#[inline]
+fn stdout() -> ManuallyDrop<File> {
+    cfg_select! {
+        windows => {
+            use std::os::windows::io::{AsRawHandle, FromRawHandle};
+            ManuallyDrop::new(unsafe { File::from_raw_handle(io::stdout().as_raw_handle()) })
+        }
+        _ => {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            ManuallyDrop::new(unsafe { File::from_raw_fd(io::stdout().as_raw_fd()) })
         }
     }
 }
