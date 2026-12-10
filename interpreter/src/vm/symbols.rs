@@ -542,7 +542,9 @@ impl Record {
     ///   * `$0 = "xxab12"` is split as `$1 = "xx"`, `$2 = "12"`.
     fn fs_regex_split(&mut self, fs: &[u8], mode: ExecMode) -> Result<&mut Vec<Span>, RegexError> {
         let (raw, buf) = self.init_fields();
-        regex::automaton(fs, mode, false)?
+        // `FS` is a string: its escapes (`"\\t"`) are still to decode.
+        let fs = lexer::unescape_regex(fs, mode == ExecMode::Posix);
+        regex::automaton(&fs, mode, false)?
             .find_iter(&raw)
             .map(|m| m.map(|m| Span::new(m.start as u32, m.end as u32)))
             .process_results(|matches| {
@@ -588,7 +590,8 @@ impl Record {
         mode: ExecMode,
     ) -> Result<&mut Vec<Span>, RegexError> {
         let (raw, buf) = self.init_fields();
-        regex::automaton(fpat, mode, false)?
+        let fpat = lexer::unescape_regex(fpat, mode == ExecMode::Posix);
+        regex::automaton(&fpat, mode, false)?
             .find_iter(&raw)
             .map(|m| m.map(|m| Span::new(m.start as u32, m.end as u32)))
             .process_results(|matches| buf.extend(matches))?;

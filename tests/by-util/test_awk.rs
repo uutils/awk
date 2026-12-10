@@ -2208,3 +2208,43 @@ fn paragraph_mode_follows_rs_changes_from_the_next_record() {
             .stdout_is(expected);
     }
 }
+
+#[test]
+fn escape_in_regex_field_separator_string() {
+    // The string "\\t" is the two bytes `\t`: a regex escape for a tab, not
+    // the letter `t`.
+    for (fs, input, expected) in [
+        ("\\\\t", "a\tb\n", "2\n"),
+        ("\\\\t", "atb\n", "1\n"),
+        ("\\\\n", "a\nb\n", "3\n"),
+        ("\\\\.", "a.b\n", "2\n"),
+        ("\\\\\\\\", "a\\b\n", "2\n"),
+        ("\\\\|", "a|b\n", "2\n"),
+    ] {
+        ucmd()
+            .arg(format!(
+                "BEGIN {{ RS = \"x\"; FS = \"{fs}\" }} {{ print NF }}"
+            ))
+            .pipe_in(input)
+            .succeeds()
+            .stdout_only(expected);
+    }
+}
+
+#[test]
+fn escaped_bar_in_regex_literal_is_not_alternation() {
+    ucmd()
+        .args(&["$0 ~ /\\|/"])
+        .pipe_in("a|b\nxyz\n")
+        .succeeds()
+        .stdout_only("a|b\n");
+}
+
+#[test]
+fn escaped_bar_in_field_separator_option() {
+    ucmd()
+        .args(&["-F", "\\\\|", "{ print NF }"])
+        .pipe_in("a|b\n")
+        .succeeds()
+        .stdout_only("2\n");
+}
