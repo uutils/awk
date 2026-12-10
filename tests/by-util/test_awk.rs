@@ -672,6 +672,26 @@ fn output_before_a_fatal_error_is_kept() {
         .stdout_is("before\n");
 }
 
+// Reading NF splits the record, so an invalid FS or FPAT regex must be a
+// fatal error there too, not a panic (which also exits with 2).
+#[test]
+fn nf_with_an_invalid_split_regex_is_a_fatal_error() {
+    for args in [
+        &["BEGIN { FS = \"a(\" } { print NF }"][..],
+        &["BEGIN { FPAT = \"a(\" } { print NF }"],
+        &["BEGIN { FS = \"a(\" } { NF++ }"],
+        &["-F", "a(", "{ x = NF }"],
+        &["BEGIN { FS = \"a(\" } { NF = 2 }"],
+    ] {
+        ucmd()
+            .args(args)
+            .pipe_in("xaxbx\n")
+            .fails_with_code(2)
+            .stderr_does_not_contain("panicked")
+            .stderr_contains("unbalanced (");
+    }
+}
+
 // Chaining non-associative operators must report this help text.
 #[test]
 fn chained_comparison_reports_help_text() {
