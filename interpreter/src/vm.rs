@@ -200,6 +200,7 @@ pub enum Signal {
     Terminal(CtrlSig),
     Spawn(TaskId),
     Joined(TaskId),
+    Yield,
 }
 
 /// These are the different signals emitted by the VM that cause a control flow
@@ -672,6 +673,11 @@ impl<'a> Interpreter<'a> {
                     // from the old task to this one, and stops scheduling it.
                     return Ok(Signal::Joined(TaskId(id)));
                 }
+                Instruction::Yield { dest } => {
+                    self.write_reg(dest, Value::new_unassigned());
+                    self.ctx.program_counter += 1;
+                    return Ok(Signal::Yield);
+                }
                 Instruction::Jump { to: Label(label) } => {
                     self.ctx.program_counter = label;
                     continue;
@@ -850,10 +856,8 @@ impl<'a> Interpreter<'a> {
             self.ctx.frames.pop()
         else {
             // Only reachable when a user-spawned task returns, since they are
-            // regular functions at the top level. We write the value to our
-            // first register so it can be retrieved on join, and signal a halt.
+            // regular functions at the top level.
             debug_assert_eq!(self.ctx.reg_offset, 0);
-            self.write_reg(Reg(0), val);
             return false;
         };
 

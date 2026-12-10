@@ -365,6 +365,10 @@ impl<'a, 'b> Pratt<'a, 'b> {
             //       for built-in functions.
             self.parser
                 .parse_function_call::<false>(lex, |mut args| ExprNode::JoinTask(args.remove(0)))
+        } else if next == Token::Yield {
+            // TODO: error if there is an argument.
+            self.parser
+                .parse_function_call::<false>(lex, |_| ExprNode::Yield)
         } else if let Some(placing) = next.maps_to_placing_call() {
             // attempt to parse the last argument as a place, elsewhere fall
             // back to regular built-in functions.

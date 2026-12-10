@@ -108,9 +108,10 @@ pub enum Instruction {
     PlacingCall { dest: Reg, start: Reg, end: Reg, place: Arg, ty: PlaceTy, fun: PlacingFunction },
     OutputCall { start: Reg, end: Reg, cmd: Command, redir: Option<Redirection> },
     UserCall { dest: Reg, start: Reg, end: Reg, name: UserNonLocal },
+    IndirectCall { dest: Reg, start: Reg, end: Reg, name: Arg, ty: ArgTy },
     SpawnUserTask { dest: Reg, start: Reg, end: Reg, name: UserNonLocal },
     JoinTask { dest: Reg, arg: Arg, ty: ArgTy },
-    IndirectCall { dest: Reg, start: Reg, end: Reg, name: Arg, ty: ArgTy },
+    Yield { dest: Reg },
     Jump { to: Label },
     Branch { then_label: Label, else_label: Label, condition: Reg },
 
@@ -509,6 +510,7 @@ impl Display for Instruction {
                 fmt_arg(f, lhs, tyl, ", ")?;
                 fmt_arg(f, rhs, tyr, ", ")
             }
+            Self::Yield { dest } => write!(f, "{op} {dest}"),
         }
     }
 }
@@ -559,6 +561,7 @@ impl Instruction {
             Self::OutputCall { .. } => "out",
             Self::SpawnUserTask { .. } => "uspwn",
             Self::JoinTask { .. } => "join",
+            Self::Yield { .. } => "yield",
             Self::Jump { .. } => "jmp",
             Self::Return { .. } => "retval",
             Self::ReturnUnassigned => "ret",

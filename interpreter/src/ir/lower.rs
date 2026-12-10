@@ -712,6 +712,9 @@ impl<'a> CodeGen<'a> {
                         let (arg, ty) = id.into_arg();
                         this.emit(Instruction::JoinTask { dest, arg, ty });
                     }
+                    ExprNode::Yield => {
+                        this.emit(Instruction::Yield { dest });
+                    }
                     ExprNode::Getline(Getline::FromInput(place)) => {
                         this.emit_getline(dest, place.as_ref(), |lhs, tyl| {
                             Instruction::GetlineInput { dest, lhs, tyl }

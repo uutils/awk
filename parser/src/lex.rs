@@ -263,6 +263,7 @@ impl TokenExt for Token {
                     | Self::OpenParent
                     | Self::Concurrent
                     | Self::Join
+                    | Self::Yield
             )
     }
     fn is_ident_place(self) -> bool {

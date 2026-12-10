@@ -59,6 +59,13 @@ fn done(req: IoRequest) -> io::Result<IoResponse> {
     Ok(IoResponse::Empty)
 }
 
+fn expect_yield(res: crate::vm::Result<Signal>) {
+    assert!(
+        matches!(res, Ok(Signal::Yield)),
+        "expected the task to yield, got {res:?}"
+    );
+}
+
 fn expect_terminal(res: crate::vm::Result<Signal>) {
     assert!(
         matches!(res, Ok(Signal::Terminal(_))),
@@ -66,11 +73,11 @@ fn expect_terminal(res: crate::vm::Result<Signal>) {
     );
 }
 
-const PROGRAM: &str = r#"
+const PROGRAM: &str = r"
 function f(n) { return n ? n + f(n - 1) : 0 }
-BEGIN { print "x"; print f(3) }
-END { print "y"; print f(4) }
-"#;
+BEGIN { yield(); print f(3) }
+END { yield(); print f(4) }
+";
 
 #[test]
 fn interleaved_tasks_do_not_share_registers() {
@@ -78,18 +85,16 @@ fn interleaved_tasks_do_not_share_registers() {
         let a = intrp.spawn(bc.begin_code());
         let b = intrp.spawn(bc.end_code());
 
-        let (ra, text) = expect_write(intrp.poll(a, bc, None));
-        assert_eq!(text, "x\n");
-        let (rb, text) = expect_write(intrp.poll(b, bc, None));
-        assert_eq!(text, "y\n");
-        assert!(a.is_suspended(intrp) && b.is_suspended(intrp));
+        expect_yield(intrp.poll(a, bc, None));
+        expect_yield(intrp.poll(b, bc, None));
 
         // Resume in the opposite order. Each task then makes a recursive
         // call, which grows and uses its own register file.
-        let (rb, text) = expect_write(intrp.poll(b, bc, Some(done(rb))));
+        let (rb, text) = expect_write(intrp.poll(b, bc, None));
         assert_eq!(text, "10\n");
-        let (ra, text) = expect_write(intrp.poll(a, bc, Some(done(ra))));
+        let (ra, text) = expect_write(intrp.poll(a, bc, None));
         assert_eq!(text, "6\n");
+        assert!(a.is_suspended(intrp) && b.is_suspended(intrp));
 
         expect_terminal(intrp.poll(a, bc, Some(done(ra))));
         expect_terminal(intrp.poll(b, bc, Some(done(rb))));
