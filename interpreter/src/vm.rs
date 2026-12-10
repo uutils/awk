@@ -14,9 +14,15 @@
 pub mod io;
 mod regex;
 mod symbols;
+#[cfg(test)]
+mod tests;
 pub mod types;
 
-use std::{io::Result as IoResult, mem::MaybeUninit, ops::Range, vec::Vec as StdVec};
+use std::{
+    mem::{self, MaybeUninit},
+    ops::Range,
+    vec::Vec as StdVec,
+};
 
 use bumpalo::{Bump, collections::Vec};
 use parser::{
@@ -28,12 +34,13 @@ pub use symbols::SymbolTable;
 
 use crate::{
     InterpreterError,
+    io::IoTable,
     ir::{
         Arg, ArgTy, BuiltInVar, Instruction, IxWidth, Label, PlaceTy, Reg, RegWidth, UserNonLocal,
         lower::{Bytecode, CodeGen},
     },
     vm::{
-        io::{FilePath, IoRequest, IoResponse},
+        io::{IoRequest, IoResponse, StreamId},
         symbols::Record,
         types::Value,
     },
@@ -52,8 +59,6 @@ pub enum ExecMode {
     Posix,
 }
 
-// TODO struct ReentrantPoint that contains PC, code_end, offset, frames, regs.
-
 /// An instance of the AWK virtual machine. This is supposed to live for the
 /// whole duration of the program, and is externally driven. That is, the VM
 /// is agnostic to the current state of the program (current rules, if they are
@@ -67,11 +72,14 @@ pub enum ExecMode {
 /// signals or other requests to the driver must be atomic with respect to the
 /// triggering instruction, so instructions that need multiple I/O operations
 /// must pass them batched (akin to what `io_uring` offers).
+///
+/// Note that the VM owns the global state; that is, code generation must
+/// take into account that variables can change across I/O boundaries with
+/// side-effects, and user code must be aware that globals can suffer from
+/// spooky action at a distance in concurrent code.
 pub struct Interpreter<'a> {
-    program_counter: IxWidth,
-    code_end: IxWidth,
-    reg_offset: IxWidth,
-    registers: Registers<'a>,
+    ctx: Task<'a>,
+    global_reg_hwm: RegWidth,
     pub(crate) symbols: SymbolTable<'a>,
     pub(crate) record: Record,
     /// Unconsumed input left after a regexp `RS` match; cleared on each new file.
@@ -79,9 +87,65 @@ pub struct Interpreter<'a> {
     /// Cached regexp `Value` for multi-character `RS`; invalidated when `RS` changes.
     rs_regex_cache: Option<Value<'a>>,
     consts: Consts<'a>,
+    io: IoTable,
     mode: ExecMode,
-    frames: StdVec<CallFrame>,
     metadata: MetadataStore<AriadneSpan>,
+}
+
+/// An independent flow of execution. These are created by the VM's
+/// [`Interpreter::spawn`] and can coexist.
+pub struct Task<'a> {
+    frames: StdVec<CallFrame>,
+    program_counter: IxWidth,
+    code_end: IxWidth,
+    registers: Registers<'a>,
+    reg_offset: IxWidth,
+    pending: Option<Pending>,
+}
+
+/// Some information about the state the VM needs to update after an I/O
+/// operation.
+#[derive(Clone, Copy, Debug)]
+enum Pending {
+    /// Any request that does not need further processing.
+    Generic,
+}
+
+impl Task<'_> {
+    #[inline]
+    const fn empty() -> Self {
+        Task {
+            frames: StdVec::new(),
+            program_counter: 0,
+            code_end: 0,
+            registers: Registers(StdVec::new()),
+            reg_offset: 0,
+            pending: None,
+        }
+    }
+
+    /// Points a finished task at a new chunk of code, keeping its allocations.
+    /// This is what a driver that runs the same rules for every record should
+    /// use rather than spawning a new task each time.
+    #[inline]
+    pub fn recycle(&mut self, code: CodeRange) {
+        self.program_counter = code.0.start;
+        self.code_end = code.0.end;
+        self.pending = None;
+        self.unwind();
+    }
+
+    /// Whether the task is suspended and waiting for an [`IoResponse`].
+    #[inline]
+    pub const fn is_suspended(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    #[inline]
+    fn unwind(&mut self) {
+        self.reg_offset = 0;
+        self.frames.clear();
+    }
 }
 
 /// We use a virtual stack because this way we never overflow the stack,
@@ -97,7 +161,7 @@ pub struct CallFrame {
 
 /// The VM follows a sans-io model and copies Rust's async model; this means
 /// that it is externally driven by a driver that polls it and all I/O is
-/// modeled in an API between them. [`Signal`] represents each time the VM
+/// modeled in an API between them. [`Signal`] represents each time a task
 /// halts and asks its driver/harness to do something. This is for a variety of
 /// reasons, but most importantly, maintainability and stateless reentrancy.
 /// This means it is trivially usable in different contexts and OSes with varied
@@ -122,7 +186,7 @@ pub enum CtrlSig {
 }
 
 #[derive(Debug)]
-pub struct Registers<'a>(Vec<'a, Value<'a>>);
+pub struct Registers<'a>(StdVec<Value<'a>>);
 
 /// This is the information the VM needs to know ahead-of-time before executing
 /// a call into a user function. Notably, its arity, how many registers to
@@ -139,7 +203,7 @@ pub struct Consts<'a>(pub(crate) Vec<'a, Value<'a>>);
 
 /// A valid slice of bytecode into an instruction buffer. We should probably
 /// lifetime-brand it in the future so we can safely avoid checks.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct CodeRange(pub(crate) Range<IxWidth>);
 
 /// Newtype of `(Arg, PlaceTy)`.
@@ -151,19 +215,16 @@ struct Place {
 
 impl<'a> Interpreter<'a> {
     pub fn new(mode: ExecMode, code: CodeGen<'a>, metadata: MetadataStore<AriadneSpan>) -> Self {
-        let n_regs = code.regs.hwm as usize + 1;
         Self {
-            program_counter: 0,
-            code_end: 0,
-            reg_offset: 0,
-            registers: Registers(bumpalo::vec![in code.arena; Value::new_untyped(); n_regs + 1]),
+            ctx: Task::empty(),
+            global_reg_hwm: code.regs.hwm,
             symbols: code.symbols,
             record: Record::new(),
             rs_leftover: StdVec::new(),
             rs_regex_cache: None,
             consts: code.consts,
+            io: IoTable::new(),
             mode,
-            frames: StdVec::new(),
             metadata,
         }
     }
@@ -176,15 +237,63 @@ impl<'a> Consts<'a> {
 }
 
 impl<'a> Interpreter<'a> {
-    /// This is the entry point the VM offers to the runtime. This function
-    /// executes the given bytecode range and returns each signal or error.
-    /// This is essentially the polling model.
-    #[inline(always)]
-    pub fn run_code(&mut self, bc: &Bytecode, span: CodeRange) -> Result<Signal> {
-        self.program_counter = span.0.start;
-        self.code_end = span.0.end;
+    /// Allocates a new task that can execute code independently. This is not
+    /// necessary to call if a finished task can be [`Task::recycle`]d.
+    pub fn spawn(&self, code: CodeRange) -> Task<'a> {
+        let n_regs = self.global_reg_hwm as usize + 1;
+        Task {
+            frames: StdVec::new(),
+            program_counter: code.0.start,
+            code_end: code.0.end,
+            registers: Registers(vec![Value::new_untyped(); n_regs]),
+            reg_offset: 0,
+            pending: None,
+        }
+    }
 
-        self.run_chunk(&bc.code, &bc.metadata)
+    /// This is the entry point the VM offers to the runtime for execution. It
+    /// advances `task` until it finishes or suspends. `wake` must be `None` if
+    /// a task has not suspended, and otherwise the last emitted [`IoResponse`]
+    /// of the last [`IoRequest`]. The VM handles the error handling logic and
+    /// applies the result onto the program state.
+    pub fn poll(
+        &mut self,
+        task: &mut Task<'a>,
+        bc: &Bytecode,
+        wake: Option<std::io::Result<IoResponse>>,
+    ) -> Result<Signal> {
+        mem::swap(&mut self.ctx, task);
+        let res = self
+            .complete_pending(wake, &bc.metadata)
+            .and_then(|()| self.run_chunk(&bc.code, &bc.metadata));
+        mem::swap(&mut self.ctx, task);
+        res
+    }
+
+    fn run_chunk(&mut self, bytecode: &[Instruction], metadata: &[MetaId]) -> Result<Signal> {
+        let sig = self.eval_loop(bytecode, metadata);
+        if let Ok(Signal::Terminal(_)) = sig {
+            self.ctx.unwind();
+        }
+        sig
+    }
+
+    /// Applies the answer to the installed task's pending request, if any.
+    fn complete_pending(
+        &mut self,
+        wake: Option<std::io::Result<IoResponse>>,
+        metadata: &[MetaId],
+    ) -> Result<()> {
+        match (self.ctx.pending.take(), wake) {
+            (None, None) => Ok(()),
+            (Some(Pending::Generic), Some(Ok(_))) => {
+                self.ctx.program_counter += 1;
+                Ok(())
+            }
+            (Some(_), Some(Err(e))) => Err(InterpreterError::Io(self.get_span(metadata), e)),
+            (None, Some(_)) => panic!("completion delivered to a task that is not suspended"),
+            (Some(_), None) => panic!("a suspended task must be polled with its completion"),
+        }
     }
 
     /// This giant function executes instructions. Right now it handles
@@ -192,9 +301,9 @@ impl<'a> Interpreter<'a> {
     /// all instruction handlers. We really want to move this to computed goto
     /// by using tail-calls into a handler table, but the feature is yet to be
     /// finished.
-    fn run_chunk(&mut self, bytecode: &[Instruction], metadata: &[MetaId]) -> Result<Signal> {
-        while let Some(&instr) = bytecode.get(self.program_counter as usize)
-            && self.program_counter < self.code_end
+    fn eval_loop(&mut self, bytecode: &[Instruction], metadata: &[MetaId]) -> Result<Signal> {
+        while let Some(&instr) = bytecode.get(self.ctx.program_counter as usize)
+            && self.ctx.program_counter < self.ctx.code_end
         {
             match instr {
                 Instruction::LoadF { dest, arg, ty } => {
@@ -439,7 +548,10 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 Instruction::OutputCall { start, end, cmd, redir } => {
-                    return Ok(Signal::Suspend(self.print_req(start, end, cmd, redir)));
+                    if let Some(req) = self.print_req(start, end, cmd, redir) {
+                        self.ctx.pending = Some(Pending::Generic);
+                        return Ok(Signal::Suspend(req));
+                    }
                 }
                 Instruction::UserCall { dest, start, end, name } => {
                     self.user_call(dest, start, end, name, metadata)?;
@@ -464,14 +576,14 @@ impl<'a> Interpreter<'a> {
                     continue;
                 }
                 Instruction::Jump { to: Label(label) } => {
-                    self.program_counter = label;
+                    self.ctx.program_counter = label;
                     continue;
                 }
                 Instruction::Branch { then_label, else_label, condition } => {
                     if self.read_reg(condition).to_bool() {
-                        self.program_counter = then_label.0;
+                        self.ctx.program_counter = then_label.0;
                     } else {
-                        self.program_counter = else_label.0;
+                        self.ctx.program_counter = else_label.0;
                     }
                     continue;
                 }
@@ -497,7 +609,7 @@ impl<'a> Interpreter<'a> {
                 Instruction::GetlineCoproc { .. } => todo!(),
                 Instruction::PlacingCall { .. } => todo!(),
             }
-            self.program_counter += 1;
+            self.ctx.program_counter += 1;
         }
         Ok(Signal::Terminal(CtrlSig::End))
     }
@@ -544,7 +656,8 @@ impl<'a> Interpreter<'a> {
     /// Sets FS before any rule runs, as `-F` does.
     pub fn set_field_separator(&mut self, fs: &[u8]) {
         let val = Value::new_string(fs.into());
-        self.record.enable_fs_splitting(&val, self.mode);
+        self.record
+            .enable_fs_splitting(&val, &self.symbols.rs, self.mode);
         *self.symbols.get_btin_mut(BuiltInVar::Fs) = val;
     }
 
@@ -555,9 +668,12 @@ impl<'a> Interpreter<'a> {
         val: Value<'a>,
         span: AriadneSpan,
     ) -> Result<()> {
-        // A new FS, FPAT or FIELDWIDTHS only applies from the next record on:
+        // A new FS, RS, FPAT or FIELDWIDTHS only applies from the next record on:
         // split the current record with the old settings before they change.
-        if let BuiltInVar::Fs | BuiltInVar::Fpat | BuiltInVar::Fieldwidths = sys {
+        if matches!(
+            sys,
+            BuiltInVar::Fs | BuiltInVar::Rs | BuiltInVar::Fpat | BuiltInVar::Fieldwidths
+        ) {
             self.record
                 .nf(&mut self.symbols, self.mode)
                 .map_err(|e| InterpreterError::Regex(span.clone(), e))?;
@@ -573,13 +689,16 @@ impl<'a> Interpreter<'a> {
                 let _ = self.record.resize(n, &mut self.symbols, self.mode);
                 return Ok(()); // auto-updated
             }
-            BuiltInVar::Fs => self.record.enable_fs_splitting(&val, self.mode),
+            BuiltInVar::Fs => {
+                self.record
+                    .enable_fs_splitting(&val, &self.symbols.rs, self.mode);
+            }
+            BuiltInVar::Rs => self.record.sync_rs_splitting(&val),
             BuiltInVar::Fpat => self.record.enable_fpat_splitting(),
             BuiltInVar::Fieldwidths => self
                 .record
                 .enable_fieldwidths_splitting(&val)
                 .map_err(|()| InterpreterError::InvalidFieldwidths(span))?,
-            BuiltInVar::Ofs => self.record.invalidate(),
             _ => {}
         }
         *self.symbols.get_btin_mut(sys) = val;
@@ -602,86 +721,76 @@ impl<'a> Interpreter<'a> {
     /// Convenience wrapper to write a value at the current reg slice.
     #[inline(always)]
     fn write_reg(&mut self, dest: Reg, val: impl Into<Value<'a>>) {
-        self.registers.write(dest, self.reg_offset, val.into());
+        self.ctx
+            .registers
+            .write(dest, self.ctx.reg_offset, val.into());
     }
 
     /// Convenience wrapper to read a value from the current reg slice.
     #[inline(always)]
     fn read_reg(&self, src: Reg) -> &Value<'a> {
-        self.registers.get(src, self.reg_offset)
+        self.ctx.registers.get(src, self.ctx.reg_offset)
     }
 
     /// Convenience wrapper to read a value from the current reg slice.
     #[inline(always)]
     fn read_reg_mut(&mut self, src: Reg) -> &mut Value<'a> {
-        self.registers.get_mut(src, self.reg_offset)
+        self.ctx.registers.get_mut(src, self.ctx.reg_offset)
     }
 
     /// Convenience wrapper to read ranges from the current reg slice.
     #[inline(always)]
     fn read_reg_range(&self, src: Range<Reg>) -> &[Value<'a>] {
-        self.registers.get_range(src, self.reg_offset)
+        self.ctx.registers.get_range(src, self.ctx.reg_offset)
     }
 
     fn ret(&mut self, val: Value<'a>) {
         let Some(CallFrame { ret_addr, ret_dest, prev_code_end, prev_reg_offset }) =
-            self.frames.pop()
+            self.ctx.frames.pop()
         else {
             unreachable!()
         };
 
-        self.registers.write(ret_dest, prev_reg_offset, val);
-        self.program_counter = ret_addr;
-        self.code_end = prev_code_end;
-        self.reg_offset = prev_reg_offset;
+        self.ctx.registers.write(ret_dest, prev_reg_offset, val);
+        self.ctx.program_counter = ret_addr;
+        self.ctx.code_end = prev_code_end;
+        self.ctx.reg_offset = prev_reg_offset;
     }
 
-    /// Resumes execution from a suspend/yield point. Receives the request
-    /// since we might need to uniquely identify it (with pipes, for instance).
-    /// Also takes the response in a [`io::Result`] because AWK has error
-    /// recovery mechanisms (ERRNO variable, etc.).
-    ///
-    /// Allows us to trivially drive multiple code blocks concurrently.
-    pub fn resume(
-        &mut self,
-        bytecode: &Bytecode,
-        _req: IoRequest,
-        _res: IoResult<IoResponse>,
-    ) -> IoResult<Result<Signal>> {
-        self.program_counter += 1;
-        Ok(self.run_chunk(&bytecode.code, &bytecode.metadata))
-    }
-
+    /// Formats a `print` straight into the stream's buffer and returns a write
+    /// request only when the stream's flush policy says the bytes are due.
     fn print_req(
         &mut self,
         start: Reg,
         end: Reg,
         fun: Command,
         redir: Option<Redirection>,
-    ) -> IoRequest {
+    ) -> Option<IoRequest> {
         let Command::Print = fun else { todo!() };
         let None = redir else { todo!() };
-        let mut buf = StdVec::with_capacity(64);
-        let range = self.read_reg_range(start..end);
+        let offset = self.ctx.reg_offset;
+        let range = self.ctx.registers.get_range(start..end, offset);
 
-        if range.is_empty() {
-            buf.extend_from_slice(self.record.raw());
-        } else {
-            let mut ofs = SmallVec::<[u8; 16]>::new_const();
-            self.symbols.ofs.write_string(&mut ofs);
+        let stream = self.io.get_mut(StreamId::STDOUT);
+        let flush = stream.fill_with(|buf| {
+            if range.is_empty() {
+                buf.extend_from_slice(self.record.raw());
+            } else {
+                let mut ofs = SmallVec::<[u8; 16]>::new_const();
+                self.symbols.ofs.write_string(&mut ofs);
 
-            let mut range = range.iter();
-            if let Some(reg) = range.next() {
-                reg.write_string(&mut buf);
+                let mut range = range.iter();
+                if let Some(reg) = range.next() {
+                    reg.write_string(buf);
+                }
+                for reg in range {
+                    buf.extend_from_slice(&ofs);
+                    reg.write_string(buf);
+                }
             }
-            for reg in range {
-                buf.extend_from_slice(&ofs);
-                reg.write_string(&mut buf);
-            }
-        }
-        self.symbols.ors.write_string(&mut buf);
-
-        IoRequest::FileWrite { buf, at: FilePath::Stdout }
+            self.symbols.ors.write_string(buf);
+        });
+        flush.map(|buf| IoRequest::Write { id: StreamId::STDOUT, buf })
     }
 
     /// Join index register values with `SUBSEP` into an array key (gawk-compatible).
@@ -705,7 +814,7 @@ impl<'a> Interpreter<'a> {
         name: UserNonLocal,
         metadata: &[MetaId],
     ) -> Result<()> {
-        let reg_offset = start.0 as IxWidth + self.reg_offset;
+        let reg_offset = start.0 as IxWidth + self.ctx.reg_offset;
         let Some(&Some(Function { arity, hwm_regs, ref code })) =
             self.symbols.functions.get_index(name)
         else {
@@ -721,32 +830,33 @@ impl<'a> Interpreter<'a> {
             ));
         }
 
-        self.registers.reserve(reg_offset + hwm_regs as IxWidth);
+        self.ctx.registers.reserve(reg_offset + hwm_regs as IxWidth);
         for reg in call_arity..arity {
             // Fill in remaining arguments / local variables.
-            self.registers
+            self.ctx
+                .registers
                 .write(Reg(reg), reg_offset, Value::new_untyped());
         }
 
         // Avoid infinite recursion
-        if self.frames.len() > 4096 {
+        if self.ctx.frames.len() > 4096 {
             return Err(InterpreterError::RecursionDepth(self.get_span(metadata)));
         }
 
-        self.frames.push(CallFrame {
-            ret_addr: self.program_counter + 1,
+        self.ctx.frames.push(CallFrame {
+            ret_addr: self.ctx.program_counter + 1,
             ret_dest: dest,
-            prev_code_end: self.code_end,
-            prev_reg_offset: self.reg_offset,
+            prev_code_end: self.ctx.code_end,
+            prev_reg_offset: self.ctx.reg_offset,
         });
-        self.code_end = code.0.end;
-        self.program_counter = code.0.start;
-        self.reg_offset = reg_offset;
+        self.ctx.code_end = code.0.end;
+        self.ctx.program_counter = code.0.start;
+        self.ctx.reg_offset = reg_offset;
         Ok(())
     }
 
     fn get_span(&self, metadata: &[MetaId]) -> AriadneSpan {
-        self.metadata[metadata[self.program_counter as usize]].clone()
+        self.metadata[metadata[self.ctx.program_counter as usize]].clone()
     }
 }
 
@@ -923,7 +1033,11 @@ impl Place {
                 Ok(())
             }
             PlaceTy::UserVal => {
-                *intrp.symbols.user_mut(unsafe { self.arg.usr }) = val;
+                let var = intrp.symbols.user_mut(unsafe { self.arg.usr });
+                if var.is_array() {
+                    return Err(InterpreterError::ScalarUseOfArrary(span));
+                }
+                *var = val;
                 Ok(())
             }
             PlaceTy::BtInVal => intrp.sync_btin_write(unsafe { self.arg.sys }, val, span),

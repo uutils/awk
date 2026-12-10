@@ -142,7 +142,7 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
     if let Some(fs) = &args.field_separator {
         intrp.set_field_separator(&lexer::unescape(fs.as_encoded_bytes(), args.posix));
     }
-    let res = AwkRt::new(intrp, bc, &args.read_queue, diagnostics).main_event_loop();
+    let res = AwkRt::new(&mut intrp, bc, &args.read_queue, diagnostics).main_event_loop();
 
     if let Err(err) = res {
         exit_err(Some(err), AWK_FATAL_CODE);

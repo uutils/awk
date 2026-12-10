@@ -11,7 +11,7 @@ use ahash::RandomState;
 use bumpalo::Bump;
 use indexmap_allocator_api::IndexMap;
 use itertools::Itertools;
-use memchr::{memchr_iter, memchr3_iter};
+use memchr::{memchr_iter, memchr2_iter, memchr3_iter};
 use minrx::RegexError;
 use parser::{Identifier, Span, SpanExt};
 use smallvec::SmallVec;
@@ -122,6 +122,7 @@ enum SplitMode {
     FsWhitespace,
     FsRegex,
     FsSingleChar(char),
+    FsCharOrNewline(char),
     FsFieldPerChar,
     FsPosixEmpty,
     Fpat,
@@ -352,8 +353,19 @@ impl Record {
         Ok(Value::new_int(fields.len() as i32 - 1))
     }
 
-    pub fn enable_fs_splitting(&mut self, fs: &Value, mode: ExecMode) {
-        self.split_mode = SplitMode::from_fs(fs, mode);
+    pub fn enable_fs_splitting(&mut self, fs: &Value, rs: &Value, mode: ExecMode) {
+        self.split_mode = SplitMode::from_fs(fs, rs, mode);
+    }
+
+    /// Follows `RS` for the splitting mode: in paragraph mode (`RS = ""`) a
+    /// newline also separates fields when `FS` is a single character.
+    pub fn sync_rs_splitting(&mut self, rs: &Value) {
+        self.split_mode = match self.split_mode {
+            SplitMode::FsSingleChar(c) | SplitMode::FsCharOrNewline(c) => {
+                SplitMode::single_char(c, rs)
+            }
+            other => other,
+        };
     }
 
     pub const fn enable_fpat_splitting(&mut self) {
@@ -388,6 +400,7 @@ impl Record {
                     return self.fs_regex_split(&symbols.fs.to_bytes(), mode);
                 }
                 SplitMode::FsSingleChar(c) => self.fs_char_split(c),
+                SplitMode::FsCharOrNewline(c) => self.fs_char_or_newline_split_utf8(c),
                 SplitMode::FsFieldPerChar => self.fs_all_split(),
                 SplitMode::FsPosixEmpty => self.fs_empty_posix_split(),
                 SplitMode::Fpat => {
@@ -452,7 +465,6 @@ impl Record {
         let buf = self.fields.get_or_insert_default();
         buf.clear();
         buf.push(Span::from(0..self.raw.len())); // $0
-
         (&mut self.raw, buf)
     }
 
@@ -469,6 +481,36 @@ impl Record {
                 // Leading and trailing blanks don't start or end a field
                 .filter(|span| !span.is_empty()),
         );
+        buf
+    }
+
+    /// Splits on a character or a newline (paragraph mode).
+    fn fs_char_or_newline_split_utf8(&mut self, c: char) -> &mut Vec<Span> {
+        let mut bytes = [0; 4];
+        let bytes = c.encode_utf8(&mut bytes).as_bytes();
+        let last_i = bytes.len() - 1;
+        let last = bytes[last_i];
+        let (raw, buf) = self.init_fields();
+
+        buf.extend(
+            memchr2_iter(last, b'\n', raw)
+                .filter_map(|i| {
+                    if raw[i] == b'\n' {
+                        return Some(to_span(i));
+                    }
+                    let span = Span::from(i.saturating_sub(last_i)..i + 1);
+                    raw[span.ix()].ends_with(bytes).then_some(span)
+                })
+                .split_by(raw.len()),
+        );
+        buf
+    }
+
+    /// Splits on a one-byte character or a newline (C paragraph mode).
+    // TODO: to be used once we have distinct C & UTF-8 split modes.
+    fn _fs_char_or_newline_split_c(&mut self, c: u8) -> &mut Vec<Span> {
+        let (raw, buf) = self.init_fields();
+        buf.extend(memchr2_iter(c, b'\n', raw).map(to_span).split_by(raw.len()));
         buf
     }
 
@@ -493,22 +535,18 @@ impl Record {
     /// value separator.
     //
     /// # Note:
-    /// GNU appears to finish after the first null match. This is undefined by
-    /// POSIX and gawk behaves the same in POSIX mode. Essentially, this means
-    /// that for `FS = "ab|()"`:
+    /// A null match never separates fields: it is skipped and the search goes
+    /// on after it. For `FS = "ab|()"`:
     ///   * `$0 = "abc def"` is split as `$1 = ""`, `$2 = "c def"`.
     ///   * `$0 = "12 34"` is split as `$1 = "12 34"`.
-    ///
-    /// This may be a bug and is historically inconsistent; we encapsulate this
-    /// in the `let matches = ...` statement below. Removing it matches just
-    /// like the empty `FS`, except for a possible leading null match.
+    ///   * `$0 = "xxab12"` is split as `$1 = "xx"`, `$2 = "12"`.
     fn fs_regex_split(&mut self, fs: &[u8], mode: ExecMode) -> Result<&mut Vec<Span>, RegexError> {
         let (raw, buf) = self.init_fields();
         regex::automaton(fs, mode, false)?
             .find_iter(&raw)
             .map(|m| m.map(|m| Span::new(m.start as u32, m.end as u32)))
             .process_results(|matches| {
-                let matches = matches.take_while(|s| !s.is_empty());
+                let matches = matches.filter(|s| !s.is_empty());
                 buf.extend(split_by(matches, raw.len()));
             })?;
         Ok(buf)
@@ -688,10 +726,6 @@ impl Record {
         self.fields = None;
     }
 
-    pub fn invalidate(&mut self) {
-        self.fields = None;
-    }
-
     pub fn write_new(&mut self) -> &mut Vec<u8> {
         self.clear();
         &mut self.raw
@@ -699,13 +733,27 @@ impl Record {
 }
 
 impl SplitMode {
-    fn from_fs(fs: &Value, mode: ExecMode) -> Self {
+    fn from_fs(fs: &Value, rs: &Value, mode: ExecMode) -> Self {
         match &*fs.to_bytes() {
             b" " => Self::FsWhitespace,
-            fs if let Some(c) = exactly_one_char(fs) => Self::FsSingleChar(c),
+            fs if let Some(c) = exactly_one_char(fs) => Self::single_char(c, rs),
             b"" if let ExecMode::Posix = mode => Self::FsPosixEmpty,
             b"" => Self::FsFieldPerChar,
             _ => Self::FsRegex,
+        }
+    }
+
+    fn single_char(c: char, rs: &Value) -> Self {
+        // BUG(gawk): in paragraph mode, gawk only adds newline as a field
+        // separator for a single-byte FS, even if in the current locale it is
+        // a single codepoint. Instead, we use the "proper" behavior since this
+        // will most likely be fixed in a future version of gawk.
+        // Report:
+        // <https://lists.gnu.org/archive/html/bug-gawk/2026-12/msg00002.html>
+        if c != '\n' && rs.to_bytes().is_empty() {
+            Self::FsCharOrNewline(c)
+        } else {
+            Self::FsSingleChar(c)
         }
     }
 }

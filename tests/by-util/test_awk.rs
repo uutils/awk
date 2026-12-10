@@ -648,13 +648,28 @@ fn write_to_dev_full_does_not_panic() {
         .stderr(Stdio::piped())
         .output()
         .expect("failed to spawn awk");
-    // Must not panic (panic exits with code 2).
-    assert_ne!(output.status.code(), Some(2));
+    // A panic also exits with 2, so tell them apart by the message. The write
+    // error must be reported as a fatal error rather than silently dropped.
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         !stderr.contains("panicked"),
         "awk panicked on write to /dev/full: stderr={stderr}"
     );
+    assert_eq!(output.status.code(), Some(2), "stderr={stderr}");
+    assert!(
+        stderr.contains("No space left on device"),
+        "write error was not reported: stderr={stderr}"
+    );
+}
+
+// Buffered output must still come out before a fatal runtime error.
+#[test]
+fn output_before_a_fatal_error_is_kept() {
+    ucmd()
+        .arg("BEGIN { print \"before\"; x = 1 / 0; print \"after\" }")
+        .fails()
+        .code_is(2)
+        .stdout_is("before\n");
 }
 
 // Chaining non-associative operators must report this help text.
@@ -1690,6 +1705,20 @@ fn strtonum_reads_the_leading_number() {
 }
 
 #[test]
+fn assigning_a_scalar_to_an_array_is_fatal() {
+    for program in [
+        r#"BEGIN { x[1] = 1; x = 2; print "alive" }"#,
+        r#"BEGIN { x["a"]; x = "s"; print "alive" }"#,
+    ] {
+        ucmd()
+            .arg(program)
+            .fails_with_code(2)
+            .stdout_is("")
+            .stderr_contains("Attempted to use an array as a scalar value!");
+    }
+}
+
+#[test]
 fn negative_nf_is_fatal() {
     // (program, input, reported value)
     let cases = [
@@ -2062,6 +2091,113 @@ fn separator_mode_switch_applies_to_the_next_record() {
             r#"{ FS = ":"; FPAT = "[^ ]+"; print $1 }"#,
             "a:b c\nd:e f\n",
             "a:b\nd:e\n",
+        ),
+    ];
+    for (program, input, expected) in cases {
+        ucmd()
+            .arg(program)
+            .pipe_in(input)
+            .succeeds()
+            .stdout_is(expected);
+    }
+}
+
+#[test]
+fn regex_field_separator_skips_null_matches() {
+    // A match of the empty string never separates fields, but the search
+    // goes on after it.
+    // (FS, record, expected NF and fields)
+    let cases = [
+        ("a*", "baac", "2 b c\n"),
+        ("b*", "abbc", "2 a c\n"),
+        ("ab|()", "xxab12", "2 xx 12\n"),
+        ("ab|()", "abc def", "2  c def\n"),
+        ("ab|()", "12 34", "1 12 34 \n"),
+    ];
+    for (fs, record, expected) in cases {
+        ucmd()
+            .arg(format!(
+                r#"BEGIN {{ FS = "{fs}"; $0 = "{record}"; print NF, $1, $2 }}"#
+            ))
+            .succeeds()
+            .stdout_is(expected);
+    }
+}
+
+#[test]
+fn ofs_assignment_keeps_the_fields_of_the_record() {
+    // Changing OFS must not split the record again from its rebuilt text.
+    ucmd()
+        .arg(r#"BEGIN { $0 = "a b"; OFS = "-"; $1 = $1; OFS = ":"; print NF, $2; $1 = $1; print }"#)
+        .succeeds()
+        .stdout_is("2:b\na:b\n");
+    ucmd()
+        .arg(r#"{ OFS = "-"; $1 = $1; print; OFS = ":"; $2 = $2; print }"#)
+        .pipe_in("a b\n")
+        .succeeds()
+        .stdout_is("a-b\na:b\n");
+}
+
+#[test]
+fn paragraph_mode_newline_separates_fields() {
+    // With RS = "", a newline also separates fields when FS is one character.
+    // (FS, input, expected NF per record)
+    for (fs, input, expected) in [
+        (":", "a:b\nc:d\n\n\ne\n", "4\n1\n"),
+        ("|", "a|b\nc|d\n\ne\n", "4\n1\n"),
+        ("\\t", "a\tb\nc\n\nd\n", "3\n1\n"),
+    ] {
+        ucmd()
+            .args(&["-F", fs, r#"BEGIN { RS = "" } { print NF }"#])
+            .pipe_in(input)
+            .succeeds()
+            .stdout_is(expected);
+    }
+    ucmd()
+        .arg(r#"BEGIN { RS = ""; FS = ":" } { print $3 }"#)
+        .pipe_in("a:b\nc:d\n")
+        .succeeds()
+        .stdout_is("c\n");
+}
+
+#[test]
+fn paragraph_mode_follows_rs_changes_from_the_next_record() {
+    // (program, input, expected stdout)
+    let cases = [
+        // The record already read keeps the RS it was read with...
+        (
+            r#"BEGIN { FS = ":"; RS = "" } { RS = "\n"; print NF; $0 = $0; print NF }"#,
+            "a:b\nc:d\n\n\ne:f\ng\n",
+            "4\n3\n2\n2\n1\n1\n",
+        ),
+        // ...and leaving or entering paragraph mode is picked up on the way.
+        (
+            r#"BEGIN { FS = ":" } { RS = ""; print NF; $0 = $0; print NF }"#,
+            "a:b\nc:d\ne\n",
+            "2\n2\n3\n3\n",
+        ),
+        (
+            r#"BEGIN { RS = "" } { FS = ":"; print NF; $0 = $0; print NF }"#,
+            "a:b\nc:d\n\ne:f\ng\n",
+            "2\n4\n3\n3\n",
+        ),
+        // A regexp or multibyte FS is used as is.
+        (
+            r#"BEGIN { RS = ""; FS = "::" } { print NF }"#,
+            "a::b\nc::d\n\ne\n",
+            "3\n1\n",
+        ),
+        (
+            r#"BEGIN { RS = ""; FS = "é" } { print NF }"#,
+            "aéb\ncéd\n",
+            "4\n",
+        ),
+        // Only whole codepoints match: the trailing byte of `©` is not `é`,
+        // and a newline doesn't separate fields.
+        (
+            r#"BEGIN { RS = ""; FS = "é" } { print NF; print $1 "|" $2 }"#,
+            "a©béc\nd\n\néé\n",
+            "3\na©b|c\n3\n|\n",
         ),
     ];
     for (program, input, expected) in cases {

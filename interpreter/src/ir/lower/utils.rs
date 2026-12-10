@@ -448,10 +448,14 @@ fn clobbers(expr: &Expr, budget: &mut u32) -> bool {
         ExprNode::BuiltinCall(function, args) => {
             matches!(
                 function,
+                // Placing functions.
                 BuiltinFunction::Sub
                     | BuiltinFunction::Gsub
                     | BuiltinFunction::Match
+                    // I/O functions create implicit suspension points.
                     | BuiltinFunction::Close
+                    | BuiltinFunction::Fflush
+                    | BuiltinFunction::System
             ) || any_clobbers(args, budget)
         }
         _ => true,

@@ -6,14 +6,15 @@
 use std::{
     convert::Infallible,
     fs::File,
-    io::{self, BufRead, BufReader, Read, Result, StdinLock, Write, stdin, stdout},
+    io::{self, BufRead, BufReader, IsTerminal, Read, Result, StdinLock, Write, stderr, stdin},
+    mem::ManuallyDrop,
     path::Path,
     process::exit,
 };
 
 use interpreter::{
-    Bytecode, CodeRange, CtrlSig, Interpreter, Signal,
-    io::{FilePath, IoRequest, IoResponse},
+    Bytecode, CodeRange, CtrlSig, Interpreter, InterpreterError, Signal, Task,
+    io::{IoRequest, IoResponse, StreamId},
 };
 use parser::DiagnosticStore;
 
@@ -22,8 +23,12 @@ use crate::{
     utils::{AWK_FATAL_CODE, exit_err},
 };
 
-pub struct AwkRt<'a> {
-    intrp: Interpreter<'a>,
+pub struct AwkRt<'a, 'b> {
+    intrp: &'b mut Interpreter<'a>,
+    /// The task every rule chunk runs on. Today the driver is sequential, so a
+    /// single task is reused (see [`Task::recycle`]); a concurrent driver
+    /// would keep a set of these instead.
+    task: Task<'a>,
     // Owned (not `&'a Bytecode<'a>`) so arena-invariant values like
     // `Rc<RefCell<_>>` arrays do not force a self-borrow of a local.
     bc: Bytecode<'a>,
@@ -31,43 +36,66 @@ pub struct AwkRt<'a> {
     diagnostics: DiagnosticStore,
 }
 
-impl<'a> AwkRt<'a> {
-    pub const fn new(
-        intrp: Interpreter<'a>,
+impl<'a, 'b> AwkRt<'a, 'b> {
+    pub fn new(
+        intrp: &'b mut Interpreter<'a>,
         bc: Bytecode<'a>,
         queue: &'a [ArgQueueItem],
         diagnostics: DiagnosticStore,
     ) -> Self {
-        Self { intrp, bc, queue, diagnostics }
+        let task = intrp.spawn(CodeRange::default());
+        intrp.set_stdout_tty(stdout().is_terminal());
+        Self { intrp, task, bc, queue, diagnostics }
     }
 
     pub fn main_event_loop(&mut self) -> Result<()> {
         // Only fatal errors are `?` up the call stack. These include I/O errors
         // the VM does not handle, as well as runtime errors like div by zero.
+        let res = self.run_phases();
+        // A fatal error must not lose the output that came before it.
+        let _ = self.flush_streams();
+        res
+    }
+
+    fn run_phases(&mut self) -> Result<()> {
         self.begin_event_loop()?;
         self.rule_event_loop()?;
-        self.end_event_loop(None)?
+        match self.end_event_loop(None)? {}
+    }
+
+    /// Flushes the output and exits.
+    fn finish(&mut self, code: i32) -> ! {
+        match self.flush_streams() {
+            Ok(()) => exit(code),
+            Err(err) => exit_err(Some(err), AWK_FATAL_CODE),
+        }
     }
 
     /// Runs `code` to completion, dispatching I/O signals from the VM.
     fn drive(&mut self, code: CodeRange) -> Result<CtrlSig> {
-        let mut sig = self.intrp.run_code(&self.bc, code.clone());
+        self.task.recycle(code);
+        let mut wake = None;
         loop {
-            let req = match sig {
-                Ok(Signal::Suspend(req)) => req,
+            match self.intrp.poll(&mut self.task, &self.bc, wake.take()) {
+                Ok(Signal::Suspend(req)) => wake = Some(self.perform_io(&req)),
                 Ok(Signal::Terminal(t)) => return Ok(t),
-                Err(ref err) => {
-                    err.emit_diagnostic(&mut self.diagnostics);
-                    self.diagnostics.flush()?;
-                    if self.diagnostics.is_unrecoverable() {
-                        exit_err(Option::<io::Error>::None, AWK_FATAL_CODE);
-                    }
-                    continue;
-                }
-            };
-            let res = self.perform_io(&req);
-            sig = self.intrp.resume(&self.bc, req, res)?;
+                Err(err) => return self.report(&err),
+            }
         }
+    }
+
+    /// Reports a runtime error. The task that raised it is dead, so the chunk
+    /// is abandoned either way; all errors are fatal today, but if one is ever
+    /// not, execution carries on with the next chunk.
+    fn report(&mut self, err: &InterpreterError) -> Result<CtrlSig> {
+        // Keep stdout and stderr in program order.
+        let _ = self.flush_streams();
+        err.emit_diagnostic(&mut self.diagnostics);
+        self.diagnostics.flush()?;
+        if self.diagnostics.is_unrecoverable() {
+            exit_err(Option::<io::Error>::None, AWK_FATAL_CODE);
+        }
+        Ok(CtrlSig::End)
     }
 
     pub fn begin_event_loop(&mut self) -> Result<()> {
@@ -113,8 +141,8 @@ impl<'a> AwkRt<'a> {
     /// `exit` in END keeps it, and with neither the status is 0.
     pub fn end_event_loop(&mut self, code: Option<i32>) -> Result<Infallible> {
         match self.drive(self.bc.end_code())? {
-            CtrlSig::Exit(end_code) => exit(end_code.or(code).unwrap_or(0)),
-            CtrlSig::End => exit(code.unwrap_or(0)),
+            CtrlSig::Exit(end_code) => self.finish(end_code.or(code).unwrap_or(0)),
+            CtrlSig::End => self.finish(code.unwrap_or(0)),
             sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
                 Err(misplaced_ctrl_sig(&sig, "END").into())
             }
@@ -176,12 +204,39 @@ impl<'a> AwkRt<'a> {
         Ok(())
     }
 
+    /// Writes out everything the VM still buffers.
+    fn flush_streams(&mut self) -> Result<()> {
+        // on a sync driver, draining each stream is less wasteful since it
+        // doesn't incur the batched request for io_uring.
+        while let Some(req) = self.intrp.flush_one() {
+            self.perform_io(&req)?;
+        }
+        Ok(())
+    }
+
     fn perform_io(&mut self, req: &IoRequest) -> Result<IoResponse> {
         match req {
-            IoRequest::FileWrite { buf, at: FilePath::Stdout } => {
-                stdout().lock().write_all(buf).map(|()| IoResponse::Empty)
+            IoRequest::Write { id: StreamId::STDOUT, buf } => {
+                stdout().write_all(buf).map(|()| IoResponse::Empty)
+            }
+            IoRequest::Write { id: StreamId::STDERR, buf } => {
+                stderr().write_all(buf).map(|()| IoResponse::Empty)
             }
             _ => todo!(),
+        }
+    }
+}
+
+#[inline]
+fn stdout() -> ManuallyDrop<File> {
+    cfg_select! {
+        windows => {
+            use std::os::windows::io::{AsRawHandle, FromRawHandle};
+            ManuallyDrop::new(unsafe { File::from_raw_handle(io::stdout().as_raw_handle()) })
+        }
+        _ => {
+            use std::os::fd::{AsRawFd, FromRawFd};
+            ManuallyDrop::new(unsafe { File::from_raw_fd(io::stdout().as_raw_fd()) })
         }
     }
 }

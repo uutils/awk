@@ -118,8 +118,8 @@ impl<'a> Parser<'a> {
         //     * Expects brackets afterwards (body) or a newline (default).
         //   * Action (Statement)
         //     * Expects a newline afterwards.
-        while let Some(tok) = lex.peek() {
-            if tok.as_ref().is_ok_and(Token::is_pattern_start) {
+        while lex.peek().is_some() {
+            if lex.peek_with(Token::is_pattern_start) {
                 match self.parse_pattern(lex)? {
                     Left(rule_pattern) => {
                         let body = lex.peek_is(&Token::OpenBrace).then(|| self.parse_body(lex));
@@ -914,7 +914,9 @@ impl<'a> Parser<'a> {
 
     fn parse_atom(&self, lex: &mut Lexer<'a>, token: Token, typed_regex: bool) -> Result<Atom> {
         match token {
-            Token::Number(n) => Ok(Atom::Number(n)),
+            Token::Number(n) => Ok(Atom::Number(StaticInterner::resolve(n, |bytes| {
+                f64::from_ne_bytes(bytes.try_into().unwrap())
+            }))),
             Token::Integer(n) => Ok(Atom::Integer(n)),
             Token::String(s) => Ok(Atom::String(s)),
             Token::Regex(r) => Ok(Atom::Regex(r)),
