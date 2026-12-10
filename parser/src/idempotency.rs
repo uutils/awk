@@ -377,6 +377,7 @@ impl ExprNode<'_> {
             Self::JoinTask(id) => {
                 fmt_seq!(f, "join", p(id.fmt(f, indent, parent_bp, namespace)))
             }
+            Self::Yield => f.write_str("yield()"),
             Self::UnaryOperation(op, x) => {
                 let bp = op.binding_power();
                 let child_bp = bp.saturating_add(1);

@@ -128,6 +128,7 @@ pub enum ExprNode<'a> {
     BuiltinCall(BuiltinFunction, Vec<'a, Expr<'a>>),
     PlacingCall(PlacingFunction, Vec<'a, Expr<'a>>, Place<'a>),
     JoinTask(Expr<'a>),
+    Yield,
     UnaryOperation(UnaryOperator, Expr<'a>),
     BinaryOperation(BinaryOperator, Expr<'a>, Expr<'a>),
     UnaryPlaceOperation(UnaryPlaceOperator, Place<'a>),

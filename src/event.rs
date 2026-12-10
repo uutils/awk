@@ -114,6 +114,7 @@ impl<'a, 'b> AwkRt<'a, 'b> {
                         self.spawned.remove(pos);
                     }
                 }
+                Ok(Signal::Yield) => cycle(&mut self.spawned, &mut task),
                 Err(err) => return self.report(&err),
             }
         }
