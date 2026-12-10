@@ -108,6 +108,12 @@ impl<'a, 'b> AwkRt<'a, 'b> {
                     task = self.spawned.pop_front().unwrap();
                 }
                 Ok(Signal::Spawn(task)) => self.spawned.push_back(task.into()),
+                Ok(Signal::Joined(id)) => {
+                    if let Some(pos) = self.spawned.iter().position(|task| task.inner == id) {
+                        task.waker = self.spawned[pos].waker.take();
+                        self.spawned.remove(pos);
+                    }
+                }
                 Err(err) => return self.report(&err),
             }
         }
