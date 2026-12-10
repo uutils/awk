@@ -203,6 +203,15 @@ impl Debug for Expr<'_> {
                     }
                     write!(f, ", {place:?})")
                 }
+                ExprNode::SpawnUserFunction(ident, args) => {
+                    write!(f, "(@concurrent {ident:?}")?;
+                    for arg in args {
+                        write!(f, " {arg:?}")?;
+                    }
+                    write!(f, ")")
+                }
+                ExprNode::JoinTask(id) => write!(f, "(join {id:?})"),
+                ExprNode::Yield => f.write_str("(yield)"),
                 ExprNode::UnaryOperation(op, a) => write!(f, "({op:?} {a:?})"),
                 ExprNode::BinaryOperation(op, a, b) => write!(f, "({op:?} {a:?} {b:?})"),
                 ExprNode::BinaryPlaceOperation(op, a, b) => write!(f, "({op:?} {a:?} {b:?})"),

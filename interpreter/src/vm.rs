@@ -25,12 +25,14 @@ use std::{
 };
 
 use bumpalo::{Bump, collections::Vec};
+use itertools::Itertools;
 use parser::{
     AriadneSpan, Command, Identifier, MetaId, MetadataStore, Redirection, StaticInterner,
 };
 use rc_vec::RcVec;
 use smallvec::SmallVec;
 pub use symbols::SymbolTable;
+use thunderdome::Arena as Thunderdome;
 
 use crate::{
     InterpreterError,
@@ -88,12 +90,14 @@ pub struct Interpreter<'a> {
     rs_regex_cache: Option<Value<'a>>,
     consts: Consts<'a>,
     io: IoTable,
+    tasks: Thunderdome<Task<'a>>,
     mode: ExecMode,
     metadata: MetadataStore<AriadneSpan>,
 }
 
 /// An independent flow of execution. These are created by the VM's
 /// [`Interpreter::spawn`] and can coexist.
+#[derive(Debug)]
 pub struct Task<'a> {
     frames: StdVec<CallFrame>,
     program_counter: IxWidth,
@@ -101,6 +105,29 @@ pub struct Task<'a> {
     registers: Registers<'a>,
     reg_offset: IxWidth,
     pending: Option<Pending>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct TaskId(thunderdome::Index);
+
+impl TaskId {
+    /// Points a finished task at a new chunk of code, keeping its allocations.
+    /// This is what a driver that runs the same rules for every record should
+    /// use rather than spawning a new task each time.
+    #[inline]
+    pub fn recycle(self, intrp: &mut Interpreter, code: CodeRange) {
+        let n_regs = IxWidth::from(intrp.global_reg_hwm) + 1;
+        let task = &mut intrp.tasks[self.0];
+        task.recycle(code);
+        task.registers.reserve(n_regs);
+    }
+
+    /// Whether the task is suspended and waiting for an [`IoResponse`].
+    #[inline]
+    pub fn is_suspended(self, intrp: &Interpreter) -> bool {
+        intrp.tasks[self.0].is_suspended()
+    }
 }
 
 /// Some information about the state the VM needs to update after an I/O
@@ -152,6 +179,7 @@ impl Task<'_> {
 /// reentrancy is super easy, and our AWK debugger doesn't depend on UB or
 /// inline assembly to pop the stack. Each call frame stores the previous VM
 /// state, and the return address and value register destination.
+#[derive(Debug)]
 pub struct CallFrame {
     ret_addr: IxWidth,
     ret_dest: Reg,
@@ -170,6 +198,9 @@ pub struct CallFrame {
 pub enum Signal {
     Suspend(IoRequest),
     Terminal(CtrlSig),
+    Spawn(TaskId),
+    Joined(TaskId),
+    Yield,
 }
 
 /// These are the different signals emitted by the VM that cause a control flow
@@ -191,7 +222,7 @@ pub struct Registers<'a>(StdVec<Value<'a>>);
 /// This is the information the VM needs to know ahead-of-time before executing
 /// a call into a user function. Notably, its arity, how many registers to
 /// reserve and its bytecode slice.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Function {
     pub arity: RegWidth,
     pub hwm_regs: RegWidth,
@@ -224,6 +255,7 @@ impl<'a> Interpreter<'a> {
             rs_regex_cache: None,
             consts: code.consts,
             io: IoTable::new(),
+            tasks: Thunderdome::new(),
             mode,
             metadata,
         }
@@ -239,16 +271,38 @@ impl<'a> Consts<'a> {
 impl<'a> Interpreter<'a> {
     /// Allocates a new task that can execute code independently. This is not
     /// necessary to call if a finished task can be [`Task::recycle`]d.
-    pub fn spawn(&self, code: CodeRange) -> Task<'a> {
+    pub fn spawn(&mut self, code: CodeRange) -> TaskId {
         let n_regs = self.global_reg_hwm as usize + 1;
-        Task {
+        let task = Task {
             frames: StdVec::new(),
             program_counter: code.0.start,
             code_end: code.0.end,
             registers: Registers(vec![Value::new_untyped(); n_regs]),
             reg_offset: 0,
             pending: None,
-        }
+        };
+        TaskId(self.tasks.insert(task))
+    }
+
+    /// Creates a valid [`Task`] from a user routine.
+    fn spawn_fun(&mut self, code: CodeRange, args: Range<Reg>, hwm_regs: u8) -> TaskId {
+        let args = self.read_reg_range(args);
+        let n_regs = hwm_regs as usize + 1;
+        let task = Task {
+            frames: StdVec::new(),
+            program_counter: code.0.start,
+            code_end: code.0.end,
+            registers: Registers({
+                // TODO(Alonely0): revisit after I land an optimized value repr.
+                let mut regs = StdVec::with_capacity(n_regs);
+                regs.extend_from_slice(args);
+                regs.resize(n_regs, Value::new_untyped());
+                regs
+            }),
+            reg_offset: 0,
+            pending: None,
+        };
+        TaskId(self.tasks.insert(task))
     }
 
     /// This is the entry point the VM offers to the runtime for execution. It
@@ -258,15 +312,15 @@ impl<'a> Interpreter<'a> {
     /// applies the result onto the program state.
     pub fn poll(
         &mut self,
-        task: &mut Task<'a>,
+        task: TaskId,
         bc: &Bytecode,
         wake: Option<std::io::Result<IoResponse>>,
     ) -> Result<Signal> {
-        mem::swap(&mut self.ctx, task);
+        mem::swap(&mut self.ctx, &mut self.tasks[task.0]);
         let res = self
             .complete_pending(wake, &bc.metadata)
             .and_then(|()| self.run_chunk(&bc.code, &bc.metadata));
-        mem::swap(&mut self.ctx, task);
+        mem::swap(&mut self.tasks[task.0], &mut self.ctx);
         res
     }
 
@@ -575,6 +629,55 @@ impl<'a> Interpreter<'a> {
                     self.user_call(dest, start, end, name, metadata)?;
                     continue;
                 }
+                Instruction::SpawnUserTask { dest, start, end, name } => {
+                    let Function { hwm_regs, code, .. } =
+                        self.get_user_fun(name, metadata, end.0 - start.0)?;
+
+                    let task = self.spawn_fun(code.clone(), start..end, hwm_regs);
+                    self.write_reg(dest, Value::new_num(f64::from_bits(task.0.to_bits())));
+
+                    self.ctx.program_counter += 1;
+                    return Ok(Signal::Spawn(task));
+                }
+                Instruction::JoinTask { dest, arg, ty } => {
+                    // this is a bit hacky lol
+                    let val = self.get_val(arg, ty, metadata, |x| x.to_num().to_bits())?;
+                    let id = thunderdome::Index::from_bits(val).unwrap(); // TODO: error handle
+                    let mut task = self.tasks.remove(id).unwrap(); // TODO: error handle
+
+                    // The idea is simple: rebase the task's call stack and
+                    // register buffer on top of this one, adding a virtual
+                    // frame so on return it jumps past this join instruction,
+                    // while magically storing the return value in `dest`.
+                    let base_offset = self.ctx.registers.0.len() as IxWidth;
+                    self.ctx.frames.reserve_exact(1 + task.frames.len());
+                    self.ctx.frames.push(CallFrame {
+                        ret_addr: self.ctx.program_counter + 1,
+                        ret_dest: dest,
+                        prev_code_end: self.ctx.code_end,
+                        prev_reg_offset: self.ctx.reg_offset,
+                    });
+                    self.ctx.frames.extend(
+                        task.frames
+                            .drain(..)
+                            .update(|frame| frame.prev_reg_offset += base_offset),
+                    );
+                    self.ctx.registers.0.append(&mut task.registers.0);
+
+                    self.ctx.program_counter = task.program_counter;
+                    self.ctx.code_end = task.code_end;
+                    self.ctx.reg_offset = task.reg_offset + base_offset;
+                    self.ctx.pending = task.pending;
+
+                    // We must notify the driver so it moves any I/O in flight
+                    // from the old task to this one, and stops scheduling it.
+                    return Ok(Signal::Joined(TaskId(id)));
+                }
+                Instruction::Yield { dest } => {
+                    self.write_reg(dest, Value::new_unassigned());
+                    self.ctx.program_counter += 1;
+                    return Ok(Signal::Yield);
+                }
                 Instruction::Jump { to: Label(label) } => {
                     self.ctx.program_counter = label;
                     continue;
@@ -594,12 +697,16 @@ impl<'a> Interpreter<'a> {
                 Instruction::ExitKeep => return Ok(Signal::Terminal(CtrlSig::Exit(None))),
                 Instruction::Return { arg, ty } => {
                     let val = self.get_val(arg, ty, metadata, Value::clone)?;
-                    self.ret(val);
-                    continue;
+                    if self.ret(val) {
+                        continue;
+                    }
+                    return Ok(Signal::Terminal(CtrlSig::End));
                 }
                 Instruction::ReturnUnassigned => {
-                    self.ret(Value::new_unassigned());
-                    continue;
+                    if self.ret(Value::new_unassigned()) {
+                        continue;
+                    }
+                    return Ok(Signal::Terminal(CtrlSig::End));
                 }
                 Instruction::Next => return Ok(Signal::Terminal(CtrlSig::Next)),
                 Instruction::NextFile => return Ok(Signal::Terminal(CtrlSig::NextFile)),
@@ -744,17 +851,21 @@ impl<'a> Interpreter<'a> {
         self.ctx.registers.get_range(src, self.ctx.reg_offset)
     }
 
-    fn ret(&mut self, val: Value<'a>) {
+    fn ret(&mut self, val: Value<'a>) -> bool {
         let Some(CallFrame { ret_addr, ret_dest, prev_code_end, prev_reg_offset }) =
             self.ctx.frames.pop()
         else {
-            unreachable!()
+            // Only reachable when a user-spawned task returns, since they are
+            // regular functions at the top level.
+            debug_assert_eq!(self.ctx.reg_offset, 0);
+            return false;
         };
 
         self.ctx.registers.write(ret_dest, prev_reg_offset, val);
         self.ctx.program_counter = ret_addr;
         self.ctx.code_end = prev_code_end;
         self.ctx.reg_offset = prev_reg_offset;
+        true
     }
 
     /// Formats a `print` straight into the stream's buffer and returns a write
@@ -806,6 +917,27 @@ impl<'a> Interpreter<'a> {
         buf
     }
 
+    fn get_user_fun(
+        &mut self,
+        name: UserNonLocal,
+        metadata: &[MetaId],
+        call_arity: u8,
+    ) -> Result<Function> {
+        let Some(&Some(ref fun @ Function { arity, .. })) = self.symbols.functions.get_index(name)
+        else {
+            return Err(InterpreterError::UnknownFunction(self.get_span(metadata)));
+        };
+
+        if arity < call_arity {
+            return Err(InterpreterError::ArityMismatch(
+                self.get_span(metadata),
+                arity,
+                call_arity,
+            ));
+        }
+        Ok(fun.clone())
+    }
+
     fn user_call(
         &mut self,
         dest: Reg,
@@ -815,20 +947,8 @@ impl<'a> Interpreter<'a> {
         metadata: &[MetaId],
     ) -> Result<()> {
         let reg_offset = start.0 as IxWidth + self.ctx.reg_offset;
-        let Some(&Some(Function { arity, hwm_regs, ref code })) =
-            self.symbols.functions.get_index(name)
-        else {
-            return Err(InterpreterError::UnknownFunction(self.get_span(metadata)));
-        };
         let call_arity = end.0 - start.0;
-
-        if arity < call_arity {
-            return Err(InterpreterError::ArityMismatch(
-                self.get_span(metadata),
-                arity,
-                call_arity,
-            ));
-        }
+        let Function { arity, hwm_regs, code } = self.get_user_fun(name, metadata, call_arity)?;
 
         self.ctx.registers.reserve(reg_offset + hwm_regs as IxWidth);
         for reg in call_arity..arity {

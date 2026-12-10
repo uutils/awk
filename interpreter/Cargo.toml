@@ -22,6 +22,7 @@ rc-vec = "0.1.14"
 zmij = "1.0.23"
 itoa = "1.0.18"
 slab = "0.4.12"
+thunderdome = "0.6.1"
 # I'm not particularly happy about this, but it's crucial for performance, and
 # I have audited the two commits. It's pinned to that hash to avoid possible
 # supply-chain attacks. Hopefully upstream maintainers will change their mind.

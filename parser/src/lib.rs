@@ -51,7 +51,6 @@ pub struct Parser<'a> {
     #[debug(ignore)]
     file: FileCache,
     namespace: IdentId,
-    concurrent: bool,
     // Disables file include materialization and enables metadata recording.
     dry: bool,
     /// Whether `break` is allowed (inside a loop or `switch`).
@@ -74,7 +73,6 @@ impl<'a> Parser<'a> {
             preprocessor: Preprocessor {},
             file: FileCache::Cli(0),
             namespace: StaticInterner::awk_ident(),
-            concurrent: false,
             dry,
             break_allowed: false,
             continue_allowed: false,
@@ -112,7 +110,6 @@ impl<'a> Parser<'a> {
         //   * Directive
         //     * Namespace: Either handle here or in interpreter; idk.
         //     * Include: recursively lex & parse the filename.
-        //     * Concurrent: Pass on to interpreter.
         //     * Load: Pass on to interpreter.
         //   * Pattern (Expression)
         //     * Expects brackets afterwards (body) or a newline (default).
@@ -187,22 +184,7 @@ impl<'a> Parser<'a> {
                             self.ast.ns_metadata.store(ns);
                         }
                     }
-                    Token::ConcurrentDirective => {
-                        if lex.peek_with(|t| t.maps_to_special_pat().is_some()) || self.concurrent {
-                            return Err(ParsingError::UnexpectedToken(
-                                lex.span(),
-                                "specified more than once.".into(),
-                            ));
-                        }
-                        self.concurrent = true;
-                    }
                     Token::Function => self.parse_function(lex)?,
-                    Token::Newline | Token::Semicolon if self.concurrent => {
-                        return Err(ParsingError::UnexpectedToken(
-                            lex.span(),
-                            "a pattern was expected.".into(),
-                        ));
-                    }
                     Token::Newline | Token::Semicolon => continue, // skip counting.
                     _ => {
                         return Err(ParsingError::UnexpectedToken(
@@ -820,13 +802,7 @@ impl<'a> Parser<'a> {
     }
 
     fn add_rule(&mut self, rule: Rule<'a>) {
-        if self.concurrent {
-            self.concurrent = false;
-            &mut self.ast.concurrent
-        } else {
-            &mut self.ast.rules
-        }
-        .push(rule);
+        self.ast.rules.push(rule);
     }
 
     /// Enable `break`/`continue` while parsing a loop body.
@@ -1103,7 +1079,6 @@ impl<'a> Ast<'a> {
             begin_file: Vec::new_in(arena),
             end_file: Vec::new_in(arena),
             rules: Vec::new_in(arena),
-            concurrent: Vec::new_in(arena),
             functions: HashMap::with_hasher_in(RandomState::new(), arena),
             ns_metadata: MetadataStore::new(),
             loc_metadata: MetadataStore::new(),

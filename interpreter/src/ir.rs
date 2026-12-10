@@ -109,6 +109,9 @@ pub enum Instruction {
     OutputCall { start: Reg, end: Reg, cmd: Command, redir: Option<Redirection> },
     UserCall { dest: Reg, start: Reg, end: Reg, name: UserNonLocal },
     IndirectCall { dest: Reg, start: Reg, end: Reg, name: Arg, ty: ArgTy },
+    SpawnUserTask { dest: Reg, start: Reg, end: Reg, name: UserNonLocal },
+    JoinTask { dest: Reg, arg: Arg, ty: ArgTy },
+    Yield { dest: Reg },
     Jump { to: Label },
     Branch { then_label: Label, else_label: Label, condition: Reg },
 
@@ -385,7 +388,8 @@ impl Display for Instruction {
             | Self::ToInt { dest, arg, ty }
             | Self::Negative { dest, arg, ty }
             | Self::CopyS { dest, arg, ty }
-            | Self::CopyP { dest, arg, ty } => {
+            | Self::CopyP { dest, arg, ty }
+            | Self::JoinTask { dest, arg, ty } => {
                 write!(f, "{op} {dest}")?;
                 fmt_arg(f, arg, ty, ", ")
             }
@@ -488,7 +492,8 @@ impl Display for Instruction {
             Self::OutputCall { start, end, cmd, redir: None } => {
                 write!(f, "{cmd} {start}..{end}")
             }
-            Self::UserCall { dest, start, end, name } => {
+            Self::UserCall { dest, start, end, name }
+            | Self::SpawnUserTask { dest, start, end, name } => {
                 write!(f, "{op} {dest}, {name}, {start}..{end}")
             }
             Self::Next | Self::NextFile | Self::ReturnUnassigned | Self::ExitKeep => {
@@ -505,6 +510,7 @@ impl Display for Instruction {
                 fmt_arg(f, lhs, tyl, ", ")?;
                 fmt_arg(f, rhs, tyr, ", ")
             }
+            Self::Yield { dest } => write!(f, "{op} {dest}"),
         }
     }
 }
@@ -553,6 +559,9 @@ impl Instruction {
             Self::UserCall { .. } => "ucall",
             Self::IndirectCall { .. } => "icall",
             Self::OutputCall { .. } => "out",
+            Self::SpawnUserTask { .. } => "uspwn",
+            Self::JoinTask { .. } => "join",
+            Self::Yield { .. } => "yield",
             Self::Jump { .. } => "jmp",
             Self::Return { .. } => "retval",
             Self::ReturnUnassigned => "ret",
