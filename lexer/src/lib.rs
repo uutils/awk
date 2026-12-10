@@ -60,6 +60,8 @@ pub enum Token {
     NamespaceDirective,
     #[token("@concurrent", parse_non_gnu_directive)]
     Concurrent,
+    #[token("join", |lex| parse_uu_keyword(lex, Token::Join))]
+    Join,
     #[token("if", accept_expression)]
     If,
     #[token("else", accept_expression)]
@@ -700,6 +702,16 @@ fn parse_num(lex: &mut Lexer) -> Token {
 
 fn parse_non_posix_keyword(lex: &mut Lexer, other: Token) -> Token {
     if lex.extras.posix_strict {
+        Token::Identifier(parse_ident(lex, ..))
+    } else {
+        accept_expression(lex);
+        other
+    }
+}
+
+fn parse_uu_keyword(lex: &mut Lexer, other: Token) -> Token {
+    if lex.extras.gnu_strict || lex.extras.posix_strict {
+        accept_operator(lex);
         Token::Identifier(parse_ident(lex, ..))
     } else {
         accept_expression(lex);

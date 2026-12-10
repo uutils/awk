@@ -258,7 +258,11 @@ impl TokenExt for Token {
             || self.maps_to_builtin().is_some()
             || matches!(
                 self,
-                Self::IndirectCall(_) | Self::Getline | Self::OpenParent | Self::Concurrent
+                Self::IndirectCall(_)
+                    | Self::Getline
+                    | Self::OpenParent
+                    | Self::Concurrent
+                    | Self::Join
             )
     }
     fn is_ident_place(self) -> bool {

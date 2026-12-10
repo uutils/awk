@@ -109,6 +109,7 @@ pub enum Instruction {
     OutputCall { start: Reg, end: Reg, cmd: Command, redir: Option<Redirection> },
     UserCall { dest: Reg, start: Reg, end: Reg, name: UserNonLocal },
     SpawnUserTask { dest: Reg, start: Reg, end: Reg, name: UserNonLocal },
+    JoinTask { dest: Reg, arg: Arg, ty: ArgTy },
     IndirectCall { dest: Reg, start: Reg, end: Reg, name: Arg, ty: ArgTy },
     Jump { to: Label },
     Branch { then_label: Label, else_label: Label, condition: Reg },
@@ -386,7 +387,8 @@ impl Display for Instruction {
             | Self::ToInt { dest, arg, ty }
             | Self::Negative { dest, arg, ty }
             | Self::CopyS { dest, arg, ty }
-            | Self::CopyP { dest, arg, ty } => {
+            | Self::CopyP { dest, arg, ty }
+            | Self::JoinTask { dest, arg, ty } => {
                 write!(f, "{op} {dest}")?;
                 fmt_arg(f, arg, ty, ", ")
             }
@@ -556,6 +558,7 @@ impl Instruction {
             Self::IndirectCall { .. } => "icall",
             Self::OutputCall { .. } => "out",
             Self::SpawnUserTask { .. } => "uspwn",
+            Self::JoinTask { .. } => "join",
             Self::Jump { .. } => "jmp",
             Self::Return { .. } => "retval",
             Self::ReturnUnassigned => "ret",

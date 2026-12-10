@@ -25,6 +25,7 @@ use std::{
 };
 
 use bumpalo::{Bump, collections::Vec};
+use itertools::Itertools;
 use parser::{
     AriadneSpan, Command, Identifier, MetaId, MetadataStore, Redirection, StaticInterner,
 };
@@ -198,6 +199,7 @@ pub enum Signal {
     Suspend(IoRequest),
     Terminal(CtrlSig),
     Spawn(TaskId),
+    Joined(TaskId),
 }
 
 /// These are the different signals emitted by the VM that cause a control flow
@@ -608,18 +610,6 @@ impl<'a> Interpreter<'a> {
                     self.user_call(dest, start, end, name, metadata)?;
                     continue;
                 }
-                Instruction::SpawnUserTask { dest, start, end, name } => {
-                    // TODO: Task IDs we can use for joining and, hopefully,
-                    //       retrieving the return value.
-                    self.write_reg(dest, Value::new_int(0));
-
-                    let Function { hwm_regs, code, .. } =
-                        self.get_user_fun(name, metadata, end.0 - start.0)?;
-                    let task = self.spawn_fun(code.clone(), start..end, hwm_regs);
-
-                    self.ctx.program_counter += 1;
-                    return Ok(Signal::Spawn(task));
-                }
                 Instruction::IndirectCall { dest, start, end, name, ty } => {
                     let name = self.get_val(name, ty, metadata, Value::to_string)?;
                     // TODO: Proper parsing, catch indirect calls to built-ins,
@@ -637,6 +627,50 @@ impl<'a> Interpreter<'a> {
 
                     self.user_call(dest, start, end, name, metadata)?;
                     continue;
+                }
+                Instruction::SpawnUserTask { dest, start, end, name } => {
+                    let Function { hwm_regs, code, .. } =
+                        self.get_user_fun(name, metadata, end.0 - start.0)?;
+
+                    let task = self.spawn_fun(code.clone(), start..end, hwm_regs);
+                    self.write_reg(dest, Value::new_num(f64::from_bits(task.0.to_bits())));
+
+                    self.ctx.program_counter += 1;
+                    return Ok(Signal::Spawn(task));
+                }
+                Instruction::JoinTask { dest, arg, ty } => {
+                    // this is a bit hacky lol
+                    let val = self.get_val(arg, ty, metadata, |x| x.to_num().to_bits())?;
+                    let id = thunderdome::Index::from_bits(val).unwrap(); // TODO: error handle
+                    let mut task = self.tasks.remove(id).unwrap(); // TODO: error handle
+
+                    // The idea is simple: rebase the task's call stack and
+                    // register buffer on top of this one, adding a virtual
+                    // frame so on return it jumps past this join instruction,
+                    // while magically storing the return value in `dest`.
+                    let base_offset = self.ctx.registers.0.len() as IxWidth;
+                    self.ctx.frames.reserve_exact(1 + task.frames.len());
+                    self.ctx.frames.push(CallFrame {
+                        ret_addr: self.ctx.program_counter + 1,
+                        ret_dest: dest,
+                        prev_code_end: self.ctx.code_end,
+                        prev_reg_offset: self.ctx.reg_offset,
+                    });
+                    self.ctx.frames.extend(
+                        task.frames
+                            .drain(..)
+                            .update(|frame| frame.prev_reg_offset += base_offset),
+                    );
+                    self.ctx.registers.0.append(&mut task.registers.0);
+
+                    self.ctx.program_counter = task.program_counter;
+                    self.ctx.code_end = task.code_end;
+                    self.ctx.reg_offset = task.reg_offset + base_offset;
+                    self.ctx.pending = task.pending;
+
+                    // We must notify the driver so it moves any I/O in flight
+                    // from the old task to this one, and stops scheduling it.
+                    return Ok(Signal::Joined(TaskId(id)));
                 }
                 Instruction::Jump { to: Label(label) } => {
                     self.ctx.program_counter = label;

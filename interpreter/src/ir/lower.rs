@@ -707,6 +707,11 @@ impl<'a> CodeGen<'a> {
                         this.emit(Instruction::SpawnUserTask { dest, start, end, name });
                         this.regs.free_many(range);
                     }
+                    ExprNode::JoinTask(id) => {
+                        let (mut this, id) = this.lower_expr(id);
+                        let (arg, ty) = id.into_arg();
+                        this.emit(Instruction::JoinTask { dest, arg, ty });
+                    }
                     ExprNode::Getline(Getline::FromInput(place)) => {
                         this.emit_getline(dest, place.as_ref(), |lhs, tyl| {
                             Instruction::GetlineInput { dest, lhs, tyl }

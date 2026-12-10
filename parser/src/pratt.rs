@@ -360,6 +360,11 @@ impl<'a, 'b> Pratt<'a, 'b> {
                 self.parser,
                 lex.span().since(anchor),
             ))
+        } else if next == Token::Join {
+            // TODO: error on multiple join arguments. We should also add checks
+            //       for built-in functions.
+            self.parser
+                .parse_function_call::<false>(lex, |mut args| ExprNode::JoinTask(args.remove(0)))
         } else if let Some(placing) = next.maps_to_placing_call() {
             // attempt to parse the last argument as a place, elsewhere fall
             // back to regular built-in functions.
