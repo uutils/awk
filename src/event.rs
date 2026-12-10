@@ -14,7 +14,7 @@ use std::{
 };
 
 use interpreter::{
-    Bytecode, CodeRange, CtrlSig, Interpreter, InterpreterError, Signal, Task,
+    Bytecode, CodeRange, CtrlSig, Interpreter, InterpreterError, Signal, TaskId,
     io::{IoRequest, IoResponse, StreamId},
 };
 use parser::DiagnosticStore;
@@ -24,11 +24,12 @@ use crate::{
     utils::{AWK_FATAL_CODE, exit_err},
 };
 
-/// synchronous runtime. concurrent is tbd, but I have lots of ideas :)
+/// synchronous runtime. async is tbd, but I have lots of ideas :)
 pub struct AwkRt<'a, 'b> {
     intrp: &'b mut Interpreter<'a>,
     /// Queue of tasks.
-    spawned: VecDeque<SyncTask<'a>>,
+    spawned: VecDeque<SyncTask>,
+    main_task: TaskId,
     // Owned (not `&'a Bytecode<'a>`) so arena-invariant values like
     // `Rc<RefCell<_>>` arrays do not force a self-borrow of a local.
     bc: Bytecode<'a>,
@@ -36,16 +37,16 @@ pub struct AwkRt<'a, 'b> {
     diagnostics: DiagnosticStore,
 }
 
-struct RtTask<'a, W> {
-    inner: Task<'a>,
+struct RtTask<W> {
+    inner: TaskId,
     waker: Option<W>,
 }
 
 /// In the sync runtime, we use the waker to store the I/O response directly.
-type SyncTask<'a> = RtTask<'a, Result<IoResponse>>;
+type SyncTask = RtTask<Result<IoResponse>>;
 
-impl<'a, W> From<Task<'a>> for RtTask<'a, W> {
-    fn from(task: Task<'a>) -> Self {
+impl<W> From<TaskId> for RtTask<W> {
+    fn from(task: TaskId) -> Self {
         Self { inner: task, waker: None }
     }
 }
@@ -57,9 +58,10 @@ impl<'a, 'b> AwkRt<'a, 'b> {
         queue: &'a [ArgQueueItem],
         diagnostics: DiagnosticStore,
     ) -> Self {
-        let spawned = VecDeque::from([intrp.spawn(CodeRange::default()).into()]);
+        let spawned = VecDeque::new();
+        let main_task = intrp.spawn(CodeRange::default());
         intrp.set_stdout_tty(stdout().is_terminal());
-        Self { intrp, spawned, bc, queue, diagnostics }
+        Self { intrp, spawned, main_task, bc, queue, diagnostics }
     }
 
     pub fn main_event_loop(&mut self) -> Result<()> {
@@ -87,22 +89,16 @@ impl<'a, 'b> AwkRt<'a, 'b> {
 
     /// Runs `code` to completion, dispatching I/O signals from the VM.
     fn drive(&mut self, code: CodeRange) -> Result<CtrlSig> {
-        let mut task = self.spawned.pop_front().unwrap();
-        task.inner.recycle(code);
-        let ret = self.drive_task(&mut task)?;
-        self.spawned.push_front(task); // so we can reuse completed tasks.
-        Ok(ret)
+        self.main_task.recycle(self.intrp, code);
+        self.drive_task(self.main_task.into())
     }
 
-    fn drive_task(&mut self, task: &mut SyncTask<'a>) -> Result<CtrlSig> {
+    fn drive_task(&mut self, mut task: SyncTask) -> Result<CtrlSig> {
         loop {
-            match self
-                .intrp
-                .poll(&mut task.inner, &self.bc, task.waker.take())
-            {
+            match self.intrp.poll(task.inner, &self.bc, task.waker.take()) {
                 Ok(Signal::Suspend(req)) => {
                     task.waker = Some(self.perform_io(&req));
-                    cycle(&mut self.spawned, task);
+                    cycle(&mut self.spawned, &mut task);
                 }
                 Ok(Signal::Terminal(t)) => return Ok(t),
                 Ok(Signal::Spawn(task)) => self.spawned.push_back(task.into()),
@@ -166,16 +162,14 @@ impl<'a, 'b> AwkRt<'a, 'b> {
 
     /// Runs the END rules and exits. `code` is the status of an earlier `exit`, if any; a bare
     /// `exit` in END keeps it, and with neither the status is 0.
-    pub fn end_event_loop(&mut self, code: Option<i32>) -> Result<Infallible> {
-        let mut task = self.spawned.pop_front().unwrap();
-        while let Some(mut task) = self.spawned.pop_front() {
-            if let CtrlSig::Exit(inner) = self.drive_task(&mut task)? {
-                self.finish(code.or(inner).unwrap_or(0))
+    pub fn end_event_loop(&mut self, mut code: Option<i32>) -> Result<Infallible> {
+        while let Some(task) = self.spawned.pop_front() {
+            if let CtrlSig::Exit(other) = self.drive_task(task)? {
+                code = other.or(code);
             }
         }
 
-        task.inner.recycle(self.bc.end_code());
-        match self.drive_task(&mut task)? {
+        match self.drive(self.bc.end_code())? {
             CtrlSig::Exit(end_code) => self.finish(end_code.or(code).unwrap_or(0)),
             CtrlSig::End => self.finish(code.unwrap_or(0)),
             sig @ (CtrlSig::Next | CtrlSig::NextFile) => {

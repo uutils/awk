@@ -11,7 +11,7 @@ use bumpalo::Bump;
 use parser::{FileCache, Parser};
 
 use crate::{
-    Bytecode, CodeGen, ExecMode, Interpreter, InterpreterError, Signal, Task,
+    Bytecode, CodeGen, ExecMode, Interpreter, InterpreterError, Signal,
     io::{FlushBehavior, Stream},
     vm::io::{IoRequest, IoResponse},
 };
@@ -67,35 +67,35 @@ END { print "y"; print f(4) }
 #[test]
 fn interleaved_tasks_do_not_share_registers() {
     with_vm(PROGRAM, |intrp, bc| {
-        let mut a = intrp.spawn(bc.begin_code());
-        let mut b = intrp.spawn(bc.end_code());
+        let a = intrp.spawn(bc.begin_code());
+        let b = intrp.spawn(bc.end_code());
 
-        let (ra, text) = expect_write(intrp.poll(&mut a, bc, None));
+        let (ra, text) = expect_write(intrp.poll(a, bc, None));
         assert_eq!(text, "x\n");
-        let (rb, text) = expect_write(intrp.poll(&mut b, bc, None));
+        let (rb, text) = expect_write(intrp.poll(b, bc, None));
         assert_eq!(text, "y\n");
-        assert!(a.is_suspended() && b.is_suspended());
+        assert!(a.is_suspended(intrp) && b.is_suspended(intrp));
 
         // Resume in the opposite order. Each task then makes a recursive
         // call, which grows and uses its own register file.
-        let (rb, text) = expect_write(intrp.poll(&mut b, bc, Some(done(rb))));
+        let (rb, text) = expect_write(intrp.poll(b, bc, Some(done(rb))));
         assert_eq!(text, "10\n");
-        let (ra, text) = expect_write(intrp.poll(&mut a, bc, Some(done(ra))));
+        let (ra, text) = expect_write(intrp.poll(a, bc, Some(done(ra))));
         assert_eq!(text, "6\n");
 
-        expect_terminal(intrp.poll(&mut a, bc, Some(done(ra))));
-        expect_terminal(intrp.poll(&mut b, bc, Some(done(rb))));
-        assert!(!a.is_suspended() && !b.is_suspended());
+        expect_terminal(intrp.poll(a, bc, Some(done(ra))));
+        expect_terminal(intrp.poll(b, bc, Some(done(rb))));
+        assert!(!a.is_suspended(intrp) && !b.is_suspended(intrp));
     });
 }
 
 #[test]
 fn failed_write_is_an_error_with_a_span() {
     with_vm(r#"BEGIN { print "x" }"#, |intrp, bc| {
-        let mut t = intrp.spawn(bc.begin_code());
-        expect_write(intrp.poll(&mut t, bc, None));
+        let t = intrp.spawn(bc.begin_code());
+        expect_write(intrp.poll(t, bc, None));
         let failed = Err(io::Error::from(io::ErrorKind::BrokenPipe));
-        match intrp.poll(&mut t, bc, Some(failed)) {
+        match intrp.poll(t, bc, Some(failed)) {
             Err(InterpreterError::Io(_, err)) => {
                 assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
             }
@@ -107,12 +107,12 @@ fn failed_write_is_an_error_with_a_span() {
 #[test]
 fn restart_reuses_a_finished_task() {
     with_vm(r#"BEGIN { print "x" }"#, |intrp, bc| {
-        let mut t = intrp.spawn(bc.begin_code());
+        let t = intrp.spawn(bc.begin_code());
         for _ in 0..3 {
-            t.recycle(bc.begin_code());
-            let (req, text) = expect_write(intrp.poll(&mut t, bc, None));
+            t.recycle(intrp, bc.begin_code());
+            let (req, text) = expect_write(intrp.poll(t, bc, None));
             assert_eq!(text, "x\n");
-            expect_terminal(intrp.poll(&mut t, bc, Some(done(req))));
+            expect_terminal(intrp.poll(t, bc, Some(done(req))));
         }
     });
 }
@@ -121,9 +121,9 @@ fn restart_reuses_a_finished_task() {
 #[should_panic]
 fn suspended_task_needs_its_completion() {
     with_vm(r#"BEGIN { print "x" }"#, |intrp, bc| {
-        let mut t = intrp.spawn(bc.begin_code());
-        let _ = expect_write(intrp.poll(&mut t, bc, None));
-        let _ = intrp.poll(&mut t, bc, None);
+        let t = intrp.spawn(bc.begin_code());
+        let _ = expect_write(intrp.poll(t, bc, None));
+        let _ = intrp.poll(t, bc, None);
     });
 }
 
@@ -131,9 +131,9 @@ fn suspended_task_needs_its_completion() {
 #[should_panic]
 fn completion_for_a_running_task_is_rejected() {
     with_vm(r#"BEGIN { print "x" }"#, |intrp, bc| {
-        let mut t: Task = intrp.spawn(bc.begin_code());
+        let t = intrp.spawn(bc.begin_code());
         let stray = Ok(IoResponse::Empty);
-        let _ = intrp.poll(&mut t, bc, Some(stray));
+        let _ = intrp.poll(t, bc, Some(stray));
     });
 }
 
@@ -169,8 +169,8 @@ fn unbuffered_flushes_every_print() {
 fn block_prints_do_not_suspend_until_flushed() {
     with_vm(r#"BEGIN { print "x"; print "y" }"#, |intrp, bc| {
         intrp.set_stdout_tty(false);
-        let mut t = intrp.spawn(bc.begin_code());
-        expect_terminal(intrp.poll(&mut t, bc, None));
+        let t = intrp.spawn(bc.begin_code());
+        expect_terminal(intrp.poll(t, bc, None));
         let Some(IoRequest::Write { buf, .. }) = intrp.flush_one() else {
             panic!("expected buffered output");
         };

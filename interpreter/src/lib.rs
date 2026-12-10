@@ -16,7 +16,7 @@ pub use ir::{
 };
 use minrx::RegexError;
 use parser::{AriadneSpan, Diagnostic, DiagnosticStore, Span};
-pub use vm::{CodeRange, CtrlSig, ExecMode, Interpreter, Signal, Task, io};
+pub use vm::{CodeRange, CtrlSig, ExecMode, Interpreter, Signal, Task, TaskId, io};
 
 /// Compile-time name-space errors found while lowering (not parse syntax).
 /// The source span comes from expression/statement metadata, not from the error.

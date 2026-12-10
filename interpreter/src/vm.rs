@@ -31,6 +31,7 @@ use parser::{
 use rc_vec::RcVec;
 use smallvec::SmallVec;
 pub use symbols::SymbolTable;
+use thunderdome::Arena as Thunderdome;
 
 use crate::{
     InterpreterError,
@@ -88,6 +89,7 @@ pub struct Interpreter<'a> {
     rs_regex_cache: Option<Value<'a>>,
     consts: Consts<'a>,
     io: IoTable,
+    tasks: Thunderdome<Task<'a>>,
     mode: ExecMode,
     metadata: MetadataStore<AriadneSpan>,
 }
@@ -102,6 +104,30 @@ pub struct Task<'a> {
     registers: Registers<'a>,
     reg_offset: IxWidth,
     pending: Option<Pending>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct TaskId(thunderdome::Index);
+
+impl TaskId {
+    /// Points a finished task at a new chunk of code, keeping its allocations.
+    /// This is what a driver that runs the same rules for every record should
+    /// use rather than spawning a new task each time.
+    #[inline]
+    pub fn recycle(self, intrp: &mut Interpreter, code: CodeRange) {
+        let task = &mut intrp.tasks[self.0];
+        task.program_counter = code.0.start;
+        task.code_end = code.0.end;
+        task.pending = None;
+        task.unwind();
+    }
+
+    /// Whether the task is suspended and waiting for an [`IoResponse`].
+    #[inline]
+    pub fn is_suspended(self, intrp: &Interpreter) -> bool {
+        intrp.tasks[self.0].is_suspended()
+    }
 }
 
 /// Some information about the state the VM needs to update after an I/O
@@ -169,10 +195,10 @@ pub struct CallFrame {
 /// This means it is trivially usable in different contexts and OSes with varied
 /// I/O APIs, and concurrency is essentially given for free.
 #[derive(Debug)]
-pub enum Signal<'a> {
+pub enum Signal {
     Suspend(IoRequest),
     Terminal(CtrlSig),
-    Spawn(Task<'a>),
+    Spawn(TaskId),
 }
 
 /// These are the different signals emitted by the VM that cause a control flow
@@ -227,6 +253,7 @@ impl<'a> Interpreter<'a> {
             rs_regex_cache: None,
             consts: code.consts,
             io: IoTable::new(),
+            tasks: Thunderdome::new(),
             mode,
             metadata,
         }
@@ -242,22 +269,24 @@ impl<'a> Consts<'a> {
 impl<'a> Interpreter<'a> {
     /// Allocates a new task that can execute code independently. This is not
     /// necessary to call if a finished task can be [`Task::recycle`]d.
-    pub fn spawn(&self, code: CodeRange) -> Task<'a> {
+    pub fn spawn(&mut self, code: CodeRange) -> TaskId {
         let n_regs = self.global_reg_hwm as usize + 1;
-        Task {
+        let task = Task {
             frames: StdVec::new(),
             program_counter: code.0.start,
             code_end: code.0.end,
             registers: Registers(vec![Value::new_untyped(); n_regs]),
             reg_offset: 0,
             pending: None,
-        }
+        };
+        TaskId(self.tasks.insert(task))
     }
 
     /// Creates a valid [`Task`] from a user routine.
-    fn spawn_fun(&self, code: CodeRange, args: &[Value<'a>], hwm_regs: u8) -> Task<'a> {
+    fn spawn_fun(&mut self, code: CodeRange, args: Range<Reg>, hwm_regs: u8) -> TaskId {
+        let args = self.read_reg_range(args);
         let n_regs = hwm_regs as usize + 1;
-        Task {
+        let task = Task {
             frames: StdVec::new(),
             program_counter: code.0.start,
             code_end: code.0.end,
@@ -270,7 +299,8 @@ impl<'a> Interpreter<'a> {
             }),
             reg_offset: 0,
             pending: None,
-        }
+        };
+        TaskId(self.tasks.insert(task))
     }
 
     /// This is the entry point the VM offers to the runtime for execution. It
@@ -280,19 +310,19 @@ impl<'a> Interpreter<'a> {
     /// applies the result onto the program state.
     pub fn poll(
         &mut self,
-        task: &mut Task<'a>,
+        task: TaskId,
         bc: &Bytecode,
         wake: Option<std::io::Result<IoResponse>>,
-    ) -> Result<Signal<'a>> {
-        mem::swap(&mut self.ctx, task);
+    ) -> Result<Signal> {
+        mem::swap(&mut self.ctx, &mut self.tasks[task.0]);
         let res = self
             .complete_pending(wake, &bc.metadata)
             .and_then(|()| self.run_chunk(&bc.code, &bc.metadata));
-        mem::swap(&mut self.ctx, task);
+        mem::swap(&mut self.tasks[task.0], &mut self.ctx);
         res
     }
 
-    fn run_chunk(&mut self, bytecode: &[Instruction], metadata: &[MetaId]) -> Result<Signal<'a>> {
+    fn run_chunk(&mut self, bytecode: &[Instruction], metadata: &[MetaId]) -> Result<Signal> {
         let sig = self.eval_loop(bytecode, metadata);
         if let Ok(Signal::Terminal(_)) = sig {
             self.ctx.unwind();
@@ -323,7 +353,7 @@ impl<'a> Interpreter<'a> {
     /// all instruction handlers. We really want to move this to computed goto
     /// by using tail-calls into a handler table, but the feature is yet to be
     /// finished.
-    fn eval_loop(&mut self, bytecode: &[Instruction], metadata: &[MetaId]) -> Result<Signal<'a>> {
+    fn eval_loop(&mut self, bytecode: &[Instruction], metadata: &[MetaId]) -> Result<Signal> {
         while let Some(&instr) = bytecode.get(self.ctx.program_counter as usize)
             && self.ctx.program_counter < self.ctx.code_end
         {
@@ -586,8 +616,7 @@ impl<'a> Interpreter<'a> {
 
                     let Function { hwm_regs, code, .. } =
                         self.get_user_fun(name, metadata, end.0 - start.0)?;
-                    let args = self.read_reg_range(start..end);
-                    let task = self.spawn_fun(code.clone(), args, hwm_regs);
+                    let task = self.spawn_fun(code.clone(), start..end, hwm_regs);
 
                     self.ctx.program_counter += 1;
                     return Ok(Signal::Spawn(task));
