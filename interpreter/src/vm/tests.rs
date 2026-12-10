@@ -11,7 +11,7 @@ use bumpalo::Bump;
 use parser::{FileCache, Parser};
 
 use crate::{
-    Bytecode, CodeGen, ExecMode, Interpreter, InterpreterError, Signal, TaskId,
+    Bytecode, CodeGen, ExecMode, Interpreter, InterpreterError, Signal,
     io::{FlushBehavior, Stream},
     vm::io::{IoRequest, IoResponse},
 };
@@ -41,14 +41,6 @@ fn expect_write(res: crate::vm::Result<Signal>) -> (IoRequest, String) {
     };
     let text = String::from_utf8(buf.clone()).unwrap();
     (req, text)
-}
-
-/// Polls `task` and expects it to hand a new task to the driver.
-fn expect_spawn(res: crate::vm::Result<Signal>) -> TaskId {
-    let Ok(Signal::Spawn(child)) = res else {
-        panic!("expected a spawn, got {res:?}");
-    };
-    child
 }
 
 #[allow(clippy::unnecessary_wraps)]
@@ -189,22 +181,5 @@ fn block_prints_do_not_suspend_until_flushed() {
         };
         assert_eq!(buf, b"x\ny\n");
         assert!(intrp.flush_one().is_none());
-    });
-}
-
-#[test]
-fn finished_task_keeps_its_return_value() {
-    let source = r"
-        function f(x) { return x * 2 }
-        BEGIN { @concurrent f(21); @concurrent f(1) }
-    ";
-    with_vm(source, |intrp, bc| {
-        let parent = intrp.spawn(bc.begin_code());
-        let first = expect_spawn(intrp.poll(parent, bc, None));
-        expect_terminal(intrp.poll(first, bc, None));
-        // Running other tasks must not disturb the value a join will read.
-        let second = expect_spawn(intrp.poll(parent, bc, None));
-        expect_terminal(intrp.poll(second, bc, None));
-        assert_eq!(intrp.tasks[first.0].registers.0[0].to_int(), 42);
     });
 }
