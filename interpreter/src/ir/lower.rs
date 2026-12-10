@@ -695,6 +695,18 @@ impl<'a> CodeGen<'a> {
                         this.emit(Instruction::IndirectCall { dest, start, end, name, ty });
                         this.regs.free_many(range);
                     }
+                    &ExprNode::SpawnUserFunction(name, ref args) => {
+                        if this.is_local_name(name) {
+                            this.fail_namespace(LoweringError::NonFunctionCall(
+                                name.literal.to_string(),
+                            ));
+                        }
+                        let name = this.symbols.get_user_fun(name);
+                        let range = this.gen_call_convention(RtType::Any, args);
+                        let (start, end) = range.as_range();
+                        this.emit(Instruction::SpawnUserTask { dest, start, end, name });
+                        this.regs.free_many(range);
+                    }
                     ExprNode::Getline(Getline::FromInput(place)) => {
                         this.emit_getline(dest, place.as_ref(), |lhs, tyl| {
                             Instruction::GetlineInput { dest, lhs, tyl }

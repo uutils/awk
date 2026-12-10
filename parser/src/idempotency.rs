@@ -366,6 +366,14 @@ impl ExprNode<'_> {
             Self::BuiltinCall(fun, args) => {
                 fmt_seq!(f, "{fun}", p(write_expr_args(f, args, indent, namespace)))
             }
+            Self::SpawnUserFunction(fun, args) => {
+                fmt_seq!(
+                    f,
+                    "@concurrent ",
+                    fun.fmt(f, namespace),
+                    p(write_expr_args(f, args, indent, namespace))
+                )
+            }
             Self::UnaryOperation(op, x) => {
                 let bp = op.binding_power();
                 let child_bp = bp.saturating_add(1);

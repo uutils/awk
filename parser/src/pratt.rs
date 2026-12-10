@@ -393,6 +393,12 @@ impl<'a, 'b> Pratt<'a, 'b> {
                 lex.span().since(anchor),
                 name,
             ))
+        } else if next == Token::Concurrent {
+            let name = lex
+                .expect_identifier()?
+                .qualify(lex, self.parser.namespace)?;
+            self.parser
+                .parse_function_call::<false>(lex, |args| ExprNode::SpawnUserFunction(name, args))
         } else {
             match self.parser.parse_atom(lex, next, self.typed_regex) {
                 Ok(atom) => {

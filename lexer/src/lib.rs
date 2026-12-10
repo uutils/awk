@@ -59,7 +59,7 @@ pub enum Token {
     #[regex("@namespace", parse_non_posix_operator)]
     NamespaceDirective,
     #[token("@concurrent", parse_non_gnu_directive)]
-    ConcurrentDirective,
+    Concurrent,
     #[token("if", accept_expression)]
     If,
     #[token("else", accept_expression)]
@@ -723,7 +723,7 @@ fn parse_non_gnu_directive(lex: &mut Lexer) -> Result<Token> {
     } else if lex.extras.gnu_strict {
         Ok(Token::IndirectCall(parse_ident(lex, 1..)))
     } else {
-        Ok(Token::ConcurrentDirective)
+        Ok(Token::Concurrent)
     }
 }
 

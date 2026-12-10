@@ -94,6 +94,7 @@ pub struct Interpreter<'a> {
 
 /// An independent flow of execution. These are created by the VM's
 /// [`Interpreter::spawn`] and can coexist.
+#[derive(Debug)]
 pub struct Task<'a> {
     frames: StdVec<CallFrame>,
     program_counter: IxWidth,
@@ -152,6 +153,7 @@ impl Task<'_> {
 /// reentrancy is super easy, and our AWK debugger doesn't depend on UB or
 /// inline assembly to pop the stack. Each call frame stores the previous VM
 /// state, and the return address and value register destination.
+#[derive(Debug)]
 pub struct CallFrame {
     ret_addr: IxWidth,
     ret_dest: Reg,
@@ -167,9 +169,10 @@ pub struct CallFrame {
 /// This means it is trivially usable in different contexts and OSes with varied
 /// I/O APIs, and concurrency is essentially given for free.
 #[derive(Debug)]
-pub enum Signal {
+pub enum Signal<'a> {
     Suspend(IoRequest),
     Terminal(CtrlSig),
+    Spawn(Task<'a>),
 }
 
 /// These are the different signals emitted by the VM that cause a control flow
@@ -191,7 +194,7 @@ pub struct Registers<'a>(StdVec<Value<'a>>);
 /// This is the information the VM needs to know ahead-of-time before executing
 /// a call into a user function. Notably, its arity, how many registers to
 /// reserve and its bytecode slice.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Function {
     pub arity: RegWidth,
     pub hwm_regs: RegWidth,
@@ -251,6 +254,25 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// Creates a valid [`Task`] from a user routine.
+    fn spawn_fun(&self, code: CodeRange, args: &[Value<'a>], hwm_regs: u8) -> Task<'a> {
+        let n_regs = hwm_regs as usize + 1;
+        Task {
+            frames: StdVec::new(),
+            program_counter: code.0.start,
+            code_end: code.0.end,
+            registers: Registers({
+                // TODO(Alonely0): revisit after I land an optimized value repr.
+                let mut regs = StdVec::with_capacity(n_regs);
+                regs.extend_from_slice(args);
+                regs.resize(n_regs, Value::new_untyped());
+                regs
+            }),
+            reg_offset: 0,
+            pending: None,
+        }
+    }
+
     /// This is the entry point the VM offers to the runtime for execution. It
     /// advances `task` until it finishes or suspends. `wake` must be `None` if
     /// a task has not suspended, and otherwise the last emitted [`IoResponse`]
@@ -261,7 +283,7 @@ impl<'a> Interpreter<'a> {
         task: &mut Task<'a>,
         bc: &Bytecode,
         wake: Option<std::io::Result<IoResponse>>,
-    ) -> Result<Signal> {
+    ) -> Result<Signal<'a>> {
         mem::swap(&mut self.ctx, task);
         let res = self
             .complete_pending(wake, &bc.metadata)
@@ -270,7 +292,7 @@ impl<'a> Interpreter<'a> {
         res
     }
 
-    fn run_chunk(&mut self, bytecode: &[Instruction], metadata: &[MetaId]) -> Result<Signal> {
+    fn run_chunk(&mut self, bytecode: &[Instruction], metadata: &[MetaId]) -> Result<Signal<'a>> {
         let sig = self.eval_loop(bytecode, metadata);
         if let Ok(Signal::Terminal(_)) = sig {
             self.ctx.unwind();
@@ -301,7 +323,7 @@ impl<'a> Interpreter<'a> {
     /// all instruction handlers. We really want to move this to computed goto
     /// by using tail-calls into a handler table, but the feature is yet to be
     /// finished.
-    fn eval_loop(&mut self, bytecode: &[Instruction], metadata: &[MetaId]) -> Result<Signal> {
+    fn eval_loop(&mut self, bytecode: &[Instruction], metadata: &[MetaId]) -> Result<Signal<'a>> {
         while let Some(&instr) = bytecode.get(self.ctx.program_counter as usize)
             && self.ctx.program_counter < self.ctx.code_end
         {
@@ -557,6 +579,19 @@ impl<'a> Interpreter<'a> {
                     self.user_call(dest, start, end, name, metadata)?;
                     continue;
                 }
+                Instruction::SpawnUserTask { dest, start, end, name } => {
+                    // TODO: Task IDs we can use for joining and, hopefully,
+                    //       retrieving the return value.
+                    self.write_reg(dest, Value::new_int(0));
+
+                    let Function { hwm_regs, code, .. } =
+                        self.get_user_fun(name, metadata, end.0 - start.0)?;
+                    let args = self.read_reg_range(start..end);
+                    let task = self.spawn_fun(code.clone(), args, hwm_regs);
+
+                    self.ctx.program_counter += 1;
+                    return Ok(Signal::Spawn(task));
+                }
                 Instruction::IndirectCall { dest, start, end, name, ty } => {
                     let name = self.get_val(name, ty, metadata, Value::to_string)?;
                     // TODO: Proper parsing, catch indirect calls to built-ins,
@@ -594,12 +629,16 @@ impl<'a> Interpreter<'a> {
                 Instruction::ExitKeep => return Ok(Signal::Terminal(CtrlSig::Exit(None))),
                 Instruction::Return { arg, ty } => {
                     let val = self.get_val(arg, ty, metadata, Value::clone)?;
-                    self.ret(val);
-                    continue;
+                    if self.ret(val) {
+                        continue;
+                    }
+                    return Ok(Signal::Terminal(CtrlSig::End));
                 }
                 Instruction::ReturnUnassigned => {
-                    self.ret(Value::new_unassigned());
-                    continue;
+                    if self.ret(Value::new_unassigned()) {
+                        continue;
+                    }
+                    return Ok(Signal::Terminal(CtrlSig::End));
                 }
                 Instruction::Next => return Ok(Signal::Terminal(CtrlSig::Next)),
                 Instruction::NextFile => return Ok(Signal::Terminal(CtrlSig::NextFile)),
@@ -744,17 +783,23 @@ impl<'a> Interpreter<'a> {
         self.ctx.registers.get_range(src, self.ctx.reg_offset)
     }
 
-    fn ret(&mut self, val: Value<'a>) {
+    fn ret(&mut self, val: Value<'a>) -> bool {
         let Some(CallFrame { ret_addr, ret_dest, prev_code_end, prev_reg_offset }) =
             self.ctx.frames.pop()
         else {
-            unreachable!()
+            // Only reachable when a user-spawned task returns, since they are
+            // regular functions at the top level. We write the value to our
+            // first register so it can be retrieved on join, and signal a halt.
+            debug_assert_eq!(self.ctx.reg_offset, 0);
+            self.write_reg(Reg(0), val);
+            return false;
         };
 
         self.ctx.registers.write(ret_dest, prev_reg_offset, val);
         self.ctx.program_counter = ret_addr;
         self.ctx.code_end = prev_code_end;
         self.ctx.reg_offset = prev_reg_offset;
+        true
     }
 
     /// Formats a `print` straight into the stream's buffer and returns a write
@@ -806,6 +851,27 @@ impl<'a> Interpreter<'a> {
         buf
     }
 
+    fn get_user_fun(
+        &mut self,
+        name: UserNonLocal,
+        metadata: &[MetaId],
+        call_arity: u8,
+    ) -> Result<Function> {
+        let Some(&Some(ref fun @ Function { arity, .. })) = self.symbols.functions.get_index(name)
+        else {
+            return Err(InterpreterError::UnknownFunction(self.get_span(metadata)));
+        };
+
+        if arity < call_arity {
+            return Err(InterpreterError::ArityMismatch(
+                self.get_span(metadata),
+                arity,
+                call_arity,
+            ));
+        }
+        Ok(fun.clone())
+    }
+
     fn user_call(
         &mut self,
         dest: Reg,
@@ -815,20 +881,8 @@ impl<'a> Interpreter<'a> {
         metadata: &[MetaId],
     ) -> Result<()> {
         let reg_offset = start.0 as IxWidth + self.ctx.reg_offset;
-        let Some(&Some(Function { arity, hwm_regs, ref code })) =
-            self.symbols.functions.get_index(name)
-        else {
-            return Err(InterpreterError::UnknownFunction(self.get_span(metadata)));
-        };
         let call_arity = end.0 - start.0;
-
-        if arity < call_arity {
-            return Err(InterpreterError::ArityMismatch(
-                self.get_span(metadata),
-                arity,
-                call_arity,
-            ));
-        }
+        let Function { arity, hwm_regs, code } = self.get_user_fun(name, metadata, call_arity)?;
 
         self.ctx.registers.reserve(reg_offset + hwm_regs as IxWidth);
         for reg in call_arity..arity {

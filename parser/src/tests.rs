@@ -761,14 +761,14 @@ fn test_parser_builtin_variables() {
 #[test]
 fn test_parser_concurrent() {
     let source = r"
-        @concurrent { print 1 }
-        @concurrent $1 { print 2 }
+        { @concurrent foo(1) }
+        function foo(x) {}
     ";
     test_parser!(source => {
-        concurrent: [
-            s![(body (Print 1))],
-            s![(Record 1)] => s![(body (Print 2))],
+        rules: [
+            s![(body (@concurrent awk::foo 1))],
         ],
+        functions: [("awk::foo", &["awk::x"], s![(body)])],
     });
 }
 

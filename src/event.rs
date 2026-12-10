@@ -4,10 +4,11 @@
 // files that was distributed with this source code.
 
 use std::{
+    collections::VecDeque,
     convert::Infallible,
     fs::File,
     io::{self, BufRead, BufReader, IsTerminal, Read, Result, StdinLock, Write, stderr, stdin},
-    mem::ManuallyDrop,
+    mem::{self, ManuallyDrop},
     path::Path,
     process::exit,
 };
@@ -23,17 +24,30 @@ use crate::{
     utils::{AWK_FATAL_CODE, exit_err},
 };
 
+/// synchronous runtime. concurrent is tbd, but I have lots of ideas :)
 pub struct AwkRt<'a, 'b> {
     intrp: &'b mut Interpreter<'a>,
-    /// The task every rule chunk runs on. Today the driver is sequential, so a
-    /// single task is reused (see [`Task::recycle`]); a concurrent driver
-    /// would keep a set of these instead.
-    task: Task<'a>,
+    /// Queue of tasks.
+    spawned: VecDeque<SyncTask<'a>>,
     // Owned (not `&'a Bytecode<'a>`) so arena-invariant values like
     // `Rc<RefCell<_>>` arrays do not force a self-borrow of a local.
     bc: Bytecode<'a>,
     queue: &'a [ArgQueueItem],
     diagnostics: DiagnosticStore,
+}
+
+struct RtTask<'a, W> {
+    inner: Task<'a>,
+    waker: Option<W>,
+}
+
+/// In the sync runtime, we use the waker to store the I/O response directly.
+type SyncTask<'a> = RtTask<'a, Result<IoResponse>>;
+
+impl<'a, W> From<Task<'a>> for RtTask<'a, W> {
+    fn from(task: Task<'a>) -> Self {
+        Self { inner: task, waker: None }
+    }
 }
 
 impl<'a, 'b> AwkRt<'a, 'b> {
@@ -43,9 +57,9 @@ impl<'a, 'b> AwkRt<'a, 'b> {
         queue: &'a [ArgQueueItem],
         diagnostics: DiagnosticStore,
     ) -> Self {
-        let task = intrp.spawn(CodeRange::default());
+        let spawned = VecDeque::from([intrp.spawn(CodeRange::default()).into()]);
         intrp.set_stdout_tty(stdout().is_terminal());
-        Self { intrp, task, bc, queue, diagnostics }
+        Self { intrp, spawned, bc, queue, diagnostics }
     }
 
     pub fn main_event_loop(&mut self) -> Result<()> {
@@ -73,12 +87,25 @@ impl<'a, 'b> AwkRt<'a, 'b> {
 
     /// Runs `code` to completion, dispatching I/O signals from the VM.
     fn drive(&mut self, code: CodeRange) -> Result<CtrlSig> {
-        self.task.recycle(code);
-        let mut wake = None;
+        let mut task = self.spawned.pop_front().unwrap();
+        task.inner.recycle(code);
+        let ret = self.drive_task(&mut task)?;
+        self.spawned.push_front(task); // so we can reuse completed tasks.
+        Ok(ret)
+    }
+
+    fn drive_task(&mut self, task: &mut SyncTask<'a>) -> Result<CtrlSig> {
         loop {
-            match self.intrp.poll(&mut self.task, &self.bc, wake.take()) {
-                Ok(Signal::Suspend(req)) => wake = Some(self.perform_io(&req)),
+            match self
+                .intrp
+                .poll(&mut task.inner, &self.bc, task.waker.take())
+            {
+                Ok(Signal::Suspend(req)) => {
+                    task.waker = Some(self.perform_io(&req));
+                    cycle(&mut self.spawned, task);
+                }
                 Ok(Signal::Terminal(t)) => return Ok(t),
+                Ok(Signal::Spawn(task)) => self.spawned.push_back(task.into()),
                 Err(err) => return self.report(&err),
             }
         }
@@ -140,7 +167,15 @@ impl<'a, 'b> AwkRt<'a, 'b> {
     /// Runs the END rules and exits. `code` is the status of an earlier `exit`, if any; a bare
     /// `exit` in END keeps it, and with neither the status is 0.
     pub fn end_event_loop(&mut self, code: Option<i32>) -> Result<Infallible> {
-        match self.drive(self.bc.end_code())? {
+        let mut task = self.spawned.pop_front().unwrap();
+        while let Some(mut task) = self.spawned.pop_front() {
+            if let CtrlSig::Exit(inner) = self.drive_task(&mut task)? {
+                self.finish(code.or(inner).unwrap_or(0))
+            }
+        }
+
+        task.inner.recycle(self.bc.end_code());
+        match self.drive_task(&mut task)? {
             CtrlSig::Exit(end_code) => self.finish(end_code.or(code).unwrap_or(0)),
             CtrlSig::End => self.finish(code.unwrap_or(0)),
             sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
@@ -224,6 +259,13 @@ impl<'a, 'b> AwkRt<'a, 'b> {
             }
             _ => todo!(),
         }
+    }
+}
+
+fn cycle<T>(queue: &mut VecDeque<T>, value: &mut T) {
+    if let Some(front) = queue.front_mut() {
+        mem::swap(front, value);
+        queue.rotate_left(1);
     }
 }
 
