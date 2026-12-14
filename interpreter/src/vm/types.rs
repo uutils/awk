@@ -57,13 +57,30 @@ enum AwkValue<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd, Display, From)]
 pub struct AwkNum(f64);
 
+const fn is_blank(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r')
+}
+
 /// The numeric value of a string, read the way awk reads it: leading blanks
 /// are skipped and the longest prefix that is a decimal number counts, so
 /// `" 12 "` is 12, `"3x"` is 3 and `"x"` is 0. Like gawk, `inf` and `nan`
 /// are only recognized with a sign and nothing else but blanks around them.
 pub(crate) fn str_to_num(s: &[u8]) -> f64 {
-    let is_blank = |b: &u8| matches!(b, b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r');
-    let s = &s[s.iter().take_while(|b| is_blank(b)).count()..];
+    number_prefix(s).map_or(0., |(num, _)| num)
+}
+
+/// The value of a numeric string, one that looks like a number with only
+/// blanks around it, such as `" 12 "` or `"1e2"` but not `"3x"` or `""`.
+pub(crate) fn numeric_string_value(s: &[u8]) -> Option<f64> {
+    let (num, end) = number_prefix(s)?;
+    s[end..].iter().copied().all(is_blank).then_some(num)
+}
+
+/// The number that `s` starts with after its leading blanks, and where it
+/// ends in `s`. `None` if there is no number there.
+fn number_prefix(s: &[u8]) -> Option<(f64, usize)> {
+    let start = s.iter().copied().take_while(|&b| is_blank(b)).count();
+    let s = &s[start..];
     let digits = |from: usize| {
         s.get(from..)
             .map_or(0, |t| t.iter().take_while(|b| b.is_ascii_digit()).count())
@@ -78,7 +95,7 @@ pub(crate) fn str_to_num(s: &[u8]) -> f64 {
         end += 1 + frac;
     }
     if int + frac == 0 {
-        return signed_special(s, &is_blank).unwrap_or(0.);
+        return signed_special(s).map(|num| (num, start + s.len()));
     }
     if matches!(s.get(end), Some(b'e' | b'E')) {
         let sign = usize::from(matches!(s.get(end + 1), Some(b'+' | b'-')));
@@ -87,14 +104,15 @@ pub(crate) fn str_to_num(s: &[u8]) -> f64 {
             end += 1 + sign + exp;
         }
     }
-    str::from_utf8(&s[..end])
+    let num = str::from_utf8(&s[..end])
         .ok()
         .and_then(|n| n.parse().ok())
-        .unwrap_or(0.)
+        .unwrap_or(0.);
+    Some((num, start + end))
 }
 
 /// `+inf`, `-inf`, `+nan` or `-nan`, in any case, followed only by blanks.
-fn signed_special(s: &[u8], is_blank: &impl Fn(&u8) -> bool) -> Option<f64> {
+fn signed_special(s: &[u8]) -> Option<f64> {
     let (sign, rest) = s.split_first()?;
     let negative = match sign {
         b'+' => false,
@@ -102,7 +120,7 @@ fn signed_special(s: &[u8], is_blank: &impl Fn(&u8) -> bool) -> Option<f64> {
         _ => return None,
     };
     let (word, tail) = rest.split_at_checked(3)?;
-    if !tail.iter().all(is_blank) {
+    if !tail.iter().copied().all(is_blank) {
         return None;
     }
     let value = if word.eq_ignore_ascii_case(b"inf") {
@@ -119,10 +137,13 @@ fn signed_special(s: &[u8], is_blank: &impl Fn(&u8) -> bool) -> Option<f64> {
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AwkStr([u8]);
 
+/// A numeric string: text from outside the program, such as a `-v` value,
+/// that looks like a number. It prints as its text but compares as a number
+/// against numbers and other numeric strings.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct AwkStrNum {
     num: AwkNum,
-    str: AwkStr,
+    str: Rc<AwkStr>,
 }
 
 #[derive(Debug)]
@@ -165,6 +186,18 @@ impl<'a> Value<'a> {
         Self(AwkValue::String(
             AwkStr::new_rc(RcVec::into_uniq_slice(vec)).into(),
         ))
+    }
+
+    /// A string from outside the program, such as a `-v` value: a numeric
+    /// string if it looks like a number, and a plain string otherwise.
+    pub fn new_input_string(vec: RcVec<u8>) -> Self {
+        let Some(num) = numeric_string_value(&vec) else {
+            return Self::new_string(vec);
+        };
+        Self(AwkValue::StrNum(Rc::new(AwkStrNum {
+            num: AwkNum(num),
+            str: AwkStr::new_rc(RcVec::into_uniq_slice(vec)).into(),
+        })))
     }
 
     pub fn new_regex(vec: RcVec<u8>) -> Self {
@@ -356,6 +389,7 @@ impl<'a> AwkValue<'a> {
             &Self::Int(AwkInt(n)) => n != 0,
             &Self::Bool(AwkBool(b)) => b,
             Self::String(str) => !str.is_empty(),
+            Self::StrNum(s) => s.num.0 != 0.,
             _ => false,
         }
     }
@@ -576,6 +610,28 @@ impl<'a> Rem for &'_ Value<'a> {
     }
 }
 
+impl AwkValue<'_> {
+    /// Whether comparing with `other` is numeric because of a numeric string:
+    /// one compares as a number against a number, another numeric string or
+    /// an uninitialized value, and as a string against a string.
+    fn is_numeric_against_strnum(&self, other: &Self) -> bool {
+        let numeric = |v: &Self| {
+            matches!(
+                v,
+                Self::Float(_)
+                    | Self::Int(_)
+                    | Self::Bool(_)
+                    | Self::StrNum(_)
+                    | Self::Untyped
+                    | Self::Unassigned
+            )
+        };
+        matches!((self, other), (Self::StrNum(_), _) | (_, Self::StrNum(_)))
+            && numeric(self)
+            && numeric(other)
+    }
+}
+
 impl PartialEq for AwkValue<'_> {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -594,6 +650,7 @@ impl PartialEq for AwkValue<'_> {
             | (Self::Float(_) | Self::Int(_) | Self::Bool(_), Self::Untyped | Self::Unassigned) => {
                 self.to_num() == other.to_num()
             }
+            _ if self.is_numeric_against_strnum(other) => self.to_num() == other.to_num(),
             // String-based comparisons
             _ if let (Some(lhs), Some(rhs)) = (self.as_str(), other.as_str()) => lhs == rhs,
             (&Self::Float(AwkNum(f)), _) if let Some(s) = other.as_str() => {
@@ -644,6 +701,9 @@ impl PartialOrd for AwkValue<'_> {
             (&Self::Bool(AwkBool(b)), Self::Int(AwkInt(f))) => (b as i32).partial_cmp(f),
             (Self::Untyped | Self::Unassigned, Self::Float(_) | Self::Int(_) | Self::Bool(_))
             | (Self::Float(_) | Self::Int(_) | Self::Bool(_), Self::Untyped | Self::Unassigned) => {
+                self.to_num().partial_cmp(&other.to_num())
+            }
+            _ if self.is_numeric_against_strnum(other) => {
                 self.to_num().partial_cmp(&other.to_num())
             }
             // String-based comparisons

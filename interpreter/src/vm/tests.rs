@@ -3,7 +3,8 @@
 // For the full copyright and license information, please view the LICENSE
 // files that was distributed with this source code.
 
-//! Tests for the suspend/resume contract between the VM and its driver.
+//! Tests for the VM: the suspend/resume contract with its driver, and which
+//! strings are numeric strings.
 
 use std::{io, mem::take};
 
@@ -13,7 +14,10 @@ use parser::{FileCache, Parser};
 use crate::{
     Bytecode, CodeGen, ExecMode, Interpreter, InterpreterError, Signal, Task,
     io::{FlushBehavior, Stream},
-    vm::io::{IoRequest, IoResponse},
+    vm::{
+        io::{IoRequest, IoResponse},
+        types::numeric_string_value,
+    },
 };
 
 fn with_vm(source: &str, f: impl FnOnce(&mut Interpreter, &Bytecode)) {
@@ -177,4 +181,35 @@ fn block_prints_do_not_suspend_until_flushed() {
         assert_eq!(buf, b"x\ny\n");
         assert!(intrp.flush_one().is_none());
     });
+}
+
+#[test]
+fn numeric_string_is_a_number_with_only_blanks_around_it() {
+    assert_eq!(numeric_string_value(b" 12 "), Some(12.));
+    assert_eq!(numeric_string_value(b"1e2"), Some(100.));
+    assert_eq!(numeric_string_value(b"\t.5\n"), Some(0.5));
+    assert_eq!(numeric_string_value(b"5."), Some(5.));
+    assert_eq!(numeric_string_value(b"+inf"), Some(f64::INFINITY));
+    assert_eq!(numeric_string_value(b"-INF "), Some(f64::NEG_INFINITY));
+    assert!(numeric_string_value(b"+nan").is_some_and(f64::is_nan));
+}
+
+#[test]
+fn numeric_string_rejects_text_that_is_not_only_a_number() {
+    // A number followed by text, nothing at all, a lone dot, and an
+    // exponent with no digits are not numbers, though `str_to_num`
+    // still reads a leading number from some of them.
+    for s in [
+        &b"3x"[..],
+        b"",
+        b" ",
+        b".",
+        b"1e",
+        b"1e+",
+        b"1 2",
+        b"inf",
+        b"0x1A",
+    ] {
+        assert_eq!(numeric_string_value(s), None, "{:?}", str::from_utf8(s));
+    }
 }

@@ -195,10 +195,6 @@ impl<'a> CodeGen<'a> {
         (arity, replace(&mut self.regs.hwm, old_hwm))
     }
 
-    pub fn set_value(&mut self, var: Identifier, value: &str) {
-        self.symbols.register_user_var_with(var, value);
-    }
-
     fn lower_body(&mut self, body: &Body) {
         for stmnt in &body.0 {
             self.lower_statement(stmnt);

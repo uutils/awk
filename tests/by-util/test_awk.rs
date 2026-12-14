@@ -103,6 +103,146 @@ fn field_separator_option() {
 }
 
 #[test]
+fn assign_option_sets_variable_before_begin() {
+    ucmd()
+        .args(&["-v", "n=1", "BEGIN { print n }"])
+        .succeeds()
+        .stdout_only("1\n");
+    // Several -v options apply in order, so the last one wins.
+    ucmd()
+        .args(&["-v", "a=1", "-v", "a=2", "BEGIN { print a }"])
+        .succeeds()
+        .stdout_only("2\n");
+    // A variable the program never uses is assigned without a crash.
+    ucmd()
+        .args(&["-v", "unused=1", "BEGIN { print \"ok\" }"])
+        .succeeds()
+        .stdout_only("ok\n");
+}
+
+#[test]
+fn assign_option_decodes_escapes() {
+    ucmd()
+        .args(&["-v", "x=a\\tb", "BEGIN { print x }"])
+        .succeeds()
+        .stdout_only("a\tb\n");
+}
+
+#[test]
+fn assign_option_value_that_looks_numeric_is_a_strnum() {
+    // Compares as a number against a number, as a string against a string.
+    ucmd()
+        .args(&["-v", "n=010", "BEGIN { print (n == 10), (n == \"010\") }"])
+        .succeeds()
+        .stdout_only("1 1\n");
+    ucmd()
+        .args(&["-v", "n=10", "BEGIN { print (n < 9), (n < \"9\") }"])
+        .succeeds()
+        .stdout_only("0 1\n");
+    // Truth follows the number, not the text: "0.0" is false, "1" is true.
+    ucmd()
+        .args(&["-v", "n=0.0", "BEGIN { print (n ? \"t\" : \"f\") }"])
+        .succeeds()
+        .stdout_only("f\n");
+    ucmd()
+        .args(&["-v", "n=1", "BEGIN { print (n ? \"t\" : \"f\") }"])
+        .succeeds()
+        .stdout_only("t\n");
+    // Not numeric, so it is a string, which is 0 as a number.
+    ucmd()
+        .args(&["-v", "n=abc", "BEGIN { print n + 0 }"])
+        .succeeds()
+        .stdout_only("0\n");
+}
+
+#[test]
+fn assign_option_strnum_compares_as_a_number_against_uninitialized() {
+    // An uninitialized variable is both 0 and "", so a numeric string
+    // compares with it as a number; a plain string compares as a string.
+    ucmd()
+        .args(&[
+            "-v",
+            "x=0",
+            "-v",
+            "y=-1",
+            "-v",
+            "z=abc",
+            "BEGIN { print (x == u), (u == x), (y < u), (u > y), (z == u), (z > u) }",
+        ])
+        .succeeds()
+        .stdout_only("1 1 1 1 0 1\n");
+}
+
+#[test]
+fn assign_option_scalar_used_as_array_is_fatal() {
+    // A -v variable is a scalar, so indexing it is an error, not a crash.
+    for program in ["BEGIN { a[1] = 2 }", "BEGIN { print a[1] }", "{ a[$1]++ }"] {
+        ucmd()
+            .args(&["-v", "a=1", program])
+            .pipe_in("x\n")
+            .fails_with_code(2)
+            .stderr_contains("Attempted to use a scalar as an array value!")
+            .stderr_does_not_contain("panicked")
+            .no_stdout();
+    }
+}
+
+#[test]
+fn assign_option_to_built_in_variable_has_its_side_effects() {
+    ucmd()
+        .args(&["-v", "FS=:", "{ print $2 }"])
+        .pipe_in("a:b\n")
+        .succeeds()
+        .stdout_only("b\n");
+    ucmd()
+        .args(&["-v", "OFS=-", "{ $1 = $1; print }"])
+        .pipe_in("a b\n")
+        .succeeds()
+        .stdout_only("a-b\n");
+}
+
+#[test]
+fn field_separator_and_assign_option_later_one_wins() {
+    ucmd()
+        .args(&["-F:", "-v", "FS=x", "{ print $2 }"])
+        .pipe_in("a:b\n")
+        .succeeds()
+        .stdout_only("\n");
+    ucmd()
+        .args(&["-v", "FS=x", "-F:", "{ print $2 }"])
+        .pipe_in("a:b\n")
+        .succeeds()
+        .stdout_only("b\n");
+}
+
+#[test]
+fn assign_option_to_function_name_fails() {
+    ucmd()
+        .args(&["-v", "foo=1", "function foo() { } BEGIN { print 1 }"])
+        .fails_with_code(1)
+        .stderr_contains("function name `foo' previously defined")
+        .no_stdout();
+}
+
+#[test]
+fn assign_option_to_array_built_in_is_fatal() {
+    ucmd()
+        .args(&["-v", "ARGV=1", "BEGIN { print 1 }"])
+        .fails_with_code(2)
+        .stderr_contains("fatal: attempt to use array `ARGV' in a scalar context")
+        .no_stdout();
+}
+
+#[test]
+fn assign_option_invalid_built_in_value_is_fatal() {
+    ucmd()
+        .args(&["-v", "FIELDWIDTHS=x", "BEGIN { print 1 }"])
+        .fails_with_code(2)
+        .stderr_contains("Invalid FIELDWIDTHS value")
+        .no_stdout();
+}
+
+#[test]
 fn slash_in_regex_bracket() {
     for (program, expected) in [
         (r#"BEGIN { print ("a/b" ~ /^a[/]b$/) }"#, "1\n"),

@@ -153,11 +153,6 @@ impl<'a, T> RawSymbolTable<'a, T> {
     }
 
     #[inline(always)]
-    pub(super) fn insert(&mut self, ident: Identifier, value: T) -> Option<T> {
-        self.0.insert(ident, value)
-    }
-
-    #[inline(always)]
     pub(super) fn lookup(&mut self, ident: Identifier) -> Option<(UserNonLocal, &mut T)> {
         self.0
             .get_index_of(&ident)
@@ -245,19 +240,6 @@ impl<'a> SymbolTable<'a> {
     #[inline(always)]
     pub fn register_user_var(&mut self, var: Identifier) -> UserNonLocal {
         self.user.register(var, Value::new_untyped())
-    }
-
-    #[inline(always)]
-    pub fn register_user_var_with(&mut self, var: Identifier, val: &str) {
-        self.user.insert(
-            var,
-            if let Ok(n) = val.parse::<f64>() {
-                // TODO: use strnum
-                Value::new_num(n)
-            } else {
-                Value::new_string(val.as_bytes().into())
-            },
-        );
     }
 
     /// Reserve a function name before its body is lowered so variable uses can

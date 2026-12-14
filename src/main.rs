@@ -18,8 +18,8 @@ use std::{
 };
 
 use bumpalo::Bump;
-use interpreter::{CodeGen, ExecMode, Interpreter};
-use parser::{Diagnostic, FileCache, IncludeError, Parser};
+use interpreter::{AssignError, CodeGen, ExecMode, Interpreter};
+use parser::{Diagnostic, FileCache, IncludeError, Parser, StaticInterner};
 
 use crate::{
     cli::{Args, KeyValue},
@@ -80,10 +80,6 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
         (cg, take(&mut ast.loc_metadata), take(&mut ast.diagnostics))
     };
 
-    for KeyValue { .. } in args.assign {
-        todo!()
-    }
-
     let bc = cg.bytecode();
 
     // TODO: do away with this and get the actual debugger running.
@@ -131,10 +127,20 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
         ExecMode::Uu
     };
     let mut intrp = Interpreter::new(mode, cg, metadata);
-    // `-F sepstring` is the same as `-v FS=sepstring`, so escapes such as
-    // `\t` are decoded as in a string literal.
-    if let Some(fs) = &args.field_separator {
-        intrp.set_field_separator(&lexer::unescape(fs.as_encoded_bytes(), args.posix));
+    // `-v name=value` and `-F sepstring` (`-v FS=sepstring`), in command-line
+    // order, before BEGIN. Escapes such as `\t` are decoded as in a string
+    // literal.
+    for KeyValue { var, value } in &args.assign {
+        let value = StaticInterner::resolve(*value, |s| lexer::unescape(s, args.posix));
+        if let Err(err) = intrp.assign_variable(*var, &value) {
+            // A function name is an error (exit 1); an array name or an
+            // invalid built-in value is fatal (exit 2).
+            let (kind, code) = match err {
+                AssignError::Function(_) => ("error", EXIT_FAILURE),
+                AssignError::Array(_) | AssignError::Invalid(_) => ("fatal", AWK_FATAL_CODE),
+            };
+            exit_err(Some(format!("awk: {kind}: {err}")), code);
+        }
     }
     let res = AwkRt::new(&mut intrp, bc, &args.read_queue, diagnostics).main_event_loop();
 

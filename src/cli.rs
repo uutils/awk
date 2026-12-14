@@ -18,9 +18,9 @@ use clap::{
     error::ErrorKind,
     value_parser,
 };
-use lexer::{BlobId, IdentId, StaticInterner, Token};
+use lexer::{BlobId, StaticInterner, Token};
 use memchr::memchr;
-use parser::ProgramSource;
+use parser::{Identifier, ProgramSource, Variable};
 
 #[derive(Parser, Debug)]
 #[clap(version, name = "uutils AWK")]
@@ -103,6 +103,8 @@ pub struct Args {
 impl Args {
     /// Parses the command line like `try_parse_from`, then settles the operands:
     /// with -f or --source the first operand is an input, and no inputs means stdin.
+    /// `-F sepstring` becomes the assignment `FS=sepstring` among the `-v` ones,
+    /// in command-line order, so the later of `-F` and `-v FS=` wins.
     pub fn try_parse_args<I, T>(itr: I) -> Result<Self, Error>
     where
         I: IntoIterator<Item = T>,
@@ -115,6 +117,17 @@ impl Args {
             itr.into_iter().map(Into::into),
         ))?;
         let mut args = Self::from_arg_matches(&matches)?;
+        if let Some(fs) = args.field_separator.take()
+            && let Some(fs_index) = matches.index_of("field_separator")
+        {
+            let earlier = matches
+                .indices_of("assign")
+                .into_iter()
+                .flatten()
+                .take_while(|&index| index < fs_index)
+                .count();
+            args.assign.insert(earlier, KeyValue::field_separator(&fs));
+        }
         if !args.program.0.is_empty()
             && let Some(operand) = args.code.take()
         {
@@ -315,11 +328,12 @@ fn parse_debug_mode(s: &str) -> Result<DebugMode, Infallible> {
     }
 }
 
+/// A `name=value` assignment from `-v` or an operand. `value` is the raw
+/// text; escape sequences in it are decoded when it is assigned.
 #[derive(Clone, Debug)]
 pub struct KeyValue {
-    namespace: IdentId,
-    ident: IdentId,
-    value: BlobId,
+    pub var: Variable,
+    pub value: BlobId,
 }
 
 impl KeyValue {
@@ -335,26 +349,35 @@ impl KeyValue {
         // SAFETY: `=` is a valid char boundary; encoded bytes are also valid.
         let value = StaticInterner::intern(&value[1..]);
         let mut lex = Token::lex(key, false, false);
-        let Some(Ok(Token::Identifier(literal))) = lex.next() else {
-            return err("Invalid identifier");
-        };
-
-        let kv = match lex.next() {
-            None => Self {
-                namespace: StaticInterner::awk_ident(),
-                ident: literal,
-                value,
+        let var = match lex.next() {
+            Some(Ok(Token::Identifier(literal))) => match lex.next() {
+                None => {
+                    Variable::User(Identifier { namespace: StaticInterner::awk_ident(), literal })
+                }
+                Some(Ok(Token::PathSpec))
+                    if let Some(Ok(Token::Identifier(ident))) = lex.next() =>
+                {
+                    Variable::User(Identifier { namespace: literal, literal: ident })
+                }
+                _ => return err("Invalid identifier"),
             },
-            Some(Ok(Token::PathSpec)) if let Some(Ok(Token::Identifier(ident))) = lex.next() => {
-                Self { namespace: literal, ident, value }
-            }
+            // Built-in variables such as `FS` are tokens of their own.
+            Some(Ok(token)) if let Some(var) = Variable::built_in(&token) => var,
             _ => return err("Invalid identifier"),
         };
 
         let None = lex.next() else {
             return err("Expected `key=value`");
         };
-        Ok(kv)
+        Ok(Self { var, value })
+    }
+
+    /// The assignment `-F sepstring` stands for: `FS=sepstring`.
+    fn field_separator(value: &OsStr) -> Self {
+        Self {
+            var: Variable::Fs,
+            value: StaticInterner::intern(value.as_encoded_bytes()),
+        }
     }
 }
 
@@ -412,8 +435,18 @@ mod tests {
 
     use super::*;
 
+    /// The raw `-F` value, which is the last `FS` assignment (`-F` is one).
     fn field_separator(argv: &[&str]) -> Option<OsString> {
-        Args::try_parse_args(argv).unwrap().field_separator
+        let parsed = Args::try_parse_args(argv).unwrap();
+        parsed
+            .assign
+            .iter()
+            .rev()
+            .find(|kv| matches!(kv.var, Variable::Fs))
+            .map(|kv| {
+                let bytes = StaticInterner::resolve(kv.value, <[u8]>::to_vec);
+                OsString::from(String::from_utf8(bytes).expect("test values are UTF-8"))
+            })
     }
 
     #[test]
@@ -502,7 +535,7 @@ mod tests {
     #[test]
     fn operands_after_the_program_are_not_options() {
         let args = Args::try_parse_args(["awk", "{}", "-F=", "-F:"]).unwrap();
-        assert_eq!(args.field_separator, None);
+        assert!(args.assign.iter().all(|kv| !matches!(kv.var, Variable::Fs)));
         let files: Vec<&Path> = args
             .read_queue
             .iter()
@@ -516,8 +549,11 @@ mod tests {
 
     #[test]
     fn arguments_after_double_dash_are_not_options() {
+        assert_eq!(
+            field_separator(&["awk", "-F,", "--", "-F="]).as_deref(),
+            Some(OsStr::new(",")),
+        );
         let args = Args::try_parse_args(["awk", "-F,", "--", "-F="]).unwrap();
-        assert_eq!(args.field_separator.as_deref(), Some(OsStr::new(",")));
         assert_eq!(args.code.as_deref(), Some(OsStr::new("-F=")));
     }
 }
