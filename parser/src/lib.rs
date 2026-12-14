@@ -941,31 +941,12 @@ impl<'a> Parser<'a> {
                     Err(e) => Err((e, token)),
                 }
             }
-            Token::NrVariable => Ok(Variable::Nr),
-            Token::NfVariable => Ok(Variable::Nf),
-            Token::FsVariable => Ok(Variable::Fs),
-            Token::FpatVariable => Ok(Variable::Fpat),
-            Token::FieldwidthsVariable => Ok(Variable::Fieldwidths),
-            Token::RsVariable => Ok(Variable::Rs),
-            Token::RtVariable => Ok(Variable::Rt),
-            Token::OfsVariable => Ok(Variable::Ofs),
-            Token::OrsVariable => Ok(Variable::Ors),
-            Token::FilenameVariable => Ok(Variable::Filename),
-            Token::ArgcVariable => Ok(Variable::Argc),
-            Token::ArgvVariable => Ok(Variable::Argv),
-            Token::SubsepVariable => Ok(Variable::Subsep),
-            Token::FnrVariable => Ok(Variable::Fnr),
-            Token::OfmtVariable => Ok(Variable::Ofmt),
-            Token::RstartVariable => Ok(Variable::Rstart),
-            Token::RlengthVariable => Ok(Variable::Rlength),
-            Token::EnvironVariable => Ok(Variable::Environ),
-            Token::ProcinfoVariable => Ok(Variable::Procinfo),
-            Token::SymtabVariable => Ok(Variable::Symtab),
-            Token::FunctabVariable => Ok(Variable::Functab),
-            token => Err((
-                ParsingError::UnexpectedToken(lex.span(), "is not valid data".to_string()),
-                token,
-            )),
+            token => Variable::built_in(&token).ok_or_else(|| {
+                (
+                    ParsingError::UnexpectedToken(lex.span(), "is not valid data".to_string()),
+                    token,
+                )
+            }),
         }
     }
 

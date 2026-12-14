@@ -26,14 +26,15 @@ use std::{
 
 use bumpalo::{Bump, collections::Vec};
 use parser::{
-    AriadneSpan, Command, Identifier, MetaId, MetadataStore, Redirection, StaticInterner,
+    AriadneSpan, Command, FileCache, Identifier, MetaId, MetadataStore, Redirection, Span,
+    StaticInterner, Variable,
 };
 use rc_vec::RcVec;
 use smallvec::SmallVec;
 pub use symbols::SymbolTable;
 
 use crate::{
-    InterpreterError,
+    AssignError, InterpreterError,
     io::IoTable,
     ir::{
         Arg, ArgTy, BuiltInVar, Instruction, IxWidth, Label, PlaceTy, Reg, RegWidth, UserNonLocal,
@@ -653,12 +654,29 @@ impl<'a> Interpreter<'a> {
         self.record.nf(&mut self.symbols, self.mode).unwrap()
     }
 
-    /// Sets FS before any rule runs, as `-F` does.
-    pub fn set_field_separator(&mut self, fs: &[u8]) {
-        let val = Value::new_string(fs.into());
-        self.record
-            .enable_fs_splitting(&val, &self.symbols.rs, self.mode);
-        *self.symbols.get_btin_mut(BuiltInVar::Fs) = val;
+    /// Assigns `value` to `var` as `-v var=value` does, before any rule runs.
+    /// The value is a numeric string if it looks like a number, and a built-in
+    /// variable gets the same side effects as when the program assigns it.
+    pub fn assign_variable(&mut self, var: Variable, value: &[u8]) -> Result<(), AssignError> {
+        let val = Value::new_input_string(value.into());
+        match BuiltInVar::try_from(&var) {
+            Ok(sys) if !sys.is_always_scalar() => Err(AssignError::Array(sys.to_string())),
+            Ok(sys) => {
+                // Only an invalid value fails here, and the error says so
+                // without pointing into the program.
+                let span = AriadneSpan(FileCache::Cli(0), Span::default());
+                self.sync_btin_write(sys, val, span)
+                    .map_err(AssignError::Invalid)
+            }
+            Err(ident) if self.symbols.is_user_fun(ident) => Err(AssignError::Function(
+                StaticInterner::resolve_ident(ident.literal, str::to_string),
+            )),
+            Err(ident) => {
+                let var = self.symbols.register_user_var(ident);
+                *self.symbols.user_mut(var) = val;
+                Ok(())
+            }
+        }
     }
 
     /// Writes and triggers side-effects of built-in variables on write.
