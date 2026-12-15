@@ -2250,3 +2250,51 @@ fn attached_field_separator_keeps_leading_equals() {
         .succeeds()
         .stdout_only("b:c\n");
 }
+
+#[test]
+fn string_pattern_is_a_dynamic_regex() {
+    // A string on the right of `~` or `!~` is a regex. Its escapes were already
+    // applied when the string was made, as for a string literal.
+    for (program, input, expected) in [
+        (r#"$0 ~ "a""#, "abc\n", "abc\n"),
+        (r#"{ if ($0 ~ "b+") print "y" }"#, "abc\n", "y\n"),
+        (r#"$0 ~ "a\\+b""#, "a+b\n", "a+b\n"),
+        (r#"$0 ~ "\\.""#, "a.b\naxb\n", "a.b\n"),
+        (r#"$0 !~ "z""#, "abc\n", "abc\n"),
+        (r#"$0 !~ "b""#, "abc\n", ""),
+        (r#"{ x = "^a"; if ($0 ~ x) print "m" }"#, "abc\n", "m\n"),
+        (
+            r#"$0 ~ "[0-9]$" { print "n:" $0 }"#,
+            "a1\nb2\nc\n",
+            "n:a1\nn:b2\n",
+        ),
+        // A number is matched as its string.
+        (r"{ print ($0 ~ 1), ($0 !~ 1) }", "a1\n", "1 0\n"),
+    ] {
+        ucmd()
+            .arg(program)
+            .pipe_in(input)
+            .succeeds()
+            .stdout_is(expected);
+    }
+}
+
+#[test]
+fn dynamic_regex_cache_keeps_results_past_its_limit() {
+    // More distinct dynamic regexes than the cache holds, then one regex again and again.
+    ucmd()
+        .arg(r#"BEGIN { for (i = 0; i < 600; i++) if (("x" i) ~ ("^x" i "$")) n++; print n }"#)
+        .succeeds()
+        .stdout_is("600\n");
+    ucmd()
+        .arg(r#"BEGIN { for (i = 0; i < 1000; i++) if ("a" ~ "a") n++; print n }"#)
+        .succeeds()
+        .stdout_is("1000\n");
+}
+
+#[test]
+fn invalid_dynamic_regex_fails() {
+    ucmd()
+        .arg(r#"BEGIN { print ("a" ~ "(") }"#)
+        .fails_with_code(2);
+}

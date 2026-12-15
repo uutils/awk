@@ -253,6 +253,13 @@ impl<'a> Value<'a> {
         }
     }
 
+    /// Whether this value is a regex, rather than a string to compile as one.
+    pub const fn is_regex(&self) -> bool {
+        matches!(self.0, AwkValue::Regex(_))
+    }
+
+    /// Matches `self` against `pattern`, which must be a regex value (see
+    /// [`Value::is_regex`]).
     pub fn matches_regex(&self, pattern: &Self, mode: ExecMode) -> Result<bool, RegexError> {
         self.0.matches_regex(&pattern.0, mode)
     }
@@ -393,7 +400,7 @@ impl<'a> AwkValue<'a> {
         let mut subject = Vec::with_capacity(self.string_size_hint());
         self.write_string(&mut subject);
         let Self::Regex(pattern) = pattern else {
-            todo!("Conversion via lexer!")
+            unreachable!("a dynamic pattern is converted to a regex before it is matched")
         };
         // TODO: icase wiring
         let mut r = pattern.automaton.borrow_mut();
