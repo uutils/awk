@@ -31,6 +31,20 @@ fn bare_exit_in_end_keeps_status() {
 }
 
 #[test]
+fn regex_literal_escaped_pipe_and_backslash_are_literal() {
+    ucmd()
+        .arg(r#"/a\|b/ { print "pipe" } /a\\b/ { print "bs" }"#)
+        .pipe_in("a|b\na\\b\na\n")
+        .succeeds()
+        .stdout_only("pipe\nbs\n");
+    ucmd()
+        .arg(r"{ print ($0 ~ /\\/), ($0 ~ /x\\.y/), ($0 ~ /a\|b/) }")
+        .pipe_in("a\\b\nx\\zy\nab\n")
+        .succeeds()
+        .stdout_only("1 0 0\n1 1 0\n0 0 0\n");
+}
+
+#[test]
 fn field_separator_option() {
     for (fs, input, expected) in [
         (":", "a:b:c\n", "b\n"),
