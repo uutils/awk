@@ -13,7 +13,7 @@ use indexmap_allocator_api::IndexMap;
 use itertools::Itertools;
 use memchr::{memchr_iter, memchr2_iter, memchr3_iter};
 use minrx::RegexError;
-use parser::{Identifier, Span, SpanExt};
+use parser::{Identifier, Span, SpanExt, StaticInterner};
 use smallvec::SmallVec;
 
 use crate::{
@@ -240,6 +240,18 @@ impl<'a> SymbolTable<'a> {
     #[inline(always)]
     pub fn register_user_var(&mut self, var: Identifier) -> UserNonLocal {
         self.user.register(var, Value::new_untyped())
+    }
+
+    /// Registers a hidden global for the interpreter's own state, such as the
+    /// open flag of a range rule. Its name starts with `@`, which no awk
+    /// identifier can contain, so no program can name it.
+    pub fn register_internal_var(&mut self, name: &str) -> Identifier {
+        let ident = Identifier {
+            namespace: StaticInterner::intern_ident("awk"),
+            literal: StaticInterner::intern_ident(&format!("@{name}")),
+        };
+        self.register_user_var(ident);
+        ident
     }
 
     /// Reserve a function name before its body is lowered so variable uses can
@@ -943,5 +955,18 @@ mod tests {
         assert!(parse_fieldwidths(b"2 * 2").is_none());
         assert!(parse_fieldwidths(b"2 x 2").is_none());
         assert!(parse_fieldwidths(b"2.5 2").is_none());
+    }
+
+    #[test]
+    fn internal_vars_are_at_prefixed_and_distinct() {
+        let arena = Bump::new();
+        let mut st = SymbolTable::new_in(&arena);
+
+        let a = st.register_internal_var("range0");
+        let b = st.register_internal_var("range1");
+        assert_ne!(a, b);
+        assert!(StaticInterner::resolve_ident(a.literal, |s| s.starts_with('@')));
+        assert!(StaticInterner::resolve_ident(b.literal, |s| s == "@range1"));
+        assert!(st.user_var_id(a).is_some());
     }
 }
