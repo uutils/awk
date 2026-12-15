@@ -137,12 +137,39 @@ impl<'a> CodeGen<'a> {
                 RulePattern::Expression(expr) => {
                     self.emit_branch(expr, |this| this.lower_actions(actions.as_ref()));
                 }
-                RulePattern::Range(_, _) => todo!(),
+                RulePattern::Range(start, end) => {
+                    self.lower_range_rule(start, end, actions.as_ref());
+                }
             }
         } else {
             self.lower_actions(actions.as_ref());
         }
         start_label
+    }
+
+    /// A range `start, end` runs its actions on each record from one that
+    /// matches `start` through the next one that matches `end`, both included.
+    /// Whether a range is open is kept in a hidden global variable, which no
+    /// program can name. `end` is tested on the record that opens the range
+    /// too, and `start` only while it is closed.
+    fn lower_range_rule(&mut self, start: &Expr, end: &Expr, actions: Option<&Body>) {
+        let ident = self
+            .symbols
+            .register_internal_var(&format!("range{}", self.bc.len()));
+        let open = Variable::User(ident);
+
+        let (mut this, reg) = self.alloc_reg();
+        // reg = open || start, so `start` is only evaluated while closed.
+        this.lower_atom_into(&Atom::Variable(open), reg);
+        this.emit_branch_reg_unless(reg, |this| this.lower_expr_into(start, reg));
+        this.emit_branch_reg(reg, |this| {
+            // open = !end: an `end` match closes the range, this record included.
+            this.lower_expr_into(end, reg);
+            let (arg, ty) = TypedArg::new_reg(reg).into_arg();
+            this.emit(Instruction::Negation { dest: reg, arg, ty });
+            this.store_place(&Place::Variable(open), reg, TypedArg::new_reg(reg));
+            this.lower_actions(actions);
+        });
     }
 
     fn lower_actions(&mut self, actions: Option<&Body>) {
@@ -1000,6 +1027,20 @@ impl<'a> CodeGen<'a> {
         let (mut this, condition) = self.alloc_reg();
         this.lower_expr_into(condition_expr, condition);
         this.emit_branch_reg(condition, cb)
+    }
+
+    fn emit_branch_reg_unless<T>(
+        &mut self,
+        condition: Reg,
+        cb: impl FnOnce(&mut Self) -> T,
+    ) -> (Label, T) {
+        let else_label = self.following_instr(1);
+        let if_label =
+            self.emit(Instruction::Branch { then_label: Label(0), else_label, condition });
+        let res = cb(self);
+        let next = self.following_instr(0);
+        self.bc.nth(if_label).set_then_label(next);
+        (if_label, res)
     }
 
     fn emit_jump<T>(&mut self, cb: impl FnOnce(&mut Self) -> T) -> T {

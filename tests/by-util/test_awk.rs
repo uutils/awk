@@ -45,6 +45,56 @@ fn regex_literal_escaped_pipe_and_backslash_are_literal() {
 }
 
 #[test]
+fn range_pattern_runs_from_start_through_end() {
+    // The range covers each record from one matching `start` through the next
+    // matching `end`, both included. `end` also ends a range opened on the same
+    // record, and `start` is only tested while the range is closed.
+    ucmd()
+        .arg("/b/,/c/")
+        .pipe_in("a\nb\nc\nd\n")
+        .succeeds()
+        .stdout_only("b\nc\n");
+    ucmd()
+        .arg("/x/,/x/")
+        .pipe_in("a\nx\nb\nx\nc\n")
+        .succeeds()
+        .stdout_only("x\nx\n");
+    ucmd()
+        .arg("NR==2,/nomatch/")
+        .pipe_in("a\nb\nc\n")
+        .succeeds()
+        .stdout_only("b\nc\n");
+    ucmd()
+        .arg("/x/,/y/ { print NR \": \" $0 }")
+        .pipe_in("x\na\ny\nx\nb\ny\nz\n")
+        .succeeds()
+        .stdout_only("1: x\n2: a\n3: y\n4: x\n5: b\n6: y\n");
+    // Each range keeps its own state, and a range may stay open to the end.
+    ucmd()
+        .arg("/a/,/b/ { print \"1:\" $0 } /c/,/nomatch/ { print \"2:\" $0 }")
+        .pipe_in("a\nb\nc\nd\n")
+        .succeeds()
+        .stdout_only("1:a\n1:b\n2:c\n2:d\n");
+    // `next` inside a range's action still leaves the rule for that record only.
+    ucmd()
+        .arg("NR==2,NR==4 { if ($0 == 3) next; print \"p\" $0 } END { print \"end\" NR }")
+        .pipe_in("1\n2\n3\n4\n5\n")
+        .succeeds()
+        .stdout_only("p2\np4\nend5\n");
+}
+
+#[test]
+fn range_start_is_only_evaluated_while_closed() {
+    // `start` has a side effect, so it must run only on records where the
+    // range is closed. The `end` record must not bump the counter.
+    ucmd()
+        .arg("(++s) > 0, /end/ { print $0, s }")
+        .pipe_in("x\nend\ny\n")
+        .succeeds()
+        .stdout_only("x 1\nend 1\ny 2\n");
+}
+
+#[test]
 fn field_separator_option() {
     for (fs, input, expected) in [
         (":", "a:b:c\n", "b\n"),
