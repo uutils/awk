@@ -22,10 +22,12 @@ pub mod types;
 use std::{
     mem::{self, MaybeUninit},
     ops::Range,
+    rc::Rc,
     vec::Vec as StdVec,
 };
 
 use bumpalo::{Bump, collections::Vec};
+use hashbrown::HashMap;
 use minrx::RegexError;
 use parser::{
     AriadneSpan, Command, FileCache, Identifier, MetaId, MetadataStore, Redirection, Span,
@@ -46,7 +48,7 @@ use crate::{
     vm::{
         io::{IoRequest, IoResponse, StreamId},
         symbols::Record,
-        types::Value,
+        types::{AwkRegex, Value},
     },
 };
 
@@ -90,11 +92,14 @@ pub struct Interpreter<'a> {
     rs_leftover: StdVec<u8>,
     /// Cached regexp `Value` for multi-character `RS`; invalidated when `RS` changes.
     rs_regex_cache: Option<Value<'a>>,
+    dynamic_regex_cache: HashMap<StdVec<u8>, Rc<AwkRegex>>,
     consts: Consts<'a>,
     io: IoTable,
     mode: ExecMode,
     metadata: MetadataStore<AriadneSpan>,
 }
+
+const DYNAMIC_REGEX_CACHE_LIMIT: usize = 256;
 
 /// An independent flow of execution. These are created by the VM's
 /// [`Interpreter::spawn`] and can coexist.
@@ -226,6 +231,7 @@ impl<'a> Interpreter<'a> {
             record: Record::new(),
             rs_leftover: StdVec::new(),
             rs_regex_cache: None,
+            dynamic_regex_cache: HashMap::new(),
             consts: code.consts,
             io: IoTable::new(),
             mode,
@@ -408,24 +414,12 @@ impl<'a> Interpreter<'a> {
                     self.write_reg(dest, val);
                 }
                 Instruction::Matches { dest, lhs, rhs, tyl, tyr } => {
-                    let mode = self.mode;
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| {
-                        lhs.matches_regex(rhs, mode)
-                    })?;
-                    let val =
-                        val.map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))?;
-
+                    let val = self.match_regex(lhs, tyl, rhs, tyr, metadata)?;
                     self.write_reg(dest, val);
                 }
                 Instruction::MatchesNot { dest, lhs, rhs, tyl, tyr } => {
-                    let mode = self.mode;
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| {
-                        lhs.matches_regex(rhs, mode).map(|m| !m)
-                    })?;
-                    let val =
-                        val.map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))?;
-
-                    self.write_reg(dest, val);
+                    let val = self.match_regex(lhs, tyl, rhs, tyr, metadata)?;
+                    self.write_reg(dest, !val);
                 }
                 Instruction::Add { dest, lhs, rhs, tyl, tyr } => {
                     let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs + rhs)?;
@@ -658,6 +652,39 @@ impl<'a> Interpreter<'a> {
             Ok(x) => Ok(f(x)),
             Err(e) => Err(self.read_error(e, metadata)),
         }
+    }
+
+    fn match_regex(
+        &mut self,
+        lhs: Arg,
+        tyl: ArgTy,
+        rhs: Arg,
+        tyr: ArgTy,
+        metadata: &[MetaId],
+    ) -> Result<bool> {
+        let pattern = self.get_val(rhs, tyr, metadata, Value::clone)?;
+        let pattern = self.regex_for(&pattern);
+        let mode = self.mode;
+        self.get_val(lhs, tyl, metadata, |lhs| lhs.matches_regex(&pattern, mode))?
+            .map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))
+    }
+
+    fn regex_for(&mut self, pattern: &Value<'a>) -> Rc<AwkRegex> {
+        if let Some(regex) = pattern.as_regex() {
+            return regex.clone();
+        }
+        let bytes = pattern.to_bytes();
+        if let Some(regex) = self.dynamic_regex_cache.get(bytes.as_ref()) {
+            return regex.clone();
+        }
+        if self.dynamic_regex_cache.len() >= DYNAMIC_REGEX_CACHE_LIMIT {
+            self.dynamic_regex_cache.clear();
+        }
+        let source = pattern.regex_source(self.mode);
+        let regex = Rc::new(AwkRegex::new(source.as_ref().into()));
+        self.dynamic_regex_cache
+            .insert(bytes.into_owned(), regex.clone());
+        regex
     }
 
     /// Convenience wrapper to add errors from context metadata.

@@ -150,7 +150,7 @@ struct AwkStrNum {
 }
 
 #[derive(Debug)]
-struct AwkRegex {
+pub struct AwkRegex {
     #[debug(skip)]
     automaton: RefCell<Option<Regex>>,
     src: Rc<AwkStr>,
@@ -204,10 +204,7 @@ impl<'a> Value<'a> {
     }
 
     pub fn new_regex(vec: RcVec<u8>) -> Self {
-        Self(AwkValue::Regex(Rc::new(AwkRegex {
-            automaton: RefCell::new(None),
-            src: AwkStr::new_rc(RcVec::into_uniq_slice(vec)).into(),
-        })))
+        Self(AwkValue::Regex(Rc::new(AwkRegex::new(vec))))
     }
 
     pub fn new_regex_ref(blob: BlobId) -> Self {
@@ -312,8 +309,15 @@ impl<'a> Value<'a> {
         }
     }
 
-    pub fn matches_regex(&self, pattern: &Self, mode: ExecMode) -> Result<bool, RegexError> {
-        self.0.matches_regex(&pattern.0, mode)
+    pub const fn as_regex(&self) -> Option<&Rc<AwkRegex>> {
+        match &self.0 {
+            AwkValue::Regex(regex) => Some(regex),
+            _ => None,
+        }
+    }
+
+    pub fn matches_regex(&self, pattern: &AwkRegex, mode: ExecMode) -> Result<bool, RegexError> {
+        self.0.matches_regex(pattern, mode)
     }
 
     /// Find the first non-empty match of this regex `Value` in `haystack`.
@@ -462,12 +466,9 @@ impl<'a> AwkValue<'a> {
         }
     }
 
-    fn matches_regex(&self, pattern: &Self, mode: ExecMode) -> Result<bool, RegexError> {
+    fn matches_regex(&self, pattern: &AwkRegex, mode: ExecMode) -> Result<bool, RegexError> {
         let mut subject = Vec::with_capacity(self.string_size_hint());
         self.write_string(&mut subject);
-        let Self::Regex(pattern) = pattern else {
-            todo!("Conversion via lexer!")
-        };
         // TODO: icase wiring
         let mut r = pattern.automaton.borrow_mut();
         let r = match &mut *r {
@@ -839,6 +840,15 @@ impl Deref for AwkStr {
 
     fn deref(&self) -> &Self::Target {
         &self.0
+    }
+}
+
+impl AwkRegex {
+    pub fn new(source: RcVec<u8>) -> Self {
+        Self {
+            automaton: RefCell::new(None),
+            src: AwkStr::new_rc(RcVec::into_uniq_slice(source)).into(),
+        }
     }
 }
 
