@@ -466,7 +466,7 @@ impl<'a> AwkValue<'a> {
         let mut subject = Vec::with_capacity(self.string_size_hint());
         self.write_string(&mut subject);
         let Self::Regex(pattern) = pattern else {
-            todo!("Conversion via lexer!")
+            unreachable!("the caller compiles dynamic patterns")
         };
         // TODO: icase wiring
         let mut r = pattern.automaton.borrow_mut();
