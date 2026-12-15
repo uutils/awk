@@ -2208,3 +2208,31 @@ fn paragraph_mode_follows_rs_changes_from_the_next_record() {
             .stdout_is(expected);
     }
 }
+
+#[test]
+fn attached_field_separator_keeps_leading_equals() {
+    // `-F=` is FS `=`, not an empty FS: clap used to drop the leading `=`.
+    // Also when -F ends a cluster or follows other options.
+    for (fs_args, input, expected) in [
+        (&["-F="][..], "a=b:c\n", "b:c\n"),
+        (&["-F=="], "a==b\n", "b\n"),
+        (&["-F=:"], "a=:b\n", "b\n"),
+        (&["-cF="], "a=b:c\n", "b:c\n"),
+        (&["-c", "-F="], "a=b:c\n", "b:c\n"),
+        (&["-cb", "-F="], "a=b:c\n", "b:c\n"),
+        (&["-cbF=="], "a==b\n", "b\n"),
+    ] {
+        ucmd()
+            .args(fs_args)
+            .arg("{ print $2 }")
+            .pipe_in(input)
+            .succeeds()
+            .stdout_only(expected);
+    }
+    // The separate form was already correct and still is.
+    ucmd()
+        .args(&["-F", "=", "{ print $2 }"])
+        .pipe_in("a=b:c\n")
+        .succeeds()
+        .stdout_only("b:c\n");
+}
