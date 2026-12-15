@@ -8,11 +8,12 @@
 use std::{
     convert::Infallible,
     ffi::{OsStr, OsString},
+    mem::replace,
     path::PathBuf,
 };
 
 use clap::{
-    ArgAction, ArgMatches, Error, FromArgMatches, Parser, ValueEnum,
+    ArgAction, ArgMatches, CommandFactory, Error, FromArgMatches, Parser, ValueEnum,
     builder::{TypedValueParser, ValueParserFactory},
     error::ErrorKind,
     value_parser,
@@ -107,7 +108,13 @@ impl Args {
         I: IntoIterator<Item = T>,
         T: Into<OsString> + Clone,
     {
-        let mut args = Self::try_parse_from(itr)?;
+        let mut cmd = Self::command();
+        cmd.build();
+        let matches = cmd.try_get_matches_from_mut(split_attached_equals(
+            &cmd,
+            itr.into_iter().map(Into::into),
+        ))?;
+        let mut args = Self::from_arg_matches(&matches)?;
         if !args.program.0.is_empty()
             && let Some(operand) = args.code.take()
         {
@@ -119,6 +126,91 @@ impl Args {
         }
         Ok(args)
     }
+}
+
+/// Moves an attached short option value that starts with `=` into an
+/// argument of its own: `-F=` becomes `-F` `=`, and `-cF==` becomes `-cF`
+/// `==`. clap drops one leading `=` from an attached value, so `-F=` would
+/// give an empty FS, but awk keeps it. A separate value is read verbatim.
+///
+/// Only the arguments clap parses as options are rewritten. An option's value
+/// in the next argument, as in `-d vars.out`, is left alone, and so is
+/// everything from `--` or the first operand on: in `awk '{}' -F=`, `-F=` is
+/// an input file.
+fn split_attached_equals(
+    cmd: &clap::Command,
+    argv: impl IntoIterator<Item = OsString>,
+) -> Vec<OsString> {
+    let mut argv = argv.into_iter();
+    let mut out: Vec<OsString> = argv.next().into_iter().collect();
+    // Whether the previous option waits for its value in the next argument.
+    let mut value_next = false;
+    while let Some(arg) = argv.next() {
+        let bytes = arg.as_encoded_bytes();
+        // Like clap, an option takes the next argument as its value unless
+        // that argument looks like an option itself.
+        if replace(&mut value_next, false) && (bytes == b"-" || !bytes.starts_with(b"-")) {
+            out.push(arg);
+            continue;
+        }
+        if bytes == b"-" || bytes == b"--" || !bytes.starts_with(b"-") {
+            out.push(arg);
+            out.extend(argv);
+            break;
+        }
+        if let Some(long) = bytes.strip_prefix(b"--") {
+            value_next = !long.contains(&b'=')
+                && cmd.get_arguments().any(|opt| {
+                    opt.get_long().is_some_and(|name| name.as_bytes() == long)
+                        && opt.get_action().takes_values()
+                });
+            out.push(arg);
+            continue;
+        }
+        let (split, next) = split_short_cluster(cmd, bytes);
+        value_next = next;
+        match split {
+            Some(at) => {
+                let (flags, value) = bytes.split_at(at);
+                // SAFETY: both halves of an encoded string split just before an
+                // ASCII `=` are valid encoded strings.
+                let (flags, value) = unsafe {
+                    (
+                        OsStr::from_encoded_bytes_unchecked(flags).to_owned(),
+                        OsStr::from_encoded_bytes_unchecked(value).to_owned(),
+                    )
+                };
+                out.extend([flags, value]);
+            }
+            None => out.push(arg),
+        }
+    }
+    out
+}
+
+/// Reads a cluster of short options such as `-cF=`. Returns where its value
+/// starts if a value-taking option has an attached value that starts with
+/// `=`, and whether the cluster ends with an option that takes its value
+/// from the next argument.
+fn split_short_cluster(cmd: &clap::Command, cluster: &[u8]) -> (Option<usize>, bool) {
+    for (at, &flag) in cluster.iter().enumerate().skip(1) {
+        let Some(opt) = cmd
+            .get_arguments()
+            .find(|opt| opt.get_short() == Some(char::from(flag)))
+        else {
+            // Not an option clap knows, which it rejects.
+            return (None, false);
+        };
+        if !opt.get_action().takes_values() {
+            continue;
+        }
+        return match cluster.get(at + 1) {
+            None => (None, true),
+            Some(b'=') => (Some(at + 1), false),
+            Some(_) => (None, false),
+        };
+    }
+    (None, false)
 }
 
 /// The `-f` files and `--source` texts in command-line order, as gawk reads them.
@@ -311,5 +403,121 @@ impl ValueParserFactory for KeyValue {
 
     fn value_parser() -> Self::Parser {
         KeyValueFactory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    fn field_separator(argv: &[&str]) -> Option<OsString> {
+        Args::try_parse_args(argv).unwrap().field_separator
+    }
+
+    #[test]
+    fn attached_field_separator_keeps_leading_equals() {
+        // Expected values are what gawk and onetrue use for each `-F` spelling.
+        for (argv, expected) in [
+            (&["awk", "-F=", "{}"][..], "="),
+            (&["awk", "-F==", "{}"], "=="),
+            (&["awk", "-F=:", "{}"], "=:"),
+            (&["awk", "-c", "-F=", "{}"], "="),
+            (&["awk", "-cF=", "{}"], "="),
+            (&["awk", "-cb", "-F=", "{}"], "="),
+            (&["awk", "-cbF==", "{}"], "=="),
+            (&["awk", "-vx=1", "-F=", "{}"], "="),
+            (&["awk", "-v", "x=1", "-F=", "{}"], "="),
+            (&["awk", "-f", "prog.awk", "-F="], "="),
+            (&["awk", "-F,", "{}"], ","),
+            (&["awk", "-F:", "{}"], ":"),
+        ] {
+            assert_eq!(
+                field_separator(argv).as_deref(),
+                Some(OsStr::new(expected)),
+                "{argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn attached_field_separator_after_an_optional_value() {
+        // -d, -L and the like take a value only if it is attached or the next
+        // argument does not look like an option, so `-F=` is still -F.
+        for argv in [
+            &["awk", "-d", "-F=", "{}"][..],
+            &["awk", "-dvars.out", "-F=", "{}"],
+            &["awk", "-d", "vars.out", "-F=", "{}"],
+            &["awk", "-Lfatal", "-F=", "{}"],
+            &["awk", "--lint", "-F=", "{}"],
+            &["awk", "--lint=fatal", "-F=", "{}"],
+        ] {
+            assert_eq!(
+                field_separator(argv).as_deref(),
+                Some(OsStr::new("=")),
+                "{argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn attached_value_of_other_options_keeps_leading_equals() {
+        // clap dropped the `=` of any attached value, so `-f=p` read `p`.
+        let args = Args::try_parse_args(["awk", "-f=p"]).unwrap();
+        assert!(
+            matches!(&args.program.0[..], [ProgramSource::File(path)] if path == Path::new("=p")),
+            "{:?}",
+            args.program
+        );
+        // `=x=1` is not an assignment, where clap made `-v=x=1` mean `x=1`.
+        assert!(Args::try_parse_args(["awk", "-v=x=1", "{}"]).is_err());
+    }
+
+    #[test]
+    fn separate_field_separator_is_unchanged() {
+        assert_eq!(
+            field_separator(&["awk", "-F", "=", "{}"]).as_deref(),
+            Some(OsStr::new("=")),
+        );
+        assert_eq!(
+            field_separator(&["awk", "-F", "==", "{}"]).as_deref(),
+            Some(OsStr::new("==")),
+        );
+        assert_eq!(
+            field_separator(&["awk", "-F", "", "{}"]).as_deref(),
+            Some(OsStr::new("")),
+        );
+    }
+
+    #[test]
+    fn single_t_is_not_tab() {
+        // gawk and this crate take `-Ft` as the literal `t`; onetrue takes it as a tab.
+        assert_eq!(
+            field_separator(&["awk", "-Ft", "{}"]).as_deref(),
+            Some(OsStr::new("t")),
+        );
+    }
+
+    #[test]
+    fn operands_after_the_program_are_not_options() {
+        let args = Args::try_parse_args(["awk", "{}", "-F=", "-F:"]).unwrap();
+        assert_eq!(args.field_separator, None);
+        let files: Vec<&Path> = args
+            .read_queue
+            .iter()
+            .filter_map(|item| match item {
+                ArgQueueItem::File(path) => Some(path.as_path()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(files, [Path::new("-F="), Path::new("-F:")]);
+    }
+
+    #[test]
+    fn arguments_after_double_dash_are_not_options() {
+        let args = Args::try_parse_args(["awk", "-F,", "--", "-F="]).unwrap();
+        assert_eq!(args.field_separator.as_deref(), Some(OsStr::new(",")));
+        assert_eq!(args.code.as_deref(), Some(OsStr::new("-F=")));
     }
 }
