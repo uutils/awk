@@ -103,6 +103,11 @@ pub enum Instruction {
     InA { dest: Reg, arg: Arg, start: Reg, end: Reg, ty: PlaceTy },
     IndexA { dest: Reg, arg: Arg, start: Reg, end: Reg, ty: PlaceTy },
     DeleteP { arg: Arg, start: Reg, end: Reg, ty: PlaceTy },
+    // `for (k in a)`: key snapshot of `arg`, indexed by position.
+    ForInKeys { dest: Reg, arg: Arg, ty: PlaceTy },
+    // One step of a `for (k in a)` loop over `keys`, reading position `idx` next. Sets `cond`
+    // to whether there was one; if so, `key` gets it.
+    ForInNext { cond: Reg, key: Reg, keys: Reg, idx: Reg },
     ConcatMany { dest: Reg, start: Reg, end: Reg },
     IntrinsicCall { dest: Reg, start: Reg, end: Reg, fun: BuiltinFunction },
     PlacingCall { dest: Reg, start: Reg, end: Reg, place: Arg, ty: PlaceTy, fun: PlacingFunction },
@@ -494,6 +499,13 @@ impl Display for Instruction {
             Self::Next | Self::NextFile | Self::ReturnUnassigned | Self::ExitKeep => {
                 write!(f, "{op}")
             }
+            Self::ForInKeys { dest, arg, ty } => {
+                write!(f, "{op} {dest}")?;
+                fmt_arg(f, arg, ty, ", ")
+            }
+            Self::ForInNext { cond, key, keys, idx } => {
+                write!(f, "{op} {cond}, {key}, {keys}, {idx}")
+            }
             Self::GetlineInput { dest, lhs, tyl } => {
                 write!(f, "{op} {dest}")?;
                 fmt_arg(f, lhs, tyl, ", ")
@@ -547,6 +559,8 @@ impl Instruction {
             Self::CopyP { .. } => "pcpy",
             Self::DeleteA { .. } => "adel",
             Self::DeleteP { .. } => "pdel",
+            Self::ForInKeys { .. } => "fkeys",
+            Self::ForInNext { .. } => "fnext",
             Self::ConcatMany { .. } => "catv",
             Self::IntrinsicCall { .. } => "bcall",
             Self::PlacingCall { .. } => "pcall",
