@@ -274,6 +274,15 @@ impl<'a> Value<'a> {
         self.0.write_string(out);
     }
 
+    /// True for a string value, which `%c` formats as its first character.
+    #[inline(always)]
+    pub const fn is_textual(&self) -> bool {
+        matches!(
+            self.0,
+            AwkValue::String(_) | AwkValue::Str(_) | AwkValue::Regex(_)
+        )
+    }
+
     #[inline(always)]
     pub fn string_size_hint(&self) -> usize {
         self.0.string_size_hint()

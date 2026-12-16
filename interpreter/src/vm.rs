@@ -12,6 +12,7 @@
 #![allow(clippy::inline_always)]
 
 pub mod io;
+mod printf;
 mod regex;
 mod symbols;
 #[cfg(test)]
@@ -30,6 +31,7 @@ use parser::{
     AriadneSpan, Command, FileCache, Identifier, MetaId, MetadataStore, Redirection, Span,
     StaticInterner, Variable,
 };
+pub use printf::FormatError;
 use rc_vec::RcVec;
 use smallvec::SmallVec;
 pub use symbols::SymbolTable;
@@ -577,7 +579,7 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 Instruction::OutputCall { start, end, cmd, redir } => {
-                    if let Some(req) = self.print_req(start, end, cmd, redir) {
+                    if let Some(req) = self.print_req(start, end, cmd, redir, metadata)? {
                         self.ctx.pending = Some(Pending::Generic);
                         return Ok(Signal::Suspend(req));
                     }
@@ -816,22 +818,26 @@ impl<'a> Interpreter<'a> {
         self.ctx.reg_offset = prev_reg_offset;
     }
 
-    /// Formats a `print` straight into the stream's buffer and returns a write
-    /// request only when the stream's flush policy says the bytes are due.
+    /// Formats a `print` or `printf` straight into the stream's buffer and returns
+    /// a write request only when the stream's flush policy says the bytes are due.
     fn print_req(
         &mut self,
         start: Reg,
         end: Reg,
         fun: Command,
         redir: Option<Redirection>,
-    ) -> Option<IoRequest> {
-        let Command::Print = fun else { todo!() };
+        metadata: &[MetaId],
+    ) -> Result<Option<IoRequest>> {
         let None = redir else { todo!() };
         let offset = self.ctx.reg_offset;
         let range = self.ctx.registers.get_range(start..end, offset);
 
         let stream = self.io.get_mut(StreamId::STDOUT);
         let flush = stream.fill_with(|buf| {
+            if matches!(fun, Command::Printf) {
+                let (fmt, args) = range.split_first().ok_or(FormatError::NoFormat)?;
+                return printf::format(&fmt.to_bytes(), args, buf);
+            }
             if range.is_empty() {
                 buf.extend_from_slice(self.record.raw());
             } else {
@@ -848,8 +854,12 @@ impl<'a> Interpreter<'a> {
                 }
             }
             self.symbols.ors.write_string(buf);
+            Ok(())
         });
-        flush.map(|buf| IoRequest::Write { id: StreamId::STDOUT, buf })
+        match flush {
+            Ok(flush) => Ok(flush.map(|buf| IoRequest::Write { id: StreamId::STDOUT, buf })),
+            Err(err) => Err(InterpreterError::Printf(self.get_span(metadata), err)),
+        }
     }
 
     /// Join index register values with `SUBSEP` into an array key (gawk-compatible).

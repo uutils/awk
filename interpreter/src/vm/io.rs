@@ -91,12 +91,15 @@ impl Stream {
     }
 
     /// Enables write access to the inner buffer; returns the inner buffer if it
-    /// needs flushing.
+    /// needs flushing. What `f` wrote is dropped if it fails.
     #[inline]
-    pub(crate) fn fill_with(&mut self, f: impl FnOnce(&mut Vec<u8>)) -> Option<Vec<u8>> {
+    pub(crate) fn fill_with<E>(
+        &mut self,
+        f: impl FnOnce(&mut Vec<u8>) -> Result<(), E>,
+    ) -> Result<Option<Vec<u8>>, E> {
         let mid = self.out.len();
-        f(&mut self.out);
-        self.flush_new(mid)
+        f(&mut self.out).inspect_err(|_| self.out.truncate(mid))?;
+        Ok(self.flush_new(mid))
     }
 
     /// Applies the flush flushing after `out[mid..]` was appended, and
