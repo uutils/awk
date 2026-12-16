@@ -6,6 +6,7 @@
 mod utils;
 
 use std::{
+    array,
     fmt::{self, Display},
     mem::{DropGuard, replace},
     ops::{Deref, DerefMut},
@@ -315,7 +316,26 @@ impl<'a> CodeGen<'a> {
                 self.with_metadata(*metadata)
                     .lower_switch(scrutinee, branches, default.as_ref());
             }
-            Statement::ForEach { .. } => todo!(),
+            Statement::ForEach { variable, array, body, metadata } => {
+                let this = &mut *self.with_metadata(*metadata);
+                let (mut this, [keys, idx, cond, key]) = this.alloc_regs();
+
+                // The keys are snapshotted up front, so the body may add or delete elements.
+                this.lower_for_in_keys(array, keys);
+                this.lower_atom_into(&Atom::Integer(0), idx);
+
+                let loop_label = this.following_instr(0);
+                this.emit(Instruction::ForInNext { cond, key, keys, idx });
+                this.emit_branch_reg(cond, |this| {
+                    let (mut this, scratch) = this.alloc_reg();
+                    this.store_place(&Place::Variable(*variable), scratch, TypedArg::new_reg(key));
+
+                    // Wrap loop-back so `break` jumps past the entire loop.
+                    let this = &mut *this.with_break();
+                    this.with_continue_label(loop_label).lower_body(body);
+                    this.emit(Instruction::Jump { to: loop_label });
+                });
+            }
             Statement::Break(metadata) => {
                 let this = &mut *self.with_metadata(*metadata);
                 // Parser rejects `break` outside a loop or switch (#75).
@@ -854,6 +874,21 @@ impl<'a> CodeGen<'a> {
         }
     }
 
+    /// Emits `dest = ForInKeys(array)` for `for (k in array)`. A subscripted array,
+    /// as in `for (k in a[1])`, is first loaded into `dest`, as an array of arrays.
+    fn lower_for_in_keys(&mut self, array @ ArrayPlace(var, indices): &ArrayPlace, dest: Reg) {
+        if indices.is_empty() {
+            let (arg, ty) = TypedPlace::new_var(self, var).into_place();
+            self.emit(Instruction::ForInKeys { dest, arg, ty });
+        } else {
+            self.resolve_array_place(dest, array, |this, arg, ty, (start, end)| {
+                this.emit(Instruction::IndexA { dest, arg, start, end, ty });
+            });
+            let (arg, ty) = TypedPlace::new_reg(dest).into_place();
+            self.emit(Instruction::ForInKeys { dest, arg, ty });
+        }
+    }
+
     fn load_chained_index(&mut self, dest: Reg, place: &ArrayPlace) -> TypedPlace {
         self.resolve_array_place(dest, place, |this, arg, ty, (start, end)| {
             this.emit(Instruction::IndexS { dest, arg, start, end, ty });
@@ -1207,6 +1242,17 @@ impl<'a> CodeGen<'a> {
         let reg = self.regs.alloc();
         let id = *reg;
         (Scope::new(self, move |this| this.regs.free(reg)), id)
+    }
+
+    /// Allocates `N` contiguous registers that are freed when the returned self guard is dropped.
+    fn alloc_regs<const N: usize>(&mut self) -> (impl DerefMut<Target = Self>, [Reg; N]) {
+        let range = self.regs.alloc_many(N as RegWidth);
+        let (start, _) = range.as_range();
+        let regs = array::from_fn(|i| Reg(start.0 + i as RegWidth));
+        (
+            Scope::new(self, move |this| this.regs.free_many(range)),
+            regs,
+        )
     }
 }
 

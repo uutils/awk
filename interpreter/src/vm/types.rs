@@ -51,6 +51,8 @@ enum AwkValue<'a> {
     Int(AwkInt),
     Untyped,
     Unassigned,
+    /// The keys a `for (k in a)` loop visits. Only ever held in a register.
+    Keys(Rc<[Value<'a>]>),
 }
 
 #[repr(transparent)]
@@ -349,6 +351,18 @@ impl<'a> Value<'a> {
         self.0.array_elem_aoa(key)
     }
 
+    pub fn array_keys(&mut self) -> Option<Self> {
+        self.0.array_keys()
+    }
+
+    /// The `i`th key of a value made by [`Self::array_keys`].
+    pub fn key_at(&self, i: usize) -> Option<Self> {
+        match &self.0 {
+            AwkValue::Keys(keys) => keys.get(i).cloned(),
+            _ => None,
+        }
+    }
+
     fn from_ref_mut<'r>(mut val: &'r mut AwkValue<'a>) -> &'r mut Self {
         unsafe { &mut **(&raw mut val).cast::<&'r mut Self>() }
     }
@@ -483,6 +497,17 @@ impl<'a> AwkValue<'a> {
         self.as_array().map(|arr| arr.borrow().get(key).is_some())
     }
 
+    // TODO: sort by `PROCINFO["sorted_in"]` once `PROCINFO` exists.
+    fn array_keys(&mut self) -> Option<Value<'a>> {
+        let arr = self.as_array()?;
+        let keys = arr
+            .borrow()
+            .keys()
+            .map(|key| Value::new_string(key.as_slice().into()))
+            .collect();
+        Some(Value(Self::Keys(keys)))
+    }
+
     fn array_elem_aoa(&mut self, key: Vec<u8>) -> Option<Value<'a>> {
         self.as_array().map(|arr| {
             arr.borrow_mut()
@@ -541,7 +566,7 @@ impl<'a> AwkValue<'a> {
             Self::StrNum(_) => b"strnum",
             Self::Regex(_) => b"regexp",
             Self::Array(_) => b"array",
-            Self::Untyped => b"untyped",
+            Self::Untyped | Self::Keys(_) => b"untyped",
             Self::Unassigned => b"unassigned",
         };
         Self::Str(AwkStr::new(name))
@@ -777,7 +802,9 @@ impl Display for AwkValue<'_> {
             AwkValue::StrNum(s) => write!(f, "{}", String::from_utf8_lossy(&s.str)),
             AwkValue::Regex(s) => write!(f, "/{}/", String::from_utf8_lossy(s)),
             &AwkValue::Bool(AwkBool(b)) => write!(f, "{}", b as usize),
-            AwkValue::Array(_) | AwkValue::Untyped | AwkValue::Unassigned => Ok(()),
+            AwkValue::Array(_) | AwkValue::Untyped | AwkValue::Unassigned | AwkValue::Keys(_) => {
+                Ok(())
+            }
         }
     }
 }

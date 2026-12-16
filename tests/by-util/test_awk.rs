@@ -2415,6 +2415,97 @@ fn paragraph_mode_follows_rs_changes_from_the_next_record() {
 }
 
 #[test]
+fn for_in_visits_each_key_once() {
+    ucmd()
+        .arg(r#"BEGIN { a["x"] = 1; a[2] = 2; for (k in a) n++; print n }"#)
+        .succeeds()
+        .stdout_only("2\n");
+    ucmd()
+        .arg(r"BEGIN { a[1] = 5; a[2] = 6; for (k in a) s += a[k]; print s }")
+        .succeeds()
+        .stdout_only("11\n");
+}
+
+#[test]
+fn for_in_in_a_rule_visits_each_key_whatever_the_record() {
+    ucmd()
+        .arg(r"{ a[1]; a[2]; a[3]; for (k in a) n++; print n }")
+        .pipe_in("2\n")
+        .succeeds()
+        .stdout_only("3\n");
+}
+
+#[test]
+fn for_in_over_an_array_never_assigned_runs_zero_times() {
+    ucmd()
+        .arg(r#"BEGIN { for (k in a) print "never"; print length(a) }"#)
+        .succeeds()
+        .stdout_only("0\n");
+}
+
+#[test]
+fn for_in_key_is_a_string() {
+    ucmd()
+        .arg(r#"BEGIN { a["x"] = 1; for (k in a) print (k == "x"), (k == 1), typeof(k) }"#)
+        .succeeds()
+        .stdout_only("1 0 string\n");
+}
+
+#[test]
+fn for_in_walks_a_snapshot_of_the_keys() {
+    // Deleting or adding elements in the body does not change the keys visited.
+    ucmd()
+        .arg(r"BEGIN { a[1] = 1; a[2] = 2; for (k in a) { delete a[2]; n++ } print n }")
+        .succeeds()
+        .stdout_only("2\n");
+    ucmd()
+        .arg(r"BEGIN { a[1] = 1; for (k in a) { a[k + 1] = 1; n++ } print n, length(a) }")
+        .succeeds()
+        .stdout_only("1 2\n");
+}
+
+#[test]
+fn for_in_supports_break_and_continue() {
+    ucmd()
+        .arg(r"BEGIN { a[1]; a[2]; a[3]; for (k in a) { if (k == 2) continue; n++; break } print n }")
+        .succeeds()
+        .stdout_only("1\n");
+    ucmd()
+        .arg(r"BEGIN { for (i = 1; i <= 4; i++) a[i]; for (k in a) { if (k % 2) continue; s += k } print s }")
+        .succeeds()
+        .stdout_only("6\n");
+}
+
+#[test]
+fn nested_for_in_loops_over_the_same_array() {
+    ucmd()
+        .arg(r"BEGIN { a[1]; a[2]; for (k in a) for (j in a) n++; print n }")
+        .succeeds()
+        .stdout_only("4\n");
+}
+
+#[test]
+fn for_in_over_an_array_parameter_and_a_subscripted_array() {
+    ucmd()
+        .arg(r#"function f(arr, t) { for (k in arr) t = t k; return t } BEGIN { b[7]; print f(b, "x") }"#)
+        .succeeds()
+        .stdout_only("x7\n");
+    ucmd()
+        .arg(r#"BEGIN { a[1][2] = 3; for (k in a[1]) print "k=" k }"#)
+        .succeeds()
+        .stdout_only("k=2\n");
+}
+
+#[test]
+fn for_in_over_a_scalar_is_fatal() {
+    ucmd()
+        .arg("BEGIN { a = 1; for (k in a) print k }")
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains("scalar");
+}
+
+#[test]
 fn attached_field_separator_keeps_leading_equals() {
     // `-F=` is FS `=`, not an empty FS: clap used to drop the leading `=`.
     // Also when -F ends a cluster or follows other options.

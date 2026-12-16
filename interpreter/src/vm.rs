@@ -514,6 +514,21 @@ impl<'a> Interpreter<'a> {
                     // Forget typedness
                     self.get_array(Place::new(arg, ty), metadata, |arr| arr.array_remove(&key))?;
                 }
+                Instruction::ForInKeys { dest, arg, ty } => {
+                    let keys = self.get_array(Place::new(arg, ty), metadata, Value::array_keys)?;
+                    self.write_reg(dest, keys);
+                }
+                Instruction::ForInNext { cond, key, keys, idx } => {
+                    let i = self.read_reg(idx).to_num() as usize;
+                    match self.read_reg(keys).key_at(i) {
+                        Some(elem) => {
+                            self.write_reg(key, elem);
+                            self.write_reg(idx, Value::new_num((i + 1) as f64));
+                            self.write_reg(cond, Value::new_int(1));
+                        }
+                        None => self.write_reg(cond, Value::new_int(0)),
+                    }
+                }
                 Instruction::In { dest, lhs, rhs, tyr, tyl } => {
                     let key = self.get_val(rhs, tyr, metadata, Value::clone)?;
                     let key = key.to_bytes();
