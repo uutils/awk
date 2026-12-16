@@ -2441,3 +2441,19 @@ fn attached_field_separator_keeps_leading_equals() {
         .succeeds()
         .stdout_only("b:c\n");
 }
+
+// gawk writes the program and stops: it never runs it with --pretty-print.
+#[test]
+fn pretty_print_does_not_run_the_program() {
+    let ts = uutests::util::TestScenario::new("awk");
+    ts.fixtures.write("in.txt", "line\n");
+    ts.cmd(crate::TESTS_BINARY)
+        .args(&[
+            "--pretty-print=prog.out",
+            r#"BEGIN { print "ran" } { print "main" } END { print "end" }"#,
+            "in.txt",
+        ])
+        .succeeds()
+        .no_output();
+    assert!(ts.fixtures.read("prog.out").contains(r#"print "ran""#));
+}
