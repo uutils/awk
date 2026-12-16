@@ -19,6 +19,7 @@ mod tests;
 pub mod types;
 
 use std::{
+    collections::HashMap,
     mem::{self, MaybeUninit},
     ops::Range,
     vec::Vec as StdVec,
@@ -87,11 +88,16 @@ pub struct Interpreter<'a> {
     rs_leftover: StdVec<u8>,
     /// Cached regexp `Value` for multi-character `RS`; invalidated when `RS` changes.
     rs_regex_cache: Option<Value<'a>>,
+    /// Regexes compiled from strings used as patterns, by the string's bytes.
+    dynamic_regex_cache: HashMap<StdVec<u8>, Value<'a>>,
     consts: Consts<'a>,
     io: IoTable,
     mode: ExecMode,
     metadata: MetadataStore<AriadneSpan>,
 }
+
+/// Most dynamic regexes an interpreter keeps compiled at once.
+const DYNAMIC_REGEX_CACHE_LIMIT: usize = 256;
 
 /// An independent flow of execution. These are created by the VM's
 /// [`Interpreter::spawn`] and can coexist.
@@ -223,6 +229,7 @@ impl<'a> Interpreter<'a> {
             record: Record::new(),
             rs_leftover: StdVec::new(),
             rs_regex_cache: None,
+            dynamic_regex_cache: HashMap::new(),
             consts: code.consts,
             io: IoTable::new(),
             mode,
@@ -393,24 +400,12 @@ impl<'a> Interpreter<'a> {
                     self.write_reg(dest, val);
                 }
                 Instruction::Matches { dest, lhs, rhs, tyl, tyr } => {
-                    let mode = self.mode;
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| {
-                        lhs.matches_regex(rhs, mode)
-                    })?;
-                    let val =
-                        val.map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))?;
-
+                    let val = self.match_regex(lhs, tyl, rhs, tyr, metadata)?;
                     self.write_reg(dest, val);
                 }
                 Instruction::MatchesNot { dest, lhs, rhs, tyl, tyr } => {
-                    let mode = self.mode;
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| {
-                        lhs.matches_regex(rhs, mode).map(|m| !m)
-                    })?;
-                    let val =
-                        val.map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))?;
-
-                    self.write_reg(dest, val);
+                    let val = self.match_regex(lhs, tyl, rhs, tyr, metadata)?;
+                    self.write_reg(dest, !val);
                 }
                 Instruction::Add { dest, lhs, rhs, tyl, tyr } => {
                     let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs + rhs)?;
@@ -628,6 +623,44 @@ impl<'a> Interpreter<'a> {
             Some(x) => Ok(f(x)),
             None => Err(InterpreterError::ScalarUseOfArrary(self.get_span(metadata))),
         }
+    }
+
+    /// Matches the subject `lhs` against the pattern `rhs`. A pattern that is
+    /// not a regex value is compiled from its string, as a regex literal is.
+    fn match_regex(
+        &mut self,
+        lhs: Arg,
+        tyl: ArgTy,
+        rhs: Arg,
+        tyr: ArgTy,
+        metadata: &[MetaId],
+    ) -> Result<bool> {
+        let pattern = self.get_val(rhs, tyr, metadata, Value::clone)?;
+        let pattern = self.regex_for(pattern);
+        let mode = self.mode;
+        let matched = self.get_val(lhs, tyl, metadata, |subject| {
+            subject.matches_regex(&pattern, mode)
+        })?;
+        matched.map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))
+    }
+
+    /// The regex value for `pattern`. Regexes compiled from strings are cached
+    /// by their bytes, since a program often matches the same dynamic regex on
+    /// every record. The cache is emptied when it grows past its limit.
+    fn regex_for(&mut self, pattern: Value<'a>) -> Value<'a> {
+        if pattern.is_regex() {
+            return pattern;
+        }
+        let src = pattern.to_bytes().into_owned();
+        if let Some(regex) = self.dynamic_regex_cache.get(&src) {
+            return regex.clone();
+        }
+        if self.dynamic_regex_cache.len() >= DYNAMIC_REGEX_CACHE_LIMIT {
+            self.dynamic_regex_cache.clear();
+        }
+        let regex = Value::new_regex(src.as_slice().into());
+        self.dynamic_regex_cache.insert(src, regex.clone());
+        regex
     }
 
     /// Convenience wrapper to add errors from context metadata.
