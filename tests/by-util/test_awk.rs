@@ -180,6 +180,7 @@ fn assign_option_scalar_used_as_array_is_fatal() {
         ucmd()
             .args(&["-v", "a=1", program])
             .pipe_in("x\n")
+            .ignore_stdin_write_error()
             .fails_with_code(2)
             .stderr_contains("Attempted to use a scalar as an array value!")
             .stderr_does_not_contain("panicked")
