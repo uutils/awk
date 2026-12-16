@@ -12,6 +12,7 @@
 #![allow(clippy::inline_always)]
 
 pub mod io;
+mod printf;
 mod regex;
 mod symbols;
 #[cfg(test)]
@@ -29,6 +30,7 @@ use parser::{
     AriadneSpan, Command, FileCache, Identifier, MetaId, MetadataStore, Redirection, Span,
     StaticInterner, Variable,
 };
+pub use printf::FormatError;
 use rc_vec::RcVec;
 use smallvec::SmallVec;
 pub use symbols::SymbolTable;
@@ -87,6 +89,7 @@ pub struct Interpreter<'a> {
     rs_leftover: StdVec<u8>,
     /// Cached regexp `Value` for multi-character `RS`; invalidated when `RS` changes.
     rs_regex_cache: Option<Value<'a>>,
+    printf_buf: StdVec<u8>,
     consts: Consts<'a>,
     io: IoTable,
     mode: ExecMode,
@@ -223,6 +226,7 @@ impl<'a> Interpreter<'a> {
             record: Record::new(),
             rs_leftover: StdVec::new(),
             rs_regex_cache: None,
+            printf_buf: StdVec::new(),
             consts: code.consts,
             io: IoTable::new(),
             mode,
@@ -549,7 +553,7 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 Instruction::OutputCall { start, end, cmd, redir } => {
-                    if let Some(req) = self.print_req(start, end, cmd, redir) {
+                    if let Some(req) = self.print_req(start, end, cmd, redir, metadata)? {
                         self.ctx.pending = Some(Pending::Generic);
                         return Ok(Signal::Suspend(req));
                     }
@@ -775,7 +779,7 @@ impl<'a> Interpreter<'a> {
         self.ctx.reg_offset = prev_reg_offset;
     }
 
-    /// Formats a `print` straight into the stream's buffer and returns a write
+    /// Formats a `print` or `printf` straight into the stream's buffer and returns a write
     /// request only when the stream's flush policy says the bytes are due.
     fn print_req(
         &mut self,
@@ -783,32 +787,50 @@ impl<'a> Interpreter<'a> {
         end: Reg,
         fun: Command,
         redir: Option<Redirection>,
-    ) -> Option<IoRequest> {
-        let Command::Print = fun else { todo!() };
+        metadata: &[MetaId],
+    ) -> Result<Option<IoRequest>> {
         let None = redir else { todo!() };
         let offset = self.ctx.reg_offset;
         let range = self.ctx.registers.get_range(start..end, offset);
 
-        let stream = self.io.get_mut(StreamId::STDOUT);
-        let flush = stream.fill_with(|buf| {
-            if range.is_empty() {
-                buf.extend_from_slice(self.record.raw());
-            } else {
-                let mut ofs = SmallVec::<[u8; 16]>::new_const();
-                self.symbols.ofs.write_string(&mut ofs);
+        let flush = match fun {
+            Command::Print => self.io.get_mut(StreamId::STDOUT).fill_with(|buf| {
+                if range.is_empty() {
+                    buf.extend_from_slice(self.record.raw());
+                } else {
+                    let mut ofs = SmallVec::<[u8; 16]>::new_const();
+                    self.symbols.ofs.write_string(&mut ofs);
 
-                let mut range = range.iter();
-                if let Some(reg) = range.next() {
-                    reg.write_string(buf);
+                    let mut range = range.iter();
+                    if let Some(reg) = range.next() {
+                        reg.write_string(buf);
+                    }
+                    for reg in range {
+                        buf.extend_from_slice(&ofs);
+                        reg.write_string(buf);
+                    }
                 }
-                for reg in range {
-                    buf.extend_from_slice(&ofs);
-                    reg.write_string(buf);
+                self.symbols.ors.write_string(buf);
+            }),
+            Command::Printf => {
+                // Format into a scratch buffer first: a fatal error must leave stdout untouched.
+                self.printf_buf.clear();
+                let res = match range.split_first() {
+                    Some((fmt, args)) => {
+                        printf::format(&fmt.to_bytes(), args, &mut self.printf_buf)
+                    }
+                    None => Err(FormatError::NoFormat),
+                };
+                if let Err(err) = res {
+                    return Err(InterpreterError::Printf(self.get_span(metadata), err));
                 }
+                let text = &self.printf_buf;
+                self.io
+                    .get_mut(StreamId::STDOUT)
+                    .fill_with(|buf| buf.extend_from_slice(text))
             }
-            self.symbols.ors.write_string(buf);
-        });
-        flush.map(|buf| IoRequest::Write { id: StreamId::STDOUT, buf })
+        };
+        Ok(flush.map(|buf| IoRequest::Write { id: StreamId::STDOUT, buf }))
     }
 
     /// Join index register values with `SUBSEP` into an array key (gawk-compatible).
