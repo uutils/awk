@@ -84,6 +84,12 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 unused_qualifications = "warn"
 
 [workspace.lints.clippy]
+# Rules adopted from the Google Rust style guide:
+# https://google.github.io/styleguide/rustguide.html
+undocumented_unsafe_blocks = "warn" # every unsafe block needs a `// SAFETY:` comment
+string_add = "warn"                 # build strings with format!/write!, not `+`
+redundant_clone = "warn"            # borrow instead of cloning
+
 # Groups
 all = { level = "warn", priority = -1 }
 cargo = { level = "warn", priority = -1 }
@@ -134,6 +140,5 @@ return_self_not_must_use = "allow"
 should_panic_without_expect = "allow"
 struct_excessive_bools = "allow"
 too_many_lines = "allow"
-undocumented_unsafe_blocks = "allow"
 unnested_or_patterns = "allow"
 unused_self = "allow"
