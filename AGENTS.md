@@ -179,4 +179,3 @@ use is a violation of the policy. The disclosure must describe the extent and
 purpose of LLM involvement, including if the LLM originated an idea or helped
 implement or review it. The agent must not draft or rewrite the disclosure; the
 user must author it. Do NOT add `Co-Authored-By` trailers to commits.
-
