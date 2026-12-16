@@ -270,6 +270,7 @@ impl Instruction {
         /// cop-out for the lack of a freeze intrinsic, whose RFC is on the works.
         #[inline(always)]
         fn freeze<T>(mut val: MaybeUninit<T>) -> MaybeUninit<T> {
+            // SAFETY: asm is only a comment (emits nothing); `&raw mut val` is a live local.
             unsafe {
                 std::arch::asm!(
                     "/* freeze {0} */",
@@ -377,11 +378,20 @@ impl fmt::Debug for Instruction {
 impl Display for Instruction {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         let op = self.display_name();
+        // Every `Arg` is built next to its tag by the `TypedArg`/`TypedPlace`
+        // constructors in `lower::utils`, which write exactly the field that
+        // matches the `ArgTy`/`PlaceTy` it is paired with, and instructions
+        // store the pair unchanged. So `ty` names the field that was written.
         let fmt_arg = |f: &mut Formatter, arg: &Arg, ty: &ArgTy, sep| match ty {
+            // SAFETY: tag is `Reg`, so `reg` is the initialized field.
             ArgTy::Reg => write!(f, "{sep}{}", unsafe { arg.reg }),
+            // SAFETY: tag is `Imm`, so `imm` is the initialized field.
             ArgTy::Imm => write!(f, "{sep}{ty}({})", unsafe { arg.imm }),
+            // SAFETY: tag is `Cnt`, so `cnt` is the initialized field.
             ArgTy::Cnt => write!(f, "{sep}{ty}({})", unsafe { arg.cnt }),
+            // SAFETY: tag is `UserVal`, so `usr` is the initialized field.
             ArgTy::UserVal => write!(f, "{sep}{ty}({})", unsafe { arg.usr }),
+            // SAFETY: tag is `BtInVal`, so `sys` holds a valid `BuiltInVar` discriminant.
             ArgTy::BtInVal => write!(f, "{sep}{ty}({})", unsafe { arg.sys }),
         };
         match self {

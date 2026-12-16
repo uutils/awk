@@ -849,6 +849,7 @@ impl<'a> CodeGen<'a> {
 
                 match ty_place {
                     PlaceTy::Reg => {
+                        // SAFETY: `TypedPlace::new_user` pairs `PlaceTy::Reg` only with `reg`.
                         let var_reg = unsafe { var.reg };
                         self.emit(Instruction::CopyP { dest: var_reg, arg, ty });
                         if var_reg != dest {

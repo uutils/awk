@@ -958,6 +958,7 @@ impl Arg {
 
         // SAFETY: called `Arg::prepare` beforehand with the right args.
         let lhs = unsafe { lhs.read_already_prepared(tyl, intrp, &stack_space_lhs) };
+        // SAFETY: `rhs.prepare` ran above with the same `tyr`, `intrp` and `stack_space_rhs`.
         let rhs = unsafe { rhs.read_already_prepared(tyr, intrp, &stack_space_rhs) };
 
         Some(f(lhs, rhs))
@@ -971,14 +972,23 @@ impl Arg {
         intrp: &'v mut Interpreter<'a>,
         stack_space: &'v mut MaybeUninit<Value<'a>>,
     ) -> &'v Value<'a> {
+        // `self` and `ty` are an (arg, tag) pair taken from one instruction;
+        // the lowering (`TypedArg`/`TypedPlace`) only ever writes the union
+        // field that matches the tag, so each arm reads the field its tag names.
         match ty {
+            // SAFETY: tag is `Reg`, so `reg` is the initialized field.
             ArgTy::Reg => intrp.read_reg(unsafe { self.reg }),
+            // SAFETY: tag is `Imm`, so `imm` is the initialized field.
             ArgTy::Imm => stack_space.write(Value::new_int(unsafe { self.imm })),
+            // SAFETY: tag is `Cnt`, so `cnt` is the initialized field.
             ArgTy::Cnt => &intrp.consts.0[unsafe { self.cnt.0 } as usize],
+            // SAFETY: tag is `UserVal`, so `usr` is the initialized field.
             ArgTy::UserVal => intrp.symbols.user(unsafe { self.usr }),
+            // SAFETY: tag is `BtInVal`, so `sys` holds a valid `BuiltInVar`.
             ArgTy::BtInVal if unsafe { self.sys } == BuiltInVar::Nf => {
                 stack_space.write(intrp.sync_nf_read())
             }
+            // SAFETY: tag is `BtInVal`, so `sys` holds a valid `BuiltInVar`.
             ArgTy::BtInVal => intrp.symbols.get_btin(unsafe { self.sys }),
         }
     }
@@ -995,17 +1005,24 @@ impl Arg {
         intrp: &mut Interpreter<'a>,
         stack_space: &mut MaybeUninit<Value<'a>>,
     ) -> Option<()> {
+        // Same (arg, tag) invariant as in `get_pure`: each arm reads the union
+        // field named by `ty`.
         match ty {
+            // SAFETY: tag is `Reg`, so `reg` is the initialized field.
             ArgTy::Reg => intrp.read_reg_mut(unsafe { self.reg }),
             ArgTy::Imm => {
+                // SAFETY: tag is `Imm`, so `imm` is the initialized field.
                 stack_space.write(Value::new_int(unsafe { self.imm }));
                 return Some(());
             }
             ArgTy::Cnt => return Some(()),
+            // SAFETY: tag is `UserVal`, so `usr` is the initialized field.
             ArgTy::UserVal => intrp.symbols.user_mut(unsafe { self.usr }),
+            // SAFETY: tag is `BtInVal`, so `sys` holds a valid `BuiltInVar`.
             ArgTy::BtInVal if unsafe { self.sys } == BuiltInVar::Nf => {
                 stack_space.write(intrp.sync_nf_read())
             }
+            // SAFETY: tag is `BtInVal`, so `sys` holds a valid `BuiltInVar`.
             ArgTy::BtInVal => intrp.symbols.get_btin_mut(unsafe { self.sys }),
         }
         .scalar_context()
@@ -1023,14 +1040,21 @@ impl Arg {
         intrp: &'v Interpreter<'a>,
         stack_space: &'v MaybeUninit<Value<'a>>,
     ) -> &'v Value<'a> {
+        // Union reads rely on the same (arg, tag) invariant as `get_pure`.
         match ty {
+            // SAFETY: tag is `Reg`, so `reg` is the initialized field.
             ArgTy::Reg => intrp.read_reg(unsafe { self.reg }),
+            // SAFETY: the caller's `prepare` with this `ty` wrote `stack_space`.
             ArgTy::Imm => unsafe { stack_space.assume_init_ref() },
+            // SAFETY: tag is `Cnt`, so `cnt` is the initialized field.
             ArgTy::Cnt => &intrp.consts.0[unsafe { self.cnt.0 } as usize],
+            // SAFETY: tag is `UserVal`, so `usr` is the initialized field.
             ArgTy::UserVal => intrp.symbols.user(unsafe { self.usr }),
+            // SAFETY: tag is `BtInVal`; for `NF`, the caller's `prepare` wrote `stack_space`.
             ArgTy::BtInVal if unsafe { self.sys } == BuiltInVar::Nf => unsafe {
                 stack_space.assume_init_ref()
             },
+            // SAFETY: tag is `BtInVal`, so `sys` holds a valid `BuiltInVar`.
             ArgTy::BtInVal => intrp.symbols.get_btin(unsafe { self.sys }),
         }
     }
@@ -1044,10 +1068,16 @@ impl Place {
 
     /// Forces array typeck and returns the resolved place.
     fn array<'v, 'a>(self, intrp: &'v mut Interpreter<'a>) -> Option<&'v mut Value<'a>> {
+        // `Place` is built from an instruction's (arg, `PlaceTy`) pair, and the
+        // lowering only writes the union field matching that tag.
         match self.ty {
+            // SAFETY: tag is `Reg`, so `arg.reg` is the initialized field.
             PlaceTy::Reg => intrp.read_reg_mut(unsafe { self.arg.reg }),
+            // SAFETY: tag is `UserVal`, so `arg.usr` is the initialized field.
             PlaceTy::UserVal => intrp.symbols.user_mut(unsafe { self.arg.usr }),
+            // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
             PlaceTy::BtInVal if unsafe { self.arg.sys }.is_always_scalar() => return None,
+            // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
             PlaceTy::BtInVal => intrp.symbols.get_btin_mut(unsafe { self.arg.sys }),
         }
         .array_context()
@@ -1060,12 +1090,15 @@ impl Place {
         val: Value<'a>,
         span: AriadneSpan,
     ) -> Result<()> {
+        // Same (arg, `PlaceTy`) invariant as in `Place::array`.
         match self.ty {
             PlaceTy::Reg => {
+                // SAFETY: tag is `Reg`, so `arg.reg` is the initialized field.
                 *intrp.read_reg_mut(unsafe { self.arg.reg }) = val;
                 Ok(())
             }
             PlaceTy::UserVal => {
+                // SAFETY: tag is `UserVal`, so `arg.usr` is the initialized field.
                 let var = intrp.symbols.user_mut(unsafe { self.arg.usr });
                 if var.is_array() {
                     return Err(InterpreterError::ScalarUseOfArrary(span));
@@ -1073,6 +1106,7 @@ impl Place {
                 *var = val;
                 Ok(())
             }
+            // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
             PlaceTy::BtInVal => intrp.sync_btin_write(unsafe { self.arg.sys }, val, span),
         }
     }

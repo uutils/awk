@@ -232,10 +232,12 @@ fn stdout() -> ManuallyDrop<File> {
     cfg_select! {
         windows => {
             use std::os::windows::io::{AsRawHandle, FromRawHandle};
+            // SAFETY: stdout handle stays open; ManuallyDrop never closes it (assumes it is valid).
             ManuallyDrop::new(unsafe { File::from_raw_handle(io::stdout().as_raw_handle()) })
         }
         _ => {
             use std::os::fd::{AsRawFd, FromRawFd};
+            // SAFETY: fd 1 stays open; ManuallyDrop never closes it (assumes it was open at start).
             ManuallyDrop::new(unsafe { File::from_raw_fd(io::stdout().as_raw_fd()) })
         }
     }

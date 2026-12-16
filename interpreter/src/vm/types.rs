@@ -365,6 +365,7 @@ impl<'a> Value<'a> {
     }
 
     fn from_ref_mut<'r>(mut val: &'r mut AwkValue<'a>) -> &'r mut Self {
+        // SAFETY: relies on `Value` having the same layout as `AwkValue`.
         unsafe { &mut **(&raw mut val).cast::<&'r mut Self>() }
     }
 }

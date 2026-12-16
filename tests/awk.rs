@@ -11,6 +11,7 @@ pub const TESTS_BINARY: &str = env!("CARGO_BIN_EXE_awk");
 
 #[ctor::ctor(unsafe)]
 fn init() {
+    // SAFETY: runs before `main`, before the test harness starts threads; no concurrent env use.
     unsafe {
         env::set_var("UUTESTS_BINARY_PATH", TESTS_BINARY);
         env::remove_var("UUTESTS_UTIL_NAME");

@@ -178,7 +178,7 @@ fn gen_arithmetic_expr() -> impl Strategy<Value = GenExpr> {
                 .prop_map(|(op, a, b)| GenExpr::Binary(op, Box::new(a), Box::new(b))),
             1 => (gen_place(), inner.clone())
                 .prop_map(|(place, rhs)| GenExpr::Assign(place, Box::new(rhs))),
-            1 => (0u8..4, inner.clone())
+            1 => (0u8..4, inner)
                 .prop_map(|(var, idx)| GenExpr::Index(var, Box::new(idx))),
         ]
     })
