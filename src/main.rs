@@ -73,8 +73,10 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
         };
         ast.diagnostics.flush()?;
 
+        // gawk only prints the program with --pretty-print; it does not run it.
         if let Some(file) = args.pretty_print {
             fs::write(file, format!("{ast}"))?;
+            return Ok(());
         }
 
         let mut cg = CodeGen::new(&rt_arena);
