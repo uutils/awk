@@ -36,6 +36,7 @@ const fn likely(b: bool) -> bool {
 /// we aren't relying on implementation details across the codebase, so
 /// changing the type representation details does not have much fallout.
 #[derive(Clone, Debug, Display, PartialEq, PartialOrd)]
+#[repr(transparent)]
 pub struct Value<'a>(AwkValue<'a>);
 
 #[derive(Clone, Debug)]
