@@ -16,6 +16,7 @@ pub use ir::{
 };
 use minrx::RegexError;
 use parser::{AriadneSpan, Diagnostic, DiagnosticStore, Span};
+use vm::FormatError;
 pub use vm::{CodeRange, CtrlSig, ExecMode, Interpreter, Signal, Task, io};
 
 /// Compile-time name-space errors found while lowering (not parse syntax).
@@ -92,6 +93,8 @@ pub enum InterpreterError {
     #[error("Attempted to use negative value `{1}` in a bitwise operation!")]
     NegativeBitwiseOperand(AriadneSpan, String),
     #[error("{1}")]
+    Printf(AriadneSpan, FormatError),
+    #[error("{1}")]
     Regex(AriadneSpan, RegexError),
     /// The driver failed to perform an I/O request (e.g. a write error).
     #[error("I/O error: {1}")]
@@ -102,6 +105,7 @@ impl InterpreterError {
     pub fn emit_diagnostic(&self, store: &mut DiagnosticStore) {
         match self {
             Self::Regex(span, _)
+            | Self::Printf(span, _)
             | Self::Io(span, _)
             | Self::ArrayUseOfScalar(span)
             | Self::ScalarUseOfArrary(span)
@@ -127,6 +131,7 @@ impl Diagnostic for InterpreterError {
     fn span(&self) -> Option<Span> {
         match self {
             &Self::Regex(AriadneSpan(_, span), _)
+            | &Self::Printf(AriadneSpan(_, span), _)
             | &Self::Io(AriadneSpan(_, span), _)
             | &Self::ArrayUseOfScalar(AriadneSpan(_, span))
             | &Self::ScalarUseOfArrary(AriadneSpan(_, span))

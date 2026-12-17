@@ -31,6 +31,110 @@ fn bare_exit_in_end_keeps_status() {
 }
 
 #[test]
+fn printf_formats_its_arguments() {
+    // Expected output as gawk prints it for the same program.
+    ucmd()
+        .arg(r#"BEGIN { printf "%5.2f|%-4d|%x|%c|%s|%%\n", 3.14159, 7, 255, 65, "ok" }"#)
+        .succeeds()
+        .stdout_only(" 3.14|7   |ff|A|ok|%\n");
+    ucmd()
+        .arg(r#"BEGIN { printf("%d-%*d|%.2e\n", 1, 3, 2, 12345) }"#)
+        .succeeds()
+        .stdout_only("1-  2|1.23e+04\n");
+    ucmd()
+        .arg(r#"BEGIN { printf "%d %x %o %g\n", -1, -1, -8, 0.0001 }"#)
+        .succeeds()
+        .stdout_only("-1 ffffffffffffffff 1777777777777777777770 0.0001\n");
+}
+
+#[test]
+fn printf_without_newline_and_with_extra_arguments() {
+    ucmd()
+        .arg(r#"BEGIN { printf "no newline"; printf "abc\n", 1, 2 }"#)
+        .succeeds()
+        .stdout_only("no newlineabc\n");
+}
+
+#[test]
+fn printf_shares_stdout_with_print() {
+    ucmd()
+        .arg(r#"BEGIN { print "a"; printf "%s", "b"; print "c" }"#)
+        .succeeds()
+        .stdout_only("a\nbc\n");
+}
+
+#[test]
+fn printf_missing_argument_is_fatal_after_earlier_output() {
+    // gawk exits 2; the earlier print is kept and the failing printf writes nothing.
+    ucmd()
+        .arg(r#"BEGIN { print "before"; printf "%s %s\n", "a" }"#)
+        .fails_with_code(2)
+        .stdout_is("before\n")
+        .stderr_contains("Not enough arguments");
+}
+
+#[test]
+fn printf_huge_precision_is_written_out_not_a_panic() {
+    // 1 with 70000 fractional zeros: 1, the point and 70000 digits, then a newline.
+    ucmd()
+        .arg(r#"BEGIN { printf "%.70000f\n", 1 }"#)
+        .succeeds()
+        .stdout_str_check(|s| s.len() == 70_003 && s.starts_with("1.0"));
+    ucmd()
+        .arg(r#"BEGIN { printf "%.70000d|", 1 }"#)
+        .succeeds()
+        .stdout_str_check(|s| s.len() == 70_001 && s.ends_with("1|"));
+}
+
+#[test]
+fn printf_width_above_the_limit_is_fatal() {
+    ucmd()
+        .arg(r#"BEGIN { printf "%999999999999d|\n", 1 }"#)
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains("larger than");
+}
+
+#[test]
+fn printf_counts_width_and_precision_in_characters() {
+    // gawk in a UTF-8 locale: `é` is one character, and truncation keeps it whole.
+    ucmd()
+        .arg(r#"BEGIN { printf "%.1s|%3s|%3c|\n", "éa", "é", "é" }"#)
+        .succeeds()
+        .stdout_only("é|  é|  é|\n");
+}
+
+#[test]
+fn printf_positional_arguments_and_mixing() {
+    ucmd()
+        .arg(r#"BEGIN { printf "%2$s%1$s|%1$s\n", "a", "b" }"#)
+        .succeeds()
+        .stdout_only("ba|a\n");
+    ucmd()
+        .arg(r#"BEGIN { printf "%s %1$s\n", "a" }"#)
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains("mix");
+}
+
+#[test]
+fn printf_negative_nan_and_alternate_g() {
+    ucmd()
+        .arg(r#"BEGIN { printf "%f|%#.3g|%#g\n", "-nan", 123, 100000 }"#)
+        .succeeds()
+        .stdout_only("-nan|123.|100000.\n");
+}
+
+#[test]
+fn printf_without_a_format_is_fatal() {
+    ucmd()
+        .arg("BEGIN { printf }")
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains("format string");
+}
+
+#[test]
 fn regex_literal_escaped_pipe_and_backslash_are_literal() {
     ucmd()
         .arg(r#"/a\|b/ { print "pipe" } /a\\b/ { print "bs" }"#)
@@ -2440,4 +2544,52 @@ fn attached_field_separator_keeps_leading_equals() {
         .pipe_in("a=b:c\n")
         .succeeds()
         .stdout_only("b:c\n");
+}
+
+#[test]
+fn printf_invalid_utf8_counts_one_character_per_byte() {
+    // gawk 5.4.2 in C.UTF-8: before any valid character, each invalid byte is one character.
+    ucmd()
+        .arg(r#"BEGIN { printf "[%.0s][%.1s][%3s]\n", "\200", "\2435", "\200" }"#)
+        .succeeds()
+        .stdout_is_bytes(b"[][\xa3][  \x80]\n");
+}
+
+#[test]
+fn printf_character_of_an_invalid_lead_is_one_byte() {
+    // gawk 5.4.2 prints only the invalid lead byte, not the bytes after it.
+    ucmd()
+        .arg(r#"BEGIN { printf "%c|%c|", "\xe9ab", "\xffabc" }"#)
+        .succeeds()
+        .stdout_is_bytes(b"\xe9|\xff|");
+}
+
+#[test]
+fn printf_infinity_and_nan_case_follows_the_conversion() {
+    // gawk 5.4.2: upper-case conversions print INF and NAN; the others print inf and nan.
+    // The NaNs come from strings: the sign of log(-1) depends on the C library.
+    ucmd()
+        .arg(
+            r#"BEGIN { printf "%X|%x|%G|%d|%G|%d\n", -log(0), -log(0), "+nan", "+nan", "-nan", "-nan" }"#,
+        )
+        .succeeds()
+        .stdout_only("+INF|+inf|+NAN|+nan|-NAN|-nan\n");
+}
+
+#[test]
+fn printf_plain_star_cannot_mix_with_positional_conversions() {
+    ucmd()
+        .arg(r#"BEGIN { printf "%1$s %*d\n", "a", 3 }"#)
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains("mix");
+}
+
+#[test]
+fn printf_huge_position_is_a_missing_argument() {
+    ucmd()
+        .arg(r#"BEGIN { printf "%99999999999999999999$s|\n", "a" }"#)
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains("Not enough arguments");
 }
