@@ -8,18 +8,19 @@
 use std::{
     convert::Infallible,
     ffi::{OsStr, OsString},
+    mem::replace,
     path::PathBuf,
 };
 
 use clap::{
-    ArgAction, ArgMatches, Error, FromArgMatches, Parser, ValueEnum,
+    ArgAction, ArgMatches, CommandFactory, Error, FromArgMatches, Parser, ValueEnum,
     builder::{TypedValueParser, ValueParserFactory},
     error::ErrorKind,
     value_parser,
 };
-use lexer::{BlobId, IdentId, StaticInterner, Token};
+use lexer::{BlobId, StaticInterner, Token};
 use memchr::memchr;
-use parser::ProgramSource;
+use parser::{Identifier, ProgramSource, Variable};
 
 #[derive(Parser, Debug)]
 #[clap(version, name = "uutils AWK")]
@@ -102,12 +103,31 @@ pub struct Args {
 impl Args {
     /// Parses the command line like `try_parse_from`, then settles the operands:
     /// with -f or --source the first operand is an input, and no inputs means stdin.
+    /// `-F sepstring` becomes the assignment `FS=sepstring` among the `-v` ones,
+    /// in command-line order, so the later of `-F` and `-v FS=` wins.
     pub fn try_parse_args<I, T>(itr: I) -> Result<Self, Error>
     where
         I: IntoIterator<Item = T>,
         T: Into<OsString> + Clone,
     {
-        let mut args = Self::try_parse_from(itr)?;
+        let mut cmd = Self::command();
+        cmd.build();
+        let matches = cmd.try_get_matches_from_mut(split_attached_equals(
+            &cmd,
+            itr.into_iter().map(Into::into),
+        ))?;
+        let mut args = Self::from_arg_matches(&matches)?;
+        if let Some(fs) = args.field_separator.take()
+            && let Some(fs_index) = matches.index_of("field_separator")
+        {
+            let earlier = matches
+                .indices_of("assign")
+                .into_iter()
+                .flatten()
+                .take_while(|&index| index < fs_index)
+                .count();
+            args.assign.insert(earlier, KeyValue::field_separator(&fs));
+        }
         if !args.program.0.is_empty()
             && let Some(operand) = args.code.take()
         {
@@ -119,6 +139,91 @@ impl Args {
         }
         Ok(args)
     }
+}
+
+/// Moves an attached short option value that starts with `=` into an
+/// argument of its own: `-F=` becomes `-F` `=`, and `-cF==` becomes `-cF`
+/// `==`. clap drops one leading `=` from an attached value, so `-F=` would
+/// give an empty FS, but awk keeps it. A separate value is read verbatim.
+///
+/// Only the arguments clap parses as options are rewritten. An option's value
+/// in the next argument, as in `-d vars.out`, is left alone, and so is
+/// everything from `--` or the first operand on: in `awk '{}' -F=`, `-F=` is
+/// an input file.
+fn split_attached_equals(
+    cmd: &clap::Command,
+    argv: impl IntoIterator<Item = OsString>,
+) -> Vec<OsString> {
+    let mut argv = argv.into_iter();
+    let mut out: Vec<OsString> = argv.next().into_iter().collect();
+    // Whether the previous option waits for its value in the next argument.
+    let mut value_next = false;
+    while let Some(arg) = argv.next() {
+        let bytes = arg.as_encoded_bytes();
+        // Like clap, an option takes the next argument as its value unless
+        // that argument looks like an option itself.
+        if replace(&mut value_next, false) && (bytes == b"-" || !bytes.starts_with(b"-")) {
+            out.push(arg);
+            continue;
+        }
+        if bytes == b"-" || bytes == b"--" || !bytes.starts_with(b"-") {
+            out.push(arg);
+            out.extend(argv);
+            break;
+        }
+        if let Some(long) = bytes.strip_prefix(b"--") {
+            value_next = !long.contains(&b'=')
+                && cmd.get_arguments().any(|opt| {
+                    opt.get_long().is_some_and(|name| name.as_bytes() == long)
+                        && opt.get_action().takes_values()
+                });
+            out.push(arg);
+            continue;
+        }
+        let (split, next) = split_short_cluster(cmd, bytes);
+        value_next = next;
+        match split {
+            Some(at) => {
+                let (flags, value) = bytes.split_at(at);
+                // SAFETY: both halves of an encoded string split just before an
+                // ASCII `=` are valid encoded strings.
+                let (flags, value) = unsafe {
+                    (
+                        OsStr::from_encoded_bytes_unchecked(flags).to_owned(),
+                        OsStr::from_encoded_bytes_unchecked(value).to_owned(),
+                    )
+                };
+                out.extend([flags, value]);
+            }
+            None => out.push(arg),
+        }
+    }
+    out
+}
+
+/// Reads a cluster of short options such as `-cF=`. Returns where its value
+/// starts if a value-taking option has an attached value that starts with
+/// `=`, and whether the cluster ends with an option that takes its value
+/// from the next argument.
+fn split_short_cluster(cmd: &clap::Command, cluster: &[u8]) -> (Option<usize>, bool) {
+    for (at, &flag) in cluster.iter().enumerate().skip(1) {
+        let Some(opt) = cmd
+            .get_arguments()
+            .find(|opt| opt.get_short() == Some(char::from(flag)))
+        else {
+            // Not an option clap knows, which it rejects.
+            return (None, false);
+        };
+        if !opt.get_action().takes_values() {
+            continue;
+        }
+        return match cluster.get(at + 1) {
+            None => (None, true),
+            Some(b'=') => (Some(at + 1), false),
+            Some(_) => (None, false),
+        };
+    }
+    (None, false)
 }
 
 /// The `-f` files and `--source` texts in command-line order, as gawk reads them.
@@ -223,11 +328,12 @@ fn parse_debug_mode(s: &str) -> Result<DebugMode, Infallible> {
     }
 }
 
+/// A `name=value` assignment from `-v` or an operand. `value` is the raw
+/// text; escape sequences in it are decoded when it is assigned.
 #[derive(Clone, Debug)]
 pub struct KeyValue {
-    namespace: IdentId,
-    ident: IdentId,
-    value: BlobId,
+    pub var: Variable,
+    pub value: BlobId,
 }
 
 impl KeyValue {
@@ -243,26 +349,35 @@ impl KeyValue {
         // SAFETY: `=` is a valid char boundary; encoded bytes are also valid.
         let value = StaticInterner::intern(&value[1..]);
         let mut lex = Token::lex(key, false, false);
-        let Some(Ok(Token::Identifier(literal))) = lex.next() else {
-            return err("Invalid identifier");
-        };
-
-        let kv = match lex.next() {
-            None => Self {
-                namespace: StaticInterner::awk_ident(),
-                ident: literal,
-                value,
+        let var = match lex.next() {
+            Some(Ok(Token::Identifier(literal))) => match lex.next() {
+                None => {
+                    Variable::User(Identifier { namespace: StaticInterner::awk_ident(), literal })
+                }
+                Some(Ok(Token::PathSpec))
+                    if let Some(Ok(Token::Identifier(ident))) = lex.next() =>
+                {
+                    Variable::User(Identifier { namespace: literal, literal: ident })
+                }
+                _ => return err("Invalid identifier"),
             },
-            Some(Ok(Token::PathSpec)) if let Some(Ok(Token::Identifier(ident))) = lex.next() => {
-                Self { namespace: literal, ident, value }
-            }
+            // Built-in variables such as `FS` are tokens of their own.
+            Some(Ok(token)) if let Some(var) = Variable::built_in(&token) => var,
             _ => return err("Invalid identifier"),
         };
 
         let None = lex.next() else {
             return err("Expected `key=value`");
         };
-        Ok(kv)
+        Ok(Self { var, value })
+    }
+
+    /// The assignment `-F sepstring` stands for: `FS=sepstring`.
+    fn field_separator(value: &OsStr) -> Self {
+        Self {
+            var: Variable::Fs,
+            value: StaticInterner::intern(value.as_encoded_bytes()),
+        }
     }
 }
 
@@ -311,5 +426,134 @@ impl ValueParserFactory for KeyValue {
 
     fn value_parser() -> Self::Parser {
         KeyValueFactory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    /// The raw `-F` value, which is the last `FS` assignment (`-F` is one).
+    fn field_separator(argv: &[&str]) -> Option<OsString> {
+        let parsed = Args::try_parse_args(argv).unwrap();
+        parsed
+            .assign
+            .iter()
+            .rev()
+            .find(|kv| matches!(kv.var, Variable::Fs))
+            .map(|kv| {
+                let bytes = StaticInterner::resolve(kv.value, <[u8]>::to_vec);
+                OsString::from(String::from_utf8(bytes).expect("test values are UTF-8"))
+            })
+    }
+
+    #[test]
+    fn attached_field_separator_keeps_leading_equals() {
+        // Expected values are what gawk and onetrue use for each `-F` spelling.
+        for (argv, expected) in [
+            (&["awk", "-F=", "{}"][..], "="),
+            (&["awk", "-F==", "{}"], "=="),
+            (&["awk", "-F=:", "{}"], "=:"),
+            (&["awk", "-c", "-F=", "{}"], "="),
+            (&["awk", "-cF=", "{}"], "="),
+            (&["awk", "-cb", "-F=", "{}"], "="),
+            (&["awk", "-cbF==", "{}"], "=="),
+            (&["awk", "-vx=1", "-F=", "{}"], "="),
+            (&["awk", "-v", "x=1", "-F=", "{}"], "="),
+            (&["awk", "-f", "prog.awk", "-F="], "="),
+            (&["awk", "-F,", "{}"], ","),
+            (&["awk", "-F:", "{}"], ":"),
+        ] {
+            assert_eq!(
+                field_separator(argv).as_deref(),
+                Some(OsStr::new(expected)),
+                "{argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn attached_field_separator_after_an_optional_value() {
+        // -d, -L and the like take a value only if it is attached or the next
+        // argument does not look like an option, so `-F=` is still -F.
+        for argv in [
+            &["awk", "-d", "-F=", "{}"][..],
+            &["awk", "-dvars.out", "-F=", "{}"],
+            &["awk", "-d", "vars.out", "-F=", "{}"],
+            &["awk", "-Lfatal", "-F=", "{}"],
+            &["awk", "--lint", "-F=", "{}"],
+            &["awk", "--lint=fatal", "-F=", "{}"],
+        ] {
+            assert_eq!(
+                field_separator(argv).as_deref(),
+                Some(OsStr::new("=")),
+                "{argv:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn attached_value_of_other_options_keeps_leading_equals() {
+        // clap dropped the `=` of any attached value, so `-f=p` read `p`.
+        let args = Args::try_parse_args(["awk", "-f=p"]).unwrap();
+        assert!(
+            matches!(&args.program.0[..], [ProgramSource::File(path)] if path == Path::new("=p")),
+            "{:?}",
+            args.program
+        );
+        // `=x=1` is not an assignment, where clap made `-v=x=1` mean `x=1`.
+        assert!(Args::try_parse_args(["awk", "-v=x=1", "{}"]).is_err());
+    }
+
+    #[test]
+    fn separate_field_separator_is_unchanged() {
+        assert_eq!(
+            field_separator(&["awk", "-F", "=", "{}"]).as_deref(),
+            Some(OsStr::new("=")),
+        );
+        assert_eq!(
+            field_separator(&["awk", "-F", "==", "{}"]).as_deref(),
+            Some(OsStr::new("==")),
+        );
+        assert_eq!(
+            field_separator(&["awk", "-F", "", "{}"]).as_deref(),
+            Some(OsStr::new("")),
+        );
+    }
+
+    #[test]
+    fn single_t_is_not_tab() {
+        // gawk and this crate take `-Ft` as the literal `t`; onetrue takes it as a tab.
+        assert_eq!(
+            field_separator(&["awk", "-Ft", "{}"]).as_deref(),
+            Some(OsStr::new("t")),
+        );
+    }
+
+    #[test]
+    fn operands_after_the_program_are_not_options() {
+        let args = Args::try_parse_args(["awk", "{}", "-F=", "-F:"]).unwrap();
+        assert!(args.assign.iter().all(|kv| !matches!(kv.var, Variable::Fs)));
+        let files: Vec<&Path> = args
+            .read_queue
+            .iter()
+            .filter_map(|item| match item {
+                ArgQueueItem::File(path) => Some(path.as_path()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(files, [Path::new("-F="), Path::new("-F:")]);
+    }
+
+    #[test]
+    fn arguments_after_double_dash_are_not_options() {
+        assert_eq!(
+            field_separator(&["awk", "-F,", "--", "-F="]).as_deref(),
+            Some(OsStr::new(",")),
+        );
+        let args = Args::try_parse_args(["awk", "-F,", "--", "-F="]).unwrap();
+        assert_eq!(args.code.as_deref(), Some(OsStr::new("-F=")));
     }
 }

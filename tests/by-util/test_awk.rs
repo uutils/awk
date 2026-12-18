@@ -31,6 +31,70 @@ fn bare_exit_in_end_keeps_status() {
 }
 
 #[test]
+fn regex_literal_escaped_pipe_and_backslash_are_literal() {
+    ucmd()
+        .arg(r#"/a\|b/ { print "pipe" } /a\\b/ { print "bs" }"#)
+        .pipe_in("a|b\na\\b\na\n")
+        .succeeds()
+        .stdout_only("pipe\nbs\n");
+    ucmd()
+        .arg(r"{ print ($0 ~ /\\/), ($0 ~ /x\\.y/), ($0 ~ /a\|b/) }")
+        .pipe_in("a\\b\nx\\zy\nab\n")
+        .succeeds()
+        .stdout_only("1 0 0\n1 1 0\n0 0 0\n");
+}
+
+#[test]
+fn range_pattern_runs_from_start_through_end() {
+    // The range covers each record from one matching `start` through the next
+    // matching `end`, both included. `end` also ends a range opened on the same
+    // record, and `start` is only tested while the range is closed.
+    ucmd()
+        .arg("/b/,/c/")
+        .pipe_in("a\nb\nc\nd\n")
+        .succeeds()
+        .stdout_only("b\nc\n");
+    ucmd()
+        .arg("/x/,/x/")
+        .pipe_in("a\nx\nb\nx\nc\n")
+        .succeeds()
+        .stdout_only("x\nx\n");
+    ucmd()
+        .arg("NR==2,/nomatch/")
+        .pipe_in("a\nb\nc\n")
+        .succeeds()
+        .stdout_only("b\nc\n");
+    ucmd()
+        .arg("/x/,/y/ { print NR \": \" $0 }")
+        .pipe_in("x\na\ny\nx\nb\ny\nz\n")
+        .succeeds()
+        .stdout_only("1: x\n2: a\n3: y\n4: x\n5: b\n6: y\n");
+    // Each range keeps its own state, and a range may stay open to the end.
+    ucmd()
+        .arg("/a/,/b/ { print \"1:\" $0 } /c/,/nomatch/ { print \"2:\" $0 }")
+        .pipe_in("a\nb\nc\nd\n")
+        .succeeds()
+        .stdout_only("1:a\n1:b\n2:c\n2:d\n");
+    // `next` inside a range's action still leaves the rule for that record only.
+    ucmd()
+        .arg("NR==2,NR==4 { if ($0 == 3) next; print \"p\" $0 } END { print \"end\" NR }")
+        .pipe_in("1\n2\n3\n4\n5\n")
+        .succeeds()
+        .stdout_only("p2\np4\nend5\n");
+}
+
+#[test]
+fn range_start_is_only_evaluated_while_closed() {
+    // `start` has a side effect, so it must run only on records where the
+    // range is closed. The `end` record must not bump the counter.
+    ucmd()
+        .arg("(++s) > 0, /end/ { print $0, s }")
+        .pipe_in("x\nend\ny\n")
+        .succeeds()
+        .stdout_only("x 1\nend 1\ny 2\n");
+}
+
+#[test]
 fn field_separator_option() {
     for (fs, input, expected) in [
         (":", "a:b:c\n", "b\n"),
@@ -86,6 +150,147 @@ fn field_separator_option() {
         .pipe_in("xAy\n")
         .succeeds()
         .stdout_only("y\n");
+}
+
+#[test]
+fn assign_option_sets_variable_before_begin() {
+    ucmd()
+        .args(&["-v", "n=1", "BEGIN { print n }"])
+        .succeeds()
+        .stdout_only("1\n");
+    // Several -v options apply in order, so the last one wins.
+    ucmd()
+        .args(&["-v", "a=1", "-v", "a=2", "BEGIN { print a }"])
+        .succeeds()
+        .stdout_only("2\n");
+    // A variable the program never uses is assigned without a crash.
+    ucmd()
+        .args(&["-v", "unused=1", "BEGIN { print \"ok\" }"])
+        .succeeds()
+        .stdout_only("ok\n");
+}
+
+#[test]
+fn assign_option_decodes_escapes() {
+    ucmd()
+        .args(&["-v", "x=a\\tb", "BEGIN { print x }"])
+        .succeeds()
+        .stdout_only("a\tb\n");
+}
+
+#[test]
+fn assign_option_value_that_looks_numeric_is_a_strnum() {
+    // Compares as a number against a number, as a string against a string.
+    ucmd()
+        .args(&["-v", "n=010", "BEGIN { print (n == 10), (n == \"010\") }"])
+        .succeeds()
+        .stdout_only("1 1\n");
+    ucmd()
+        .args(&["-v", "n=10", "BEGIN { print (n < 9), (n < \"9\") }"])
+        .succeeds()
+        .stdout_only("0 1\n");
+    // Truth follows the number, not the text: "0.0" is false, "1" is true.
+    ucmd()
+        .args(&["-v", "n=0.0", "BEGIN { print (n ? \"t\" : \"f\") }"])
+        .succeeds()
+        .stdout_only("f\n");
+    ucmd()
+        .args(&["-v", "n=1", "BEGIN { print (n ? \"t\" : \"f\") }"])
+        .succeeds()
+        .stdout_only("t\n");
+    // Not numeric, so it is a string, which is 0 as a number.
+    ucmd()
+        .args(&["-v", "n=abc", "BEGIN { print n + 0 }"])
+        .succeeds()
+        .stdout_only("0\n");
+}
+
+#[test]
+fn assign_option_strnum_compares_as_a_number_against_uninitialized() {
+    // An uninitialized variable is both 0 and "", so a numeric string
+    // compares with it as a number; a plain string compares as a string.
+    ucmd()
+        .args(&[
+            "-v",
+            "x=0",
+            "-v",
+            "y=-1",
+            "-v",
+            "z=abc",
+            "BEGIN { print (x == u), (u == x), (y < u), (u > y), (z == u), (z > u) }",
+        ])
+        .succeeds()
+        .stdout_only("1 1 1 1 0 1\n");
+}
+
+#[test]
+fn assign_option_scalar_used_as_array_is_fatal() {
+    // A -v variable is a scalar, so indexing it is an error, not a crash.
+    for program in ["BEGIN { a[1] = 2 }", "BEGIN { print a[1] }", "{ a[$1]++ }"] {
+        ucmd()
+            .args(&["-v", "a=1", program])
+            .pipe_in("x\n")
+            .ignore_stdin_write_error()
+            .fails_with_code(2)
+            .stderr_contains("Attempted to use a scalar as an array value!")
+            .stderr_does_not_contain("panicked")
+            .no_stdout();
+    }
+}
+
+#[test]
+fn assign_option_to_built_in_variable_has_its_side_effects() {
+    ucmd()
+        .args(&["-v", "FS=:", "{ print $2 }"])
+        .pipe_in("a:b\n")
+        .succeeds()
+        .stdout_only("b\n");
+    ucmd()
+        .args(&["-v", "OFS=-", "{ $1 = $1; print }"])
+        .pipe_in("a b\n")
+        .succeeds()
+        .stdout_only("a-b\n");
+}
+
+#[test]
+fn field_separator_and_assign_option_later_one_wins() {
+    ucmd()
+        .args(&["-F:", "-v", "FS=x", "{ print $2 }"])
+        .pipe_in("a:b\n")
+        .succeeds()
+        .stdout_only("\n");
+    ucmd()
+        .args(&["-v", "FS=x", "-F:", "{ print $2 }"])
+        .pipe_in("a:b\n")
+        .succeeds()
+        .stdout_only("b\n");
+}
+
+#[test]
+fn assign_option_to_function_name_fails() {
+    ucmd()
+        .args(&["-v", "foo=1", "function foo() { } BEGIN { print 1 }"])
+        .fails_with_code(1)
+        .stderr_contains("function name `foo' previously defined")
+        .no_stdout();
+}
+
+#[test]
+fn assign_option_to_array_built_in_is_fatal() {
+    ucmd()
+        .args(&["-v", "ARGV=1", "BEGIN { print 1 }"])
+        .fails_with_code(2)
+        .stderr_contains("fatal: attempt to use array `ARGV' in a scalar context")
+        .no_stdout();
+}
+
+#[test]
+fn assign_option_invalid_built_in_value_is_fatal() {
+    ucmd()
+        .args(&["-v", "FIELDWIDTHS=x", "BEGIN { print 1 }"])
+        .fails_with_code(2)
+        .stderr_contains("Invalid FIELDWIDTHS value")
+        .no_stdout();
 }
 
 #[test]
@@ -2227,4 +2432,214 @@ fn paragraph_mode_follows_rs_changes_from_the_next_record() {
             .succeeds()
             .stdout_is(expected);
     }
+}
+
+#[test]
+fn for_in_visits_each_key_once() {
+    ucmd()
+        .arg(r#"BEGIN { a["x"] = 1; a[2] = 2; for (k in a) n++; print n }"#)
+        .succeeds()
+        .stdout_only("2\n");
+    ucmd()
+        .arg(r"BEGIN { a[1] = 5; a[2] = 6; for (k in a) s += a[k]; print s }")
+        .succeeds()
+        .stdout_only("11\n");
+}
+
+#[test]
+fn for_in_in_a_rule_visits_each_key_whatever_the_record() {
+    ucmd()
+        .arg(r"{ a[1]; a[2]; a[3]; for (k in a) n++; print n }")
+        .pipe_in("2\n")
+        .succeeds()
+        .stdout_only("3\n");
+}
+
+#[test]
+fn for_in_over_an_array_never_assigned_runs_zero_times() {
+    ucmd()
+        .arg(r#"BEGIN { for (k in a) print "never"; print length(a) }"#)
+        .succeeds()
+        .stdout_only("0\n");
+}
+
+#[test]
+fn for_in_key_is_a_string() {
+    ucmd()
+        .arg(r#"BEGIN { a["x"] = 1; for (k in a) print (k == "x"), (k == 1), typeof(k) }"#)
+        .succeeds()
+        .stdout_only("1 0 string\n");
+}
+
+#[test]
+fn for_in_walks_a_snapshot_of_the_keys() {
+    // Deleting or adding elements in the body does not change the keys visited.
+    ucmd()
+        .arg(r"BEGIN { a[1] = 1; a[2] = 2; for (k in a) { delete a[2]; n++ } print n }")
+        .succeeds()
+        .stdout_only("2\n");
+    ucmd()
+        .arg(r"BEGIN { a[1] = 1; for (k in a) { a[k + 1] = 1; n++ } print n, length(a) }")
+        .succeeds()
+        .stdout_only("1 2\n");
+}
+
+#[test]
+fn for_in_supports_break_and_continue() {
+    ucmd()
+        .arg(r"BEGIN { a[1]; a[2]; a[3]; for (k in a) { if (k == 2) continue; n++; break } print n }")
+        .succeeds()
+        .stdout_only("1\n");
+    ucmd()
+        .arg(r"BEGIN { for (i = 1; i <= 4; i++) a[i]; for (k in a) { if (k % 2) continue; s += k } print s }")
+        .succeeds()
+        .stdout_only("6\n");
+}
+
+#[test]
+fn nested_for_in_loops_over_the_same_array() {
+    ucmd()
+        .arg(r"BEGIN { a[1]; a[2]; for (k in a) for (j in a) n++; print n }")
+        .succeeds()
+        .stdout_only("4\n");
+}
+
+#[test]
+fn for_in_over_an_array_parameter_and_a_subscripted_array() {
+    ucmd()
+        .arg(r#"function f(arr, t) { for (k in arr) t = t k; return t } BEGIN { b[7]; print f(b, "x") }"#)
+        .succeeds()
+        .stdout_only("x7\n");
+    ucmd()
+        .arg(r#"BEGIN { a[1][2] = 3; for (k in a[1]) print "k=" k }"#)
+        .succeeds()
+        .stdout_only("k=2\n");
+}
+
+#[test]
+fn for_in_over_a_scalar_is_fatal() {
+    ucmd()
+        .arg("BEGIN { a = 1; for (k in a) print k }")
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains("scalar");
+}
+
+#[test]
+fn attached_field_separator_keeps_leading_equals() {
+    // `-F=` is FS `=`, not an empty FS: clap used to drop the leading `=`.
+    // Also when -F ends a cluster or follows other options.
+    for (fs_args, input, expected) in [
+        (&["-F="][..], "a=b:c\n", "b:c\n"),
+        (&["-F=="], "a==b\n", "b\n"),
+        (&["-F=:"], "a=:b\n", "b\n"),
+        (&["-cF="], "a=b:c\n", "b:c\n"),
+        (&["-c", "-F="], "a=b:c\n", "b:c\n"),
+        (&["-cb", "-F="], "a=b:c\n", "b:c\n"),
+        (&["-cbF=="], "a==b\n", "b\n"),
+    ] {
+        ucmd()
+            .args(fs_args)
+            .arg("{ print $2 }")
+            .pipe_in(input)
+            .succeeds()
+            .stdout_only(expected);
+    }
+}
+
+#[test]
+fn escape_in_regex_field_separator_string() {
+    // The string "\\t" is the two bytes `\t`: a regex escape for a tab, not
+    // the letter `t`.
+    for (fs, input, expected) in [
+        ("\\\\t", "a\tb\n", "2\n"),
+        ("\\\\t", "atb\n", "1\n"),
+        ("\\\\n", "a\nb\n", "3\n"),
+        ("\\\\.", "a.b\n", "2\n"),
+        ("\\\\\\\\", "a\\b\n", "2\n"),
+        ("\\\\|", "a|b\n", "2\n"),
+    ] {
+        ucmd()
+            .arg(format!(
+                "BEGIN {{ RS = \"x\"; FS = \"{fs}\" }} {{ print NF }}"
+            ))
+            .pipe_in(input)
+            .succeeds()
+            .stdout_only(expected);
+    }
+    // The separate form was already correct and still is.
+    ucmd()
+        .args(&["-F", "=", "{ print $2 }"])
+        .pipe_in("a=b:c\n")
+        .succeeds()
+        .stdout_only("b:c\n");
+}
+
+// gawk writes the program and stops: it never runs it with --pretty-print.
+#[test]
+fn pretty_print_does_not_run_the_program() {
+    let ts = uutests::util::TestScenario::new("awk");
+    ts.fixtures.write("in.txt", "line\n");
+    ts.cmd(crate::TESTS_BINARY)
+        .args(&[
+            "--pretty-print=prog.out",
+            r#"BEGIN { print "ran" } { print "main" } END { print "end" }"#,
+            "in.txt",
+        ])
+        .succeeds()
+        .no_output();
+    assert!(ts.fixtures.read("prog.out").contains(r#"print "ran""#));
+}
+
+#[test]
+fn help_and_version_succeed() {
+    for flag in ["--help", "--version", "-V"] {
+        ucmd().arg(flag).succeeds().stdout_contains("uutils");
+    }
+}
+
+#[test]
+fn escaped_bar_in_regex_literal_is_not_alternation() {
+    ucmd()
+        .args(&["$0 ~ /\\|/"])
+        .pipe_in("a|b\nxyz\n")
+        .succeeds()
+        .stdout_only("a|b\n");
+}
+
+#[test]
+fn escaped_bar_in_field_separator_option() {
+    ucmd()
+        .args(&["-F", "\\\\|", "{ print NF }"])
+        .pipe_in("a|b\n")
+        .succeeds()
+        .stdout_only("2\n");
+}
+
+#[test]
+fn string_regex_escapes_in_rs_and_fpat() {
+    ucmd()
+        .arg(r#"BEGIN { RS = "\\t+" } { print "[" $0 "]" }"#)
+        .pipe_in("atb\tc")
+        .succeeds()
+        .stdout_only("[atb]\n[c]\n");
+    ucmd()
+        .arg(r#"BEGIN { FPAT = "[^\\t]+" } { print NF }"#)
+        .pipe_in("a\t\tb\n")
+        .succeeds()
+        .stdout_only("2\n");
+}
+
+#[test]
+fn typed_regex_separators_are_regexes() {
+    ucmd()
+        .arg("BEGIN { FS = @/./ } { print NF }")
+        .pipe_in("a.bc\n")
+        .succeeds()
+        .stdout_only("5\n");
+    ucmd()
+        .arg("BEGIN { RS = @/./ } END { print NR }")
+        .pipe_in("a.bc")
+        .succeeds()
+        .stdout_only("4\n");
 }

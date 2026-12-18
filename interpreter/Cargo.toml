@@ -9,6 +9,7 @@ either.workspace = true
 memchr.workspace = true
 thiserror.workspace = true
 parser.workspace = true
+lexer.workspace = true
 bumpalo.workspace = true
 hashbrown.workspace = true
 ahash.workspace = true
@@ -16,11 +17,12 @@ ariadne.workspace = true
 smallvec.workspace = true
 atoi.workspace = true
 minrx = "0.3.3"
-itertools = "0.15.0"
+itertools = "0.16.0"
 derive_more.workspace = true
 rc-vec = "0.1.14"
 zmij = "1.0.23"
 itoa = "1.0.18"
+slab = "0.4.12"
 # I'm not particularly happy about this, but it's crucial for performance, and
 # I have audited the two commits. It's pinned to that hash to avoid possible
 # supply-chain attacks. Hopefully upstream maintainers will change their mind.

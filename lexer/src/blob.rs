@@ -255,6 +255,7 @@ impl StaticInterner {
     pub unsafe fn resolve_unchecked<T: 'static>(blob: BlobId, f: impl FnOnce(&[u8]) -> T) -> T {
         INTERNER.with(|r| {
             let r = r.borrow();
+            // SAFETY: caller guarantees `blob` is from this thread's append-only `INTERNER`.
             f(unsafe { r.resolve_unchecked(blob) })
         })
     }
@@ -268,6 +269,7 @@ impl StaticInterner {
     ) -> T {
         INTERNER.with(|r| {
             let r = r.borrow();
+            // SAFETY: caller guarantees `ident` is from this thread's append-only `INTERNER`.
             f(unsafe { r.resolve_ident_unchecked(ident) })
         })
     }

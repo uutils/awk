@@ -412,6 +412,36 @@ impl Expr<'_> {
     }
 }
 
+impl Variable {
+    /// The built-in variable a token names, as in `NR` or `FS`.
+    pub const fn built_in(token: &Token) -> Option<Self> {
+        Some(match token {
+            Token::NrVariable => Self::Nr,
+            Token::NfVariable => Self::Nf,
+            Token::FsVariable => Self::Fs,
+            Token::FpatVariable => Self::Fpat,
+            Token::FieldwidthsVariable => Self::Fieldwidths,
+            Token::RsVariable => Self::Rs,
+            Token::RtVariable => Self::Rt,
+            Token::OfsVariable => Self::Ofs,
+            Token::OrsVariable => Self::Ors,
+            Token::FilenameVariable => Self::Filename,
+            Token::ArgcVariable => Self::Argc,
+            Token::ArgvVariable => Self::Argv,
+            Token::SubsepVariable => Self::Subsep,
+            Token::FnrVariable => Self::Fnr,
+            Token::OfmtVariable => Self::Ofmt,
+            Token::RstartVariable => Self::Rstart,
+            Token::RlengthVariable => Self::Rlength,
+            Token::EnvironVariable => Self::Environ,
+            Token::ProcinfoVariable => Self::Procinfo,
+            Token::SymtabVariable => Self::Symtab,
+            Token::FunctabVariable => Self::Functab,
+            _ => return None,
+        })
+    }
+}
+
 impl From<Identifier> for Variable {
     fn from(value: Identifier) -> Self {
         Self::User(value)

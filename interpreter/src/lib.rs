@@ -56,6 +56,17 @@ impl Diagnostic for LoweringError {
     }
 }
 
+/// Errors in a `-v name=value` assignment, made before the program runs.
+#[derive(Debug, thiserror::Error)]
+pub enum AssignError {
+    #[error("function name `{0}' previously defined")]
+    Function(String),
+    #[error("attempt to use array `{0}' in a scalar context")]
+    Array(String),
+    #[error("{0}")]
+    Invalid(InterpreterError),
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum InterpreterError {
     #[error("Call to an undefined function!")]

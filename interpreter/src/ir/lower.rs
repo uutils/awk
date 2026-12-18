@@ -6,6 +6,7 @@
 mod utils;
 
 use std::{
+    array,
     fmt::{self, Display},
     mem::{DropGuard, replace},
     ops::{Deref, DerefMut},
@@ -137,12 +138,39 @@ impl<'a> CodeGen<'a> {
                 RulePattern::Expression(expr) => {
                     self.emit_branch(expr, |this| this.lower_actions(actions.as_ref()));
                 }
-                RulePattern::Range(_, _) => todo!(),
+                RulePattern::Range(start, end) => {
+                    self.lower_range_rule(start, end, actions.as_ref());
+                }
             }
         } else {
             self.lower_actions(actions.as_ref());
         }
         start_label
+    }
+
+    /// A range `start, end` runs its actions on each record from one that
+    /// matches `start` through the next one that matches `end`, both included.
+    /// Whether a range is open is kept in a hidden global variable, which no
+    /// program can name. `end` is tested on the record that opens the range
+    /// too, and `start` only while it is closed.
+    fn lower_range_rule(&mut self, start: &Expr, end: &Expr, actions: Option<&Body>) {
+        let ident = self
+            .symbols
+            .register_internal_var(&format!("range{}", self.bc.len()));
+        let open = Variable::User(ident);
+
+        let (mut this, reg) = self.alloc_reg();
+        // reg = open || start, so `start` is only evaluated while closed.
+        this.lower_atom_into(&Atom::Variable(open), reg);
+        this.emit_branch_reg_unless(reg, |this| this.lower_expr_into(start, reg));
+        this.emit_branch_reg(reg, |this| {
+            // open = !end: an `end` match closes the range, this record included.
+            this.lower_expr_into(end, reg);
+            let (arg, ty) = TypedArg::new_reg(reg).into_arg();
+            this.emit(Instruction::Negation { dest: reg, arg, ty });
+            this.store_place(&Place::Variable(open), reg, TypedArg::new_reg(reg));
+            this.lower_actions(actions);
+        });
     }
 
     fn lower_actions(&mut self, actions: Option<&Body>) {
@@ -193,10 +221,6 @@ impl<'a> CodeGen<'a> {
         self.local_args.clear();
 
         (arity, replace(&mut self.regs.hwm, old_hwm))
-    }
-
-    pub fn set_value(&mut self, var: Identifier, value: &str) {
-        self.symbols.register_user_var_with(var, value);
     }
 
     fn lower_body(&mut self, body: &Body) {
@@ -292,7 +316,26 @@ impl<'a> CodeGen<'a> {
                 self.with_metadata(*metadata)
                     .lower_switch(scrutinee, branches, default.as_ref());
             }
-            Statement::ForEach { .. } => todo!(),
+            Statement::ForEach { variable, array, body, metadata } => {
+                let this = &mut *self.with_metadata(*metadata);
+                let (mut this, [keys, idx, cond, key]) = this.alloc_regs();
+
+                // The keys are snapshotted up front, so the body may add or delete elements.
+                this.lower_for_in_keys(array, keys);
+                this.lower_atom_into(&Atom::Integer(0), idx);
+
+                let loop_label = this.following_instr(0);
+                this.emit(Instruction::ForInNext { cond, key, keys, idx });
+                this.emit_branch_reg(cond, |this| {
+                    let (mut this, scratch) = this.alloc_reg();
+                    this.store_place(&Place::Variable(*variable), scratch, TypedArg::new_reg(key));
+
+                    // Wrap loop-back so `break` jumps past the entire loop.
+                    let this = &mut *this.with_break();
+                    this.with_continue_label(loop_label).lower_body(body);
+                    this.emit(Instruction::Jump { to: loop_label });
+                });
+            }
             Statement::Break(metadata) => {
                 let this = &mut *self.with_metadata(*metadata);
                 // Parser rejects `break` outside a loop or switch (#75).
@@ -806,6 +849,7 @@ impl<'a> CodeGen<'a> {
 
                 match ty_place {
                     PlaceTy::Reg => {
+                        // SAFETY: `TypedPlace::new_user` pairs `PlaceTy::Reg` only with `reg`.
                         let var_reg = unsafe { var.reg };
                         self.emit(Instruction::CopyP { dest: var_reg, arg, ty });
                         if var_reg != dest {
@@ -828,6 +872,21 @@ impl<'a> CodeGen<'a> {
                     this.emit(Instruction::Insert { dest, lhs, rhs, start, end, tyl, tyr });
                 });
             }
+        }
+    }
+
+    /// Emits `dest = ForInKeys(array)` for `for (k in array)`. A subscripted array,
+    /// as in `for (k in a[1])`, is first loaded into `dest`, as an array of arrays.
+    fn lower_for_in_keys(&mut self, array @ ArrayPlace(var, indices): &ArrayPlace, dest: Reg) {
+        if indices.is_empty() {
+            let (arg, ty) = TypedPlace::new_var(self, var).into_place();
+            self.emit(Instruction::ForInKeys { dest, arg, ty });
+        } else {
+            self.resolve_array_place(dest, array, |this, arg, ty, (start, end)| {
+                this.emit(Instruction::IndexA { dest, arg, start, end, ty });
+            });
+            let (arg, ty) = TypedPlace::new_reg(dest).into_place();
+            self.emit(Instruction::ForInKeys { dest, arg, ty });
         }
     }
 
@@ -1006,6 +1065,20 @@ impl<'a> CodeGen<'a> {
         this.emit_branch_reg(condition, cb)
     }
 
+    fn emit_branch_reg_unless<T>(
+        &mut self,
+        condition: Reg,
+        cb: impl FnOnce(&mut Self) -> T,
+    ) -> (Label, T) {
+        let else_label = self.following_instr(1);
+        let if_label =
+            self.emit(Instruction::Branch { then_label: Label(0), else_label, condition });
+        let res = cb(self);
+        let next = self.following_instr(0);
+        self.bc.nth(if_label).set_then_label(next);
+        (if_label, res)
+    }
+
     fn emit_jump<T>(&mut self, cb: impl FnOnce(&mut Self) -> T) -> T {
         let label = self.emit(Instruction::Jump { to: Label(0) });
         let res = cb(self);
@@ -1170,6 +1243,17 @@ impl<'a> CodeGen<'a> {
         let reg = self.regs.alloc();
         let id = *reg;
         (Scope::new(self, move |this| this.regs.free(reg)), id)
+    }
+
+    /// Allocates `N` contiguous registers that are freed when the returned self guard is dropped.
+    fn alloc_regs<const N: usize>(&mut self) -> (impl DerefMut<Target = Self>, [Reg; N]) {
+        let range = self.regs.alloc_many(N as RegWidth);
+        let (start, _) = range.as_range();
+        let regs = array::from_fn(|i| Reg(start.0 + i as RegWidth));
+        (
+            Scope::new(self, move |this| this.regs.free_many(range)),
+            regs,
+        )
     }
 }
 

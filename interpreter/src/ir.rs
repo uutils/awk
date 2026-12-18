@@ -103,6 +103,11 @@ pub enum Instruction {
     InA { dest: Reg, arg: Arg, start: Reg, end: Reg, ty: PlaceTy },
     IndexA { dest: Reg, arg: Arg, start: Reg, end: Reg, ty: PlaceTy },
     DeleteP { arg: Arg, start: Reg, end: Reg, ty: PlaceTy },
+    // `for (k in a)`: key snapshot of `arg`, indexed by position.
+    ForInKeys { dest: Reg, arg: Arg, ty: PlaceTy },
+    // One step of a `for (k in a)` loop over `keys`, reading position `idx` next. Sets `cond`
+    // to whether there was one; if so, `key` gets it.
+    ForInNext { cond: Reg, key: Reg, keys: Reg, idx: Reg },
     ConcatMany { dest: Reg, start: Reg, end: Reg },
     IntrinsicCall { dest: Reg, start: Reg, end: Reg, fun: BuiltinFunction },
     PlacingCall { dest: Reg, start: Reg, end: Reg, place: Arg, ty: PlaceTy, fun: PlacingFunction },
@@ -265,6 +270,7 @@ impl Instruction {
         /// cop-out for the lack of a freeze intrinsic, whose RFC is on the works.
         #[inline(always)]
         fn freeze<T>(mut val: MaybeUninit<T>) -> MaybeUninit<T> {
+            // SAFETY: asm is only a comment (emits nothing); `&raw mut val` is a live local.
             unsafe {
                 std::arch::asm!(
                     "/* freeze {0} */",
@@ -372,11 +378,20 @@ impl fmt::Debug for Instruction {
 impl Display for Instruction {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         let op = self.display_name();
+        // Every `Arg` is built next to its tag by the `TypedArg`/`TypedPlace`
+        // constructors in `lower::utils`, which write exactly the field that
+        // matches the `ArgTy`/`PlaceTy` it is paired with, and instructions
+        // store the pair unchanged. So `ty` names the field that was written.
         let fmt_arg = |f: &mut Formatter, arg: &Arg, ty: &ArgTy, sep| match ty {
+            // SAFETY: tag is `Reg`, so `reg` is the initialized field.
             ArgTy::Reg => write!(f, "{sep}{}", unsafe { arg.reg }),
+            // SAFETY: tag is `Imm`, so `imm` is the initialized field.
             ArgTy::Imm => write!(f, "{sep}{ty}({})", unsafe { arg.imm }),
+            // SAFETY: tag is `Cnt`, so `cnt` is the initialized field.
             ArgTy::Cnt => write!(f, "{sep}{ty}({})", unsafe { arg.cnt }),
+            // SAFETY: tag is `UserVal`, so `usr` is the initialized field.
             ArgTy::UserVal => write!(f, "{sep}{ty}({})", unsafe { arg.usr }),
+            // SAFETY: tag is `BtInVal`, so `sys` holds a valid `BuiltInVar` discriminant.
             ArgTy::BtInVal => write!(f, "{sep}{ty}({})", unsafe { arg.sys }),
         };
         match self {
@@ -494,6 +509,13 @@ impl Display for Instruction {
             Self::Next | Self::NextFile | Self::ReturnUnassigned | Self::ExitKeep => {
                 write!(f, "{op}")
             }
+            Self::ForInKeys { dest, arg, ty } => {
+                write!(f, "{op} {dest}")?;
+                fmt_arg(f, arg, ty, ", ")
+            }
+            Self::ForInNext { cond, key, keys, idx } => {
+                write!(f, "{op} {cond}, {key}, {keys}, {idx}")
+            }
             Self::GetlineInput { dest, lhs, tyl } => {
                 write!(f, "{op} {dest}")?;
                 fmt_arg(f, lhs, tyl, ", ")
@@ -547,6 +569,8 @@ impl Instruction {
             Self::CopyP { .. } => "pcpy",
             Self::DeleteA { .. } => "adel",
             Self::DeleteP { .. } => "pdel",
+            Self::ForInKeys { .. } => "fkeys",
+            Self::ForInNext { .. } => "fnext",
             Self::ConcatMany { .. } => "catv",
             Self::IntrinsicCall { .. } => "bcall",
             Self::PlacingCall { .. } => "pcall",

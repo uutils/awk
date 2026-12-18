@@ -203,6 +203,7 @@ impl<'a> Lexer<'a> {
     ///
     /// The current token must match UTF-8 source.
     pub unsafe fn src_as_str(&self) -> &'a str {
+        // SAFETY: the caller guarantees the current token's span is valid UTF-8.
         unsafe { str::from_utf8_unchecked(&self.source[self.span().ix()]) }
     }
 }

@@ -18,13 +18,13 @@ use std::{
 };
 
 use bumpalo::Bump;
-use interpreter::{CodeGen, ExecMode, Interpreter};
-use parser::{Diagnostic, FileCache, IncludeError, Parser};
+use interpreter::{AssignError, CodeGen, ExecMode, Interpreter};
+use parser::{Diagnostic, FileCache, IncludeError, Parser, StaticInterner};
 
 use crate::{
     cli::{Args, KeyValue},
     event::AwkRt,
-    utils::{AWK_FATAL_CODE, EXIT_FAILURE, ensure_consistent_panic, exit_err},
+    utils::{AWK_FATAL_CODE, EXIT_FAILURE, EXIT_SUCCESS, ensure_consistent_panic, exit_err},
 };
 
 fn main() {
@@ -38,7 +38,13 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
         Ok(args) => args,
         Err(msg) => {
             msg.print()?;
-            exit_err(Option::<&str>::None, EXIT_FAILURE)
+            // `--help` and `--version` succeed; a bad command line does not.
+            let code = if msg.use_stderr() {
+                EXIT_FAILURE
+            } else {
+                EXIT_SUCCESS
+            };
+            exit_err(Option::<&str>::None, code)
         }
     };
 
@@ -67,8 +73,10 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
         };
         ast.diagnostics.flush()?;
 
+        // gawk only prints the program with --pretty-print; it does not run it.
         if let Some(file) = args.pretty_print {
             fs::write(file, format!("{ast}"))?;
+            return Ok(());
         }
 
         let mut cg = CodeGen::new(&rt_arena);
@@ -79,10 +87,6 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
         }
         (cg, take(&mut ast.loc_metadata), take(&mut ast.diagnostics))
     };
-
-    for KeyValue { .. } in args.assign {
-        todo!()
-    }
 
     let bc = cg.bytecode();
 
@@ -131,12 +135,22 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
         ExecMode::Uu
     };
     let mut intrp = Interpreter::new(mode, cg, metadata);
-    // `-F sepstring` is the same as `-v FS=sepstring`, so escapes such as
-    // `\t` are decoded as in a string literal.
-    if let Some(fs) = &args.field_separator {
-        intrp.set_field_separator(&lexer::unescape(fs.as_encoded_bytes(), args.posix));
+    // `-v name=value` and `-F sepstring` (`-v FS=sepstring`), in command-line
+    // order, before BEGIN. Escapes such as `\t` are decoded as in a string
+    // literal.
+    for KeyValue { var, value } in &args.assign {
+        let value = StaticInterner::resolve(*value, |s| lexer::unescape(s, args.posix));
+        if let Err(err) = intrp.assign_variable(*var, &value) {
+            // A function name is an error (exit 1); an array name or an
+            // invalid built-in value is fatal (exit 2).
+            let (kind, code) = match err {
+                AssignError::Function(_) => ("error", EXIT_FAILURE),
+                AssignError::Array(_) | AssignError::Invalid(_) => ("fatal", AWK_FATAL_CODE),
+            };
+            exit_err(Some(format!("awk: {kind}: {err}")), code);
+        }
     }
-    let res = AwkRt::new(intrp, bc, &args.read_queue, diagnostics).main_event_loop();
+    let res = AwkRt::new(&mut intrp, bc, &args.read_queue, diagnostics).main_event_loop();
 
     if let Err(err) = res {
         exit_err(Some(err), AWK_FATAL_CODE);

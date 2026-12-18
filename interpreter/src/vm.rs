@@ -27,20 +27,22 @@ use std::{
 use bumpalo::{Bump, collections::Vec};
 use minrx::RegexError;
 use parser::{
-    AriadneSpan, Command, Identifier, MetaId, MetadataStore, Redirection, StaticInterner,
+    AriadneSpan, Command, FileCache, Identifier, MetaId, MetadataStore, Redirection, Span,
+    StaticInterner, Variable,
 };
 use rc_vec::RcVec;
 use smallvec::SmallVec;
 pub use symbols::SymbolTable;
 
 use crate::{
-    InterpreterError,
+    AssignError, InterpreterError,
+    io::IoTable,
     ir::{
         Arg, ArgTy, BuiltInVar, Instruction, IxWidth, Label, PlaceTy, Reg, RegWidth, UserNonLocal,
         lower::{Bytecode, CodeGen},
     },
     vm::{
-        io::{FilePath, IoRequest, IoResponse},
+        io::{IoRequest, IoResponse, StreamId},
         symbols::Record,
         types::Value,
     },
@@ -87,6 +89,7 @@ pub struct Interpreter<'a> {
     /// Cached regexp `Value` for multi-character `RS`; invalidated when `RS` changes.
     rs_regex_cache: Option<Value<'a>>,
     consts: Consts<'a>,
+    io: IoTable,
     mode: ExecMode,
     metadata: MetadataStore<AriadneSpan>,
 }
@@ -222,6 +225,7 @@ impl<'a> Interpreter<'a> {
             rs_leftover: StdVec::new(),
             rs_regex_cache: None,
             consts: code.consts,
+            io: IoTable::new(),
             mode,
             metadata,
         }
@@ -514,6 +518,21 @@ impl<'a> Interpreter<'a> {
                     // Forget typedness
                     self.get_array(Place::new(arg, ty), metadata, |arr| arr.array_remove(&key))?;
                 }
+                Instruction::ForInKeys { dest, arg, ty } => {
+                    let keys = self.get_array(Place::new(arg, ty), metadata, Value::array_keys)?;
+                    self.write_reg(dest, keys);
+                }
+                Instruction::ForInNext { cond, key, keys, idx } => {
+                    let i = self.read_reg(idx).to_num() as usize;
+                    match self.read_reg(keys).key_at(i) {
+                        Some(elem) => {
+                            self.write_reg(key, elem);
+                            self.write_reg(idx, Value::new_num((i + 1) as f64));
+                            self.write_reg(cond, Value::new_int(1));
+                        }
+                        None => self.write_reg(cond, Value::new_int(0)),
+                    }
+                }
                 Instruction::In { dest, lhs, rhs, tyr, tyl } => {
                     let key = self.get_val(rhs, tyr, metadata, Value::clone)?;
                     let key = key.to_bytes();
@@ -549,8 +568,10 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 Instruction::OutputCall { start, end, cmd, redir } => {
-                    self.ctx.pending = Some(Pending::Generic);
-                    return Ok(Signal::Suspend(self.print_req(start, end, cmd, redir)));
+                    if let Some(req) = self.print_req(start, end, cmd, redir) {
+                        self.ctx.pending = Some(Pending::Generic);
+                        return Ok(Signal::Suspend(req));
+                    }
                 }
                 Instruction::UserCall { dest, start, end, name } => {
                     self.user_call(dest, start, end, name, metadata)?;
@@ -662,12 +683,29 @@ impl<'a> Interpreter<'a> {
         self.record.nf(&mut self.symbols, self.mode)
     }
 
-    /// Sets FS before any rule runs, as `-F` does.
-    pub fn set_field_separator(&mut self, fs: &[u8]) {
-        let val = Value::new_string(fs.into());
-        self.record
-            .enable_fs_splitting(&val, &self.symbols.rs, self.mode);
-        *self.symbols.get_btin_mut(BuiltInVar::Fs) = val;
+    /// Assigns `value` to `var` as `-v var=value` does, before any rule runs.
+    /// The value is a numeric string if it looks like a number, and a built-in
+    /// variable gets the same side effects as when the program assigns it.
+    pub fn assign_variable(&mut self, var: Variable, value: &[u8]) -> Result<(), AssignError> {
+        let val = Value::new_input_string(value.into());
+        match BuiltInVar::try_from(&var) {
+            Ok(sys) if !sys.is_always_scalar() => Err(AssignError::Array(sys.to_string())),
+            Ok(sys) => {
+                // Only an invalid value fails here, and the error says so
+                // without pointing into the program.
+                let span = AriadneSpan(FileCache::Cli(0), Span::default());
+                self.sync_btin_write(sys, val, span)
+                    .map_err(AssignError::Invalid)
+            }
+            Err(ident) if self.symbols.is_user_fun(ident) => Err(AssignError::Function(
+                StaticInterner::resolve_ident(ident.literal, str::to_string),
+            )),
+            Err(ident) => {
+                let var = self.symbols.register_user_var(ident);
+                *self.symbols.user_mut(var) = val;
+                Ok(())
+            }
+        }
     }
 
     /// Writes and triggers side-effects of built-in variables on write.
@@ -769,36 +807,40 @@ impl<'a> Interpreter<'a> {
         self.ctx.reg_offset = prev_reg_offset;
     }
 
+    /// Formats a `print` straight into the stream's buffer and returns a write
+    /// request only when the stream's flush policy says the bytes are due.
     fn print_req(
         &mut self,
         start: Reg,
         end: Reg,
         fun: Command,
         redir: Option<Redirection>,
-    ) -> IoRequest {
+    ) -> Option<IoRequest> {
         let Command::Print = fun else { todo!() };
         let None = redir else { todo!() };
-        let mut buf = StdVec::with_capacity(64);
-        let range = self.read_reg_range(start..end);
+        let offset = self.ctx.reg_offset;
+        let range = self.ctx.registers.get_range(start..end, offset);
 
-        if range.is_empty() {
-            buf.extend_from_slice(self.record.raw());
-        } else {
-            let mut ofs = SmallVec::<[u8; 16]>::new_const();
-            self.symbols.ofs.write_string(&mut ofs);
+        let stream = self.io.get_mut(StreamId::STDOUT);
+        let flush = stream.fill_with(|buf| {
+            if range.is_empty() {
+                buf.extend_from_slice(self.record.raw());
+            } else {
+                let mut ofs = SmallVec::<[u8; 16]>::new_const();
+                self.symbols.ofs.write_string(&mut ofs);
 
-            let mut range = range.iter();
-            if let Some(reg) = range.next() {
-                reg.write_string(&mut buf);
+                let mut range = range.iter();
+                if let Some(reg) = range.next() {
+                    reg.write_string(buf);
+                }
+                for reg in range {
+                    buf.extend_from_slice(&ofs);
+                    reg.write_string(buf);
+                }
             }
-            for reg in range {
-                buf.extend_from_slice(&ofs);
-                reg.write_string(&mut buf);
-            }
-        }
-        self.symbols.ors.write_string(&mut buf);
-
-        IoRequest::FileWrite { buf, at: FilePath::Stdout }
+            self.symbols.ors.write_string(buf);
+        });
+        flush.map(|buf| IoRequest::Write { id: StreamId::STDOUT, buf })
     }
 
     /// Join index register values with `SUBSEP` into an array key (gawk-compatible).
@@ -941,6 +983,7 @@ impl Arg {
 
         // SAFETY: called `Arg::prepare` beforehand with the right args.
         let lhs = unsafe { lhs.read_already_prepared(tyl, intrp, &stack_space_lhs) };
+        // SAFETY: `rhs.prepare` ran above with the same `tyr`, `intrp` and `stack_space_rhs`.
         let rhs = unsafe { rhs.read_already_prepared(tyr, intrp, &stack_space_rhs) };
 
         Ok(f(lhs, rhs))
@@ -954,14 +997,23 @@ impl Arg {
         intrp: &'v mut Interpreter<'a>,
         stack_space: &'v mut MaybeUninit<Value<'a>>,
     ) -> Result<&'v Value<'a>, ReadError> {
+        // `self` and `ty` are an (arg, tag) pair taken from one instruction;
+        // the lowering (`TypedArg`/`TypedPlace`) only ever writes the union
+        // field that matches the tag, so each arm reads the field its tag names.
         Ok(match ty {
+            // SAFETY: tag is `Reg`, so `reg` is the initialized field.
             ArgTy::Reg => intrp.read_reg(unsafe { self.reg }),
+            // SAFETY: tag is `Imm`, so `imm` is the initialized field.
             ArgTy::Imm => stack_space.write(Value::new_int(unsafe { self.imm })),
+            // SAFETY: tag is `Cnt`, so `cnt` is the initialized field.
             ArgTy::Cnt => &intrp.consts.0[unsafe { self.cnt.0 } as usize],
+            // SAFETY: tag is `UserVal`, so `usr` is the initialized field.
             ArgTy::UserVal => intrp.symbols.user(unsafe { self.usr }),
+            // SAFETY: tag is `BtInVal`, so `sys` holds a valid `BuiltInVar`.
             ArgTy::BtInVal if unsafe { self.sys } == BuiltInVar::Nf => {
                 stack_space.write(intrp.sync_nf_read().map_err(ReadError::Regex)?)
             }
+            // SAFETY: tag is `BtInVal`, so `sys` holds a valid `BuiltInVar`.
             ArgTy::BtInVal => intrp.symbols.get_btin(unsafe { self.sys }),
         })
     }
@@ -978,17 +1030,24 @@ impl Arg {
         intrp: &mut Interpreter<'a>,
         stack_space: &mut MaybeUninit<Value<'a>>,
     ) -> Result<(), ReadError> {
+        // Same (arg, tag) invariant as in `get_pure`: each arm reads the union
+        // field named by `ty`.
         match ty {
+            // SAFETY: tag is `Reg`, so `reg` is the initialized field.
             ArgTy::Reg => intrp.read_reg_mut(unsafe { self.reg }),
             ArgTy::Imm => {
+                // SAFETY: tag is `Imm`, so `imm` is the initialized field.
                 stack_space.write(Value::new_int(unsafe { self.imm }));
                 return Ok(());
             }
             ArgTy::Cnt => return Ok(()),
+            // SAFETY: tag is `UserVal`, so `usr` is the initialized field.
             ArgTy::UserVal => intrp.symbols.user_mut(unsafe { self.usr }),
+            // SAFETY: tag is `BtInVal`, so `sys` holds a valid `BuiltInVar`.
             ArgTy::BtInVal if unsafe { self.sys } == BuiltInVar::Nf => {
                 stack_space.write(intrp.sync_nf_read().map_err(ReadError::Regex)?)
             }
+            // SAFETY: tag is `BtInVal`, so `sys` holds a valid `BuiltInVar`.
             ArgTy::BtInVal => intrp.symbols.get_btin_mut(unsafe { self.sys }),
         }
         .scalar_context()
@@ -1007,14 +1066,21 @@ impl Arg {
         intrp: &'v Interpreter<'a>,
         stack_space: &'v MaybeUninit<Value<'a>>,
     ) -> &'v Value<'a> {
+        // Union reads rely on the same (arg, tag) invariant as `get_pure`.
         match ty {
+            // SAFETY: tag is `Reg`, so `reg` is the initialized field.
             ArgTy::Reg => intrp.read_reg(unsafe { self.reg }),
+            // SAFETY: the caller's `prepare` with this `ty` wrote `stack_space`.
             ArgTy::Imm => unsafe { stack_space.assume_init_ref() },
+            // SAFETY: tag is `Cnt`, so `cnt` is the initialized field.
             ArgTy::Cnt => &intrp.consts.0[unsafe { self.cnt.0 } as usize],
+            // SAFETY: tag is `UserVal`, so `usr` is the initialized field.
             ArgTy::UserVal => intrp.symbols.user(unsafe { self.usr }),
+            // SAFETY: tag is `BtInVal`; for `NF`, the caller's `prepare` wrote `stack_space`.
             ArgTy::BtInVal if unsafe { self.sys } == BuiltInVar::Nf => unsafe {
                 stack_space.assume_init_ref()
             },
+            // SAFETY: tag is `BtInVal`, so `sys` holds a valid `BuiltInVar`.
             ArgTy::BtInVal => intrp.symbols.get_btin(unsafe { self.sys }),
         }
     }
@@ -1028,10 +1094,16 @@ impl Place {
 
     /// Forces array typeck and returns the resolved place.
     fn array<'v, 'a>(self, intrp: &'v mut Interpreter<'a>) -> Option<&'v mut Value<'a>> {
+        // `Place` is built from an instruction's (arg, `PlaceTy`) pair, and the
+        // lowering only writes the union field matching that tag.
         match self.ty {
+            // SAFETY: tag is `Reg`, so `arg.reg` is the initialized field.
             PlaceTy::Reg => intrp.read_reg_mut(unsafe { self.arg.reg }),
+            // SAFETY: tag is `UserVal`, so `arg.usr` is the initialized field.
             PlaceTy::UserVal => intrp.symbols.user_mut(unsafe { self.arg.usr }),
+            // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
             PlaceTy::BtInVal if unsafe { self.arg.sys }.is_always_scalar() => return None,
+            // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
             PlaceTy::BtInVal => intrp.symbols.get_btin_mut(unsafe { self.arg.sys }),
         }
         .array_context()
@@ -1044,12 +1116,15 @@ impl Place {
         val: Value<'a>,
         span: AriadneSpan,
     ) -> Result<()> {
+        // Same (arg, `PlaceTy`) invariant as in `Place::array`.
         match self.ty {
             PlaceTy::Reg => {
+                // SAFETY: tag is `Reg`, so `arg.reg` is the initialized field.
                 *intrp.read_reg_mut(unsafe { self.arg.reg }) = val;
                 Ok(())
             }
             PlaceTy::UserVal => {
+                // SAFETY: tag is `UserVal`, so `arg.usr` is the initialized field.
                 let var = intrp.symbols.user_mut(unsafe { self.arg.usr });
                 if var.is_array() {
                     return Err(InterpreterError::ScalarUseOfArrary(span));
@@ -1057,6 +1132,7 @@ impl Place {
                 *var = val;
                 Ok(())
             }
+            // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
             PlaceTy::BtInVal => intrp.sync_btin_write(unsafe { self.arg.sys }, val, span),
         }
     }

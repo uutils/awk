@@ -692,6 +692,13 @@ fn lexer_test_regex_literals() {
 }
 
 #[test]
+fn lexer_test_regex_escaped_operators_keep_backslash() {
+    // `\|` and `\\` are regex operators: the backslash stays in the regex.
+    assert_eq!(&lex(b"/a\\|b/", false, false), &[regex(br"a\|b")]);
+    assert_eq!(&lex(b"/a\\\\b/", false, false), &[regex(br"a\\b")]);
+}
+
+#[test]
 fn lexer_test_switch_snippet() {
     let str = br"switch (x) { case 1: print; default: break }";
     assert_eq!(

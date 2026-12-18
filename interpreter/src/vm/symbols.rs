@@ -13,7 +13,7 @@ use indexmap_allocator_api::IndexMap;
 use itertools::Itertools;
 use memchr::{memchr_iter, memchr2_iter, memchr3_iter};
 use minrx::RegexError;
-use parser::{Identifier, Span, SpanExt};
+use parser::{Identifier, Span, SpanExt, StaticInterner};
 use smallvec::SmallVec;
 
 use crate::{
@@ -153,11 +153,6 @@ impl<'a, T> RawSymbolTable<'a, T> {
     }
 
     #[inline(always)]
-    pub(super) fn insert(&mut self, ident: Identifier, value: T) -> Option<T> {
-        self.0.insert(ident, value)
-    }
-
-    #[inline(always)]
     pub(super) fn lookup(&mut self, ident: Identifier) -> Option<(UserNonLocal, &mut T)> {
         self.0
             .get_index_of(&ident)
@@ -247,17 +242,16 @@ impl<'a> SymbolTable<'a> {
         self.user.register(var, Value::new_untyped())
     }
 
-    #[inline(always)]
-    pub fn register_user_var_with(&mut self, var: Identifier, val: &str) {
-        self.user.insert(
-            var,
-            if let Ok(n) = val.parse::<f64>() {
-                // TODO: use strnum
-                Value::new_num(n)
-            } else {
-                Value::new_string(val.as_bytes().into())
-            },
-        );
+    /// Registers a hidden global for the interpreter's own state, such as the
+    /// open flag of a range rule. Its name starts with `@`, which no awk
+    /// identifier can contain, so no program can name it.
+    pub fn register_internal_var(&mut self, name: &str) -> Identifier {
+        let ident = Identifier {
+            namespace: StaticInterner::intern_ident("awk"),
+            literal: StaticInterner::intern_ident(&format!("@{name}")),
+        };
+        self.register_user_var(ident);
+        ident
     }
 
     /// Reserve a function name before its body is lowered so variable uses can
@@ -397,14 +391,14 @@ impl Record {
             match self.split_mode {
                 SplitMode::FsWhitespace => self.fs_whitespace_split(),
                 SplitMode::FsRegex => {
-                    return self.fs_regex_split(&symbols.fs.to_bytes(), mode);
+                    return self.fs_regex_split(&symbols.fs.regex_source(mode), mode);
                 }
                 SplitMode::FsSingleChar(c) => self.fs_char_split(c),
                 SplitMode::FsCharOrNewline(c) => self.fs_char_or_newline_split_utf8(c),
                 SplitMode::FsFieldPerChar => self.fs_all_split(),
                 SplitMode::FsPosixEmpty => self.fs_empty_posix_split(),
                 SplitMode::Fpat => {
-                    return self.fpat_regex_split(&symbols.fpat.to_bytes(), mode);
+                    return self.fpat_regex_split(&symbols.fpat.regex_source(mode), mode);
                 }
                 SplitMode::Fieldwidths => self.fieldwidths_split(),
             }
@@ -736,6 +730,8 @@ impl SplitMode {
     fn from_fs(fs: &Value, rs: &Value, mode: ExecMode) -> Self {
         match &*fs.to_bytes() {
             b" " => Self::FsWhitespace,
+            // `@/./` is any character, not a literal dot.
+            _ if fs.is_regex() => Self::FsRegex,
             fs if let Some(c) = exactly_one_char(fs) => Self::single_char(c, rs),
             b"" if let ExecMode::Posix = mode => Self::FsPosixEmpty,
             b"" => Self::FsFieldPerChar,
@@ -961,5 +957,18 @@ mod tests {
         assert!(parse_fieldwidths(b"2 * 2").is_none());
         assert!(parse_fieldwidths(b"2 x 2").is_none());
         assert!(parse_fieldwidths(b"2.5 2").is_none());
+    }
+
+    #[test]
+    fn internal_vars_are_at_prefixed_and_distinct() {
+        let arena = Bump::new();
+        let mut st = SymbolTable::new_in(&arena);
+
+        let a = st.register_internal_var("range0");
+        let b = st.register_internal_var("range1");
+        assert_ne!(a, b);
+        assert!(StaticInterner::resolve_ident(a.literal, |s| s.starts_with('@')));
+        assert!(StaticInterner::resolve_ident(b.literal, |s| s == "@range1"));
+        assert!(st.user_var_id(a).is_some());
     }
 }
