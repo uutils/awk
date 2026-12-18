@@ -2595,3 +2595,31 @@ fn escaped_bar_in_field_separator_option() {
         .succeeds()
         .stdout_only("2\n");
 }
+
+#[test]
+fn string_regex_escapes_in_rs_and_fpat() {
+    ucmd()
+        .arg(r#"BEGIN { RS = "\\t+" } { print "[" $0 "]" }"#)
+        .pipe_in("atb\tc")
+        .succeeds()
+        .stdout_only("[atb]\n[c]\n");
+    ucmd()
+        .arg(r#"BEGIN { FPAT = "[^\\t]+" } { print NF }"#)
+        .pipe_in("a\t\tb\n")
+        .succeeds()
+        .stdout_only("2\n");
+}
+
+#[test]
+fn typed_regex_separators_are_regexes() {
+    ucmd()
+        .arg("BEGIN { FS = @/./ } { print NF }")
+        .pipe_in("a.bc\n")
+        .succeeds()
+        .stdout_only("5\n");
+    ucmd()
+        .arg("BEGIN { RS = @/./ } END { print NR }")
+        .pipe_in("a.bc")
+        .succeeds()
+        .stdout_only("4\n");
+}
