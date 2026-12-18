@@ -288,6 +288,20 @@ impl<'a> Value<'a> {
         }
     }
 
+    pub const fn is_regex(&self) -> bool {
+        matches!(self, Self(AwkValue::Regex(_)))
+    }
+
+    /// If the regex is dynamic, we must do a lexer pass.
+    pub fn regex_source(&self, mode: ExecMode) -> Cow<'_, [u8]> {
+        let strict = mode == ExecMode::Posix;
+        match self.to_bytes() {
+            bytes if self.is_regex() => bytes,
+            Cow::Borrowed(bytes) => lexer::unescape_regex(bytes, strict),
+            Cow::Owned(bytes) => lexer::unescape_regex(&bytes, strict).into_owned().into(),
+        }
+    }
+
     pub fn matches_regex(&self, pattern: &Self, mode: ExecMode) -> Result<bool, RegexError> {
         self.0.matches_regex(&pattern.0, mode)
     }

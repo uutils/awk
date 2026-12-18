@@ -391,14 +391,14 @@ impl Record {
             match self.split_mode {
                 SplitMode::FsWhitespace => self.fs_whitespace_split(),
                 SplitMode::FsRegex => {
-                    return self.fs_regex_split(&symbols.fs.to_bytes(), mode);
+                    return self.fs_regex_split(&symbols.fs.regex_source(mode), mode);
                 }
                 SplitMode::FsSingleChar(c) => self.fs_char_split(c),
                 SplitMode::FsCharOrNewline(c) => self.fs_char_or_newline_split_utf8(c),
                 SplitMode::FsFieldPerChar => self.fs_all_split(),
                 SplitMode::FsPosixEmpty => self.fs_empty_posix_split(),
                 SplitMode::Fpat => {
-                    return self.fpat_regex_split(&symbols.fpat.to_bytes(), mode);
+                    return self.fpat_regex_split(&symbols.fpat.regex_source(mode), mode);
                 }
                 SplitMode::Fieldwidths => self.fieldwidths_split(),
             }
@@ -536,9 +536,7 @@ impl Record {
     ///   * `$0 = "xxab12"` is split as `$1 = "xx"`, `$2 = "12"`.
     fn fs_regex_split(&mut self, fs: &[u8], mode: ExecMode) -> Result<&mut Vec<Span>, RegexError> {
         let (raw, buf) = self.init_fields();
-        // `FS` is a string: its escapes (`"\\t"`) are still to decode.
-        let fs = lexer::unescape_regex(fs, mode == ExecMode::Posix);
-        regex::automaton(&fs, mode, false)?
+        regex::automaton(fs, mode, false)?
             .find_iter(&raw)
             .map(|m| m.map(|m| Span::new(m.start as u32, m.end as u32)))
             .process_results(|matches| {
@@ -584,8 +582,7 @@ impl Record {
         mode: ExecMode,
     ) -> Result<&mut Vec<Span>, RegexError> {
         let (raw, buf) = self.init_fields();
-        let fpat = lexer::unescape_regex(fpat, mode == ExecMode::Posix);
-        regex::automaton(&fpat, mode, false)?
+        regex::automaton(fpat, mode, false)?
             .find_iter(&raw)
             .map(|m| m.map(|m| Span::new(m.start as u32, m.end as u32)))
             .process_results(|matches| buf.extend(matches))?;
@@ -733,6 +730,8 @@ impl SplitMode {
     fn from_fs(fs: &Value, rs: &Value, mode: ExecMode) -> Self {
         match &*fs.to_bytes() {
             b" " => Self::FsWhitespace,
+            // `@/./` is any character, not a literal dot.
+            _ if fs.is_regex() => Self::FsRegex,
             fs if let Some(c) = exactly_one_char(fs) => Self::single_char(c, rs),
             b"" if let ExecMode::Posix = mode => Self::FsPosixEmpty,
             b"" => Self::FsFieldPerChar,
