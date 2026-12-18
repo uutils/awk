@@ -273,6 +273,9 @@ impl Interpreter<'_> {
         if rs_bytes.is_empty() {
             // Blank-line separated records (`RS = ""`).
             self.read_record_blank_lines(reader)
+        } else if rs.is_regex() {
+            // `@/./` is a regexp even though it is a single character.
+            self.read_record_regex(&rs.regex_source(self.mode), reader)
         } else if self.mode == ExecMode::Posix {
             // POSIX: never a regexp — only the first character (or first byte).
             if let Some(c) = first_char(rs_bytes) {
@@ -284,7 +287,7 @@ impl Interpreter<'_> {
             self.read_record_until_char(c, reader)
         } else {
             // Multi-character (or non-UTF-8) `RS` is a regexp (gawk extension).
-            self.read_record_regex(rs_bytes, reader)
+            self.read_record_regex(&rs.regex_source(self.mode), reader)
         }
     }
 
