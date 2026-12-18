@@ -1872,6 +1872,163 @@ fn uninitialized_value_compares_as_zero_with_a_number() {
 }
 
 #[test]
+fn fields_that_look_like_numbers_compare_as_numbers() {
+    // Fields are numeric strings: they compare numerically with numbers and
+    // with each other, and as strings against string constants.
+    ucmd()
+        .arg("{ print ($1 > $2), ($1 > 1100) }")
+        .pipe_in("12 9\n")
+        .succeeds()
+        .stdout_only("1 0\n");
+    ucmd()
+        .arg("{ print ($1 == 0), ($2 == 0), ($3 == 0), ($4 == 0) }")
+        .pipe_in("abc 0 0.0 -0\n")
+        .succeeds()
+        .stdout_only("0 1 1 1\n");
+    ucmd()
+        .arg("{ print ($1 == 5), ($2 == 100), ($3 < 1) }")
+        .pipe_in("+5 1e2 x\n")
+        .succeeds()
+        .stdout_only("1 1 0\n");
+    ucmd()
+        .arg(r#"{ print ($2 == 0), ($2 == "") }"#)
+        .pipe_in("x\n")
+        .succeeds()
+        .stdout_only("0 1\n");
+    ucmd()
+        .arg("{ print typeof($1), typeof($2) }")
+        .pipe_in("x 10\n")
+        .succeeds()
+        .stdout_only("string strnum\n");
+    ucmd()
+        .arg(r#"{ print ($1 ? "t" : "f"), ($2 ? "t" : "f"), ($3 ? "t" : "f") }"#)
+        .pipe_in("0 0.0 0x1\n")
+        .succeeds()
+        .stdout_only("f f t\n");
+    // An empty record and a field past NF are "" and not numbers.
+    ucmd()
+        .arg(r#"{ print ($0 == 0), ($1 == 0), ($0 == "") }"#)
+        .pipe_in("\n")
+        .succeeds()
+        .stdout_only("0 0 1\n");
+    ucmd()
+        .arg(r#"{ print ($0 == 12), ($0 < 2), ($1 == " 12") }"#)
+        .pipe_in(" 12 \n")
+        .succeeds()
+        .stdout_only("1 0 0\n");
+}
+
+#[test]
+fn assigned_string_field_keeps_comparing_as_a_string() {
+    // A field assigned a string constant stays a string; one assigned a
+    // number, or re-read from the record text, compares as a number again.
+    ucmd()
+        .arg(r#"{ $1 = "12"; print ($1 > 1100), ($1 == 12); $2 = 12; print ($2 > 1100); $0 = $0; print ($1 > 1100) }"#)
+        .pipe_in("x y\n")
+        .succeeds()
+        .stdout_only("1 1\n0\n0\n");
+}
+
+#[test]
+fn field_assigned_a_number_compares_as_that_number() {
+    ucmd()
+        .arg("{ $1 = 0.1 + 0.2; print ($1 == 0.3) }")
+        .pipe_in("x\n")
+        .succeeds()
+        .stdout_only("0\n");
+}
+
+#[test]
+fn field_assigned_a_number_is_a_number() {
+    ucmd()
+        .arg("{ $1 = 12; print typeof($1) }")
+        .pipe_in("x\n")
+        .succeeds()
+        .stdout_only("number\n");
+    ucmd()
+        .arg("{ $1++; $3 = 5; $4 = $2; print typeof($1), typeof($2), typeof($3), typeof($4) }")
+        .pipe_in("1 7\n")
+        .succeeds()
+        .stdout_only("number strnum number strnum\n");
+    ucmd()
+        .arg("{ $1 = 12; NF = 1; print typeof($1), typeof($0); $0 = $0; print typeof($1) }")
+        .pipe_in("x y\n")
+        .succeeds()
+        .stdout_only("number string\nstrnum\n");
+    ucmd()
+        .arg(r"NR == 1 { $1 = 12 } NR == 2 { print typeof($1) }")
+        .pipe_in("5\n5\n")
+        .succeeds()
+        .stdout_only("strnum\n");
+}
+
+#[test]
+#[ignore = "known difference: an empty or missing field is a string, not unassigned"]
+fn missing_field_is_unassigned_but_compares_as_a_string() {
+    ucmd()
+        .arg(r#"{ x = $2; print typeof($2), typeof(x), ($2 == 0), ($2 == ""); NF = 3; print typeof($3) }"#)
+        .pipe_in("a\n")
+        .succeeds()
+        .stdout_only("unassigned unassigned 0 1\nunassigned\n");
+}
+
+#[test]
+fn record_assigned_a_number_is_a_number() {
+    ucmd()
+        .arg("{ $0 = 12; print typeof($0), typeof($1) }")
+        .pipe_in("x\n")
+        .succeeds()
+        .stdout_only("number strnum\n");
+}
+
+#[test]
+fn record_assigned_a_string_compares_as_a_string() {
+    // "00E0" looks like the number 0, but $0 assigned a string
+    // constant is that string, so it is true. Its fields are split from the
+    // text and are numeric strings again.
+    ucmd()
+        .arg(r#"BEGIN { $0 = "00E0"; print ($0 && 1), ($0 != ""), ($1 && 1); $1 = "00E0"; print ($1 && 1) }"#)
+        .succeeds()
+        .stdout_only("1 1 0\n1\n");
+    ucmd()
+        .arg(r#"{ $0 = "9"; print ($0 < 10), ($1 < 10); x = $1; $0 = x; print ($0 < 10) }"#)
+        .pipe_in("x\n")
+        .succeeds()
+        .stdout_only("0 1\n1\n");
+}
+
+#[test]
+fn rebuilt_record_compares_as_a_string() {
+    // Assigning a field or NF rebuilds $0 as a string, while each field keeps
+    // its own type.
+    ucmd()
+        .arg("{ $1 = $1; print ($0 < 10), ($1 < 10); NF = 1; print ($0 < 10) }")
+        .pipe_in("9\n")
+        .succeeds()
+        .stdout_only("0 1\n0\n");
+    ucmd()
+        .arg("{ $1 = 0; print ($0 ? \"t\" : \"f\"), ($1 ? \"t\" : \"f\") }")
+        .pipe_in("x\n")
+        .succeeds()
+        .stdout_only("t f\n");
+}
+
+#[test]
+fn next_record_is_a_numeric_string_again() {
+    ucmd()
+        .arg(r#"NR == 1 { $0 = "5" } NR == 2 { print ($0 < 10) }"#)
+        .pipe_in("5\n5\n")
+        .succeeds()
+        .stdout_only("1\n");
+    // A field assigned a string does not stay a string in the next record.
+    ucmd()
+        .arg(r#"NR == 1 { $1 = "5" } NR == 2 { print ($1 < 10) }"#)
+        .pipe_in("5\n5\n")
+        .succeeds()
+        .stdout_only("1\n");
+}
+
+#[test]
 fn string_to_number_uses_leading_numeric_prefix() {
     ucmd()
         .arg(
