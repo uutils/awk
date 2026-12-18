@@ -21,7 +21,7 @@ use crate::{
     ir::{BuiltInVar, UserNonLocal},
     vm::{
         Function, regex,
-        types::{ArrayMap, Value},
+        types::{ArrayMap, FieldKind, Value},
     },
 };
 
@@ -110,6 +110,8 @@ pub struct SymbolTable<'a> {
 pub struct Record {
     raw: Vec<u8>,
     fields: Option<Vec<Span>>,
+    field_kinds: Vec<FieldKind>,
+    dollar_zero_kind: FieldKind,
     split_mode: SplitMode,
     /// Parsed `FIELDWIDTHS` designators; filled on assignment, used per record.
     fieldwidths: Vec<FieldWidth>,
@@ -607,10 +609,13 @@ impl Record {
         symbols: &mut SymbolTable<'a>,
         mode: ExecMode,
     ) -> Result<Value<'a>, RegexError> {
-        self.get_raw(n, symbols, mode).map(|val| match val {
-            Some(val) => Value::new_string(val.into()),
-            None => Value::new_unassigned(),
-        })
+        let kind = if n == 0 {
+            self.dollar_zero_kind
+        } else {
+            self.field_kinds.get(n).copied().unwrap_or(FieldKind::Input)
+        };
+        let text = self.get_raw(n, symbols, mode)?;
+        Ok(text.map_or_else(Value::new_missing_field, |text| kind.read(text)))
     }
 
     /// Overwrites the `n`th field with `val`, and reconstructs the record with
@@ -634,6 +639,8 @@ impl Record {
     /// Rewrites the entire record and invalidates the field splits.
     fn write_record_raw(&mut self, val: Value) {
         self.fields = None;
+        self.field_kinds.clear();
+        self.dollar_zero_kind = FieldKind::of(&val);
         self.raw.clear();
         val.write_string(&mut self.raw);
     }
@@ -680,11 +687,20 @@ impl Record {
         // If writing out-of-bounds, we grow the record by one OFS each and
         // materialize empty fields. This is partly why re-splitting isn't
         // idempotent, as a regex engine could eat up the consecutive FSs.
-        if at >= fields.len() {
+        let old_len = fields.len();
+        if at >= old_len {
             let raw_len = self.raw.len();
             fields.resize(at + 1, Span::from(raw_len..raw_len));
         } else if truncate {
             fields.truncate(at + 1);
+        }
+        let kind = new.map_or(FieldKind::Input, FieldKind::of);
+        if !self.field_kinds.is_empty() || kind != FieldKind::Input || at >= old_len {
+            self.field_kinds.resize(old_len, FieldKind::Input);
+            self.field_kinds.resize(fields.len(), FieldKind::Missing);
+            if new.is_some() {
+                self.field_kinds[at] = kind;
+            }
         }
 
         let mut ofs = SmallVec::<[u8; 16]>::new_const();
@@ -705,6 +721,7 @@ impl Record {
             *span = Span::from(start..buf.len());
         }
         fields[0] = Span::from(0..buf.len());
+        self.dollar_zero_kind = FieldKind::Text;
 
         self.raw = buf;
         self.fields = Some(fields);
@@ -718,6 +735,8 @@ impl Record {
     pub fn clear(&mut self) {
         self.raw.clear();
         self.fields = None;
+        self.field_kinds.clear();
+        self.dollar_zero_kind = FieldKind::Input;
     }
 
     pub fn write_new(&mut self) -> &mut Vec<u8> {
