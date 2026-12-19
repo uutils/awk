@@ -249,6 +249,20 @@ impl<'a> Value<'a> {
         self.0.to_bool()
     }
 
+    /// Whether the value is a string that is not a numeric string, such as a
+    /// string constant. A field assigned one keeps comparing as a string.
+    pub const fn is_plain_string(&self) -> bool {
+        matches!(self.0, AwkValue::String(_) | AwkValue::Str(_))
+    }
+
+    /// Whether the value is a number, not a numeric string.
+    pub const fn is_number(&self) -> bool {
+        matches!(
+            self.0,
+            AwkValue::Float(_) | AwkValue::Int(_) | AwkValue::Bool(_)
+        )
+    }
+
     #[inline(always)]
     pub fn as_str(&self) -> Option<&[u8]> {
         self.0.as_str()

@@ -110,9 +110,35 @@ pub struct SymbolTable<'a> {
 pub struct Record {
     raw: Vec<u8>,
     fields: Option<Vec<Span>>,
+    /// Indexed like `fields`: what each field was assigned, if anything.
+    field_kinds: Vec<FieldKind>,
+    /// What `$0` was assigned; a record rebuilt from its fields is text.
+    dollar_zero_kind: FieldKind,
     split_mode: SplitMode,
     /// Parsed `FIELDWIDTHS` designators; filled on assignment, used per record.
     fieldwidths: Vec<FieldWidth>,
+}
+
+/// How a field reads back: from its text, or as the value it was assigned.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum FieldKind {
+    /// Split from the record: a numeric string if it looks like a number.
+    #[default]
+    Input,
+    Text,
+    Number(f64),
+}
+
+impl FieldKind {
+    fn of(val: &Value) -> Self {
+        if val.is_plain_string() {
+            Self::Text
+        } else if val.is_number() {
+            Self::Number(val.to_num())
+        } else {
+            Self::Input
+        }
+    }
 }
 
 // TODO: add variants for overridden modes (GNU CSV ext) and/or to `ExecMode`.
@@ -456,6 +482,7 @@ impl Record {
     /// Used to be yet another monad, but we don't need to wrap everything in
     /// closures if we already have the `Option` monad internally.
     fn init_fields(&mut self) -> (&mut Vec<u8>, &mut Vec<Span>) {
+        self.field_kinds.clear();
         let buf = self.fields.get_or_insert_default();
         buf.clear();
         buf.push(Span::from(0..self.raw.len())); // $0
@@ -601,15 +628,24 @@ impl Record {
     }
 
     /// Materializes the value of the `n`th field. Splits the fields if unsplit.
+    /// A field assigned a string or a number reads back as one; otherwise it is
+    /// a numeric string if it looks like a number.
     pub fn get_val<'a>(
         &mut self,
         n: usize,
         symbols: &mut SymbolTable<'a>,
         mode: ExecMode,
     ) -> Result<Value<'a>, RegexError> {
-        self.get_raw(n, symbols, mode).map(|val| match val {
-            Some(val) => Value::new_string(val.into()),
-            None => Value::new_unassigned(),
+        let kind = if n == 0 {
+            self.dollar_zero_kind
+        } else {
+            self.field_kinds.get(n).copied().unwrap_or_default()
+        };
+        self.get_raw(n, symbols, mode).map(|val| match (val, kind) {
+            (Some(_), FieldKind::Number(num)) => Value::new_num(num),
+            (Some(val), FieldKind::Text) => Value::new_string(val.into()),
+            (Some(val), FieldKind::Input) => Value::new_input_string(val.into()),
+            (None, _) => Value::new_str(b""),
         })
     }
 
@@ -634,6 +670,8 @@ impl Record {
     /// Rewrites the entire record and invalidates the field splits.
     fn write_record_raw(&mut self, val: Value) {
         self.fields = None;
+        self.field_kinds.clear();
+        self.dollar_zero_kind = FieldKind::of(&val);
         self.raw.clear();
         val.write_string(&mut self.raw);
     }
@@ -686,6 +724,13 @@ impl Record {
         } else if truncate {
             fields.truncate(at + 1);
         }
+        let kind = new.map_or(FieldKind::Input, FieldKind::of);
+        if !self.field_kinds.is_empty() || kind != FieldKind::Input {
+            self.field_kinds.resize(fields.len(), FieldKind::Input);
+            if new.is_some() {
+                self.field_kinds[at] = kind;
+            }
+        }
 
         let mut ofs = SmallVec::<[u8; 16]>::new_const();
         symbols.ofs.write_string(&mut ofs);
@@ -705,6 +750,8 @@ impl Record {
             *span = Span::from(start..buf.len());
         }
         fields[0] = Span::from(0..buf.len());
+        // A record rebuilt from its fields is a string, as in gawk and onetrue.
+        self.dollar_zero_kind = FieldKind::Text;
 
         self.raw = buf;
         self.fields = Some(fields);
@@ -718,6 +765,8 @@ impl Record {
     pub fn clear(&mut self) {
         self.raw.clear();
         self.fields = None;
+        self.field_kinds.clear();
+        self.dollar_zero_kind = FieldKind::Input;
     }
 
     pub fn write_new(&mut self) -> &mut Vec<u8> {
