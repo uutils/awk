@@ -41,7 +41,6 @@ macro_rules! test_parser {
             $(begin_file: $begin_file:expr,)?
             $(end_file:   $end_file:expr,)?
             $(rules:      $rules:tt,)?
-            $(concurrent: $concurrent:tt,)?
             $(functions:  $functions:expr,)?
         }
     ) => {
@@ -58,7 +57,6 @@ macro_rules! test_parser {
             let mut begin_file: &[&str]                         = &[];
             let mut end_file:   &[&str]                         = &[];
             let mut rules:      &[(Option<&str>, Option<&str>)] = &[];
-            let mut concurrent: &[(Option<&str>, Option<&str>)] = &[];
             let mut functions:  &[(&str, &[&str], &str)]        = &[];
 
             $(loads      = &$loads;)?
@@ -67,7 +65,6 @@ macro_rules! test_parser {
             $(begin_file = &$begin_file;)?
             $(end_file   = &$end_file;)?
             $(rules      = test_parser!(@internal parse_mapping $rules);)?
-            $(concurrent = test_parser!(@internal parse_mapping $concurrent);)?
             $(functions  = &$functions;)?
 
             test_parser!(
@@ -94,7 +91,7 @@ macro_rules! test_parser {
                         b.actions.as_ref().map(|x| format!("{x:?}")).as_deref()
                     );
                 };
-                rules, concurrent
+                rules
             );
             test_parser!(
                 @internal check |((e_name, e_args, e_body), (name, fun))| {
@@ -229,11 +226,6 @@ pub fn ast_signature(ast: &Ast) -> String {
         let pattern = rule.pattern.as_ref().map(|p| format!("{p:?}"));
         let actions = rule.actions.as_ref().map(|a| format!("{a:?}"));
         let _ = writeln!(out, "rule:({pattern:?},{actions:?})");
-    }
-    for rule in &ast.concurrent {
-        let pattern = rule.pattern.as_ref().map(|p| format!("{p:?}"));
-        let actions = rule.actions.as_ref().map(|a| format!("{a:?}"));
-        let _ = writeln!(out, "concurrent:({pattern:?},{actions:?})");
     }
     for body in &ast.end_file {
         let _ = writeln!(out, "end_file:{body:?}");

@@ -4,16 +4,17 @@
 // files that was distributed with this source code.
 
 use std::{
+    collections::VecDeque,
     convert::Infallible,
     fs::File,
     io::{self, BufRead, BufReader, IsTerminal, Read, Result, StdinLock, Write, stderr, stdin},
-    mem::ManuallyDrop,
+    mem::{self, ManuallyDrop},
     path::Path,
     process::exit,
 };
 
 use interpreter::{
-    Bytecode, CodeRange, CtrlSig, Interpreter, InterpreterError, Signal, Task,
+    Bytecode, CodeRange, CtrlSig, Interpreter, InterpreterError, Signal, TaskId,
     io::{IoRequest, IoResponse, StreamId},
 };
 use parser::DiagnosticStore;
@@ -23,17 +24,31 @@ use crate::{
     utils::{AWK_FATAL_CODE, exit_err},
 };
 
+/// synchronous runtime. async is tbd, but I have lots of ideas :)
 pub struct AwkRt<'a, 'b> {
     intrp: &'b mut Interpreter<'a>,
-    /// The task every rule chunk runs on. Today the driver is sequential, so a
-    /// single task is reused (see [`Task::recycle`]); a concurrent driver
-    /// would keep a set of these instead.
-    task: Task<'a>,
+    /// Queue of tasks.
+    spawned: VecDeque<SyncTask>,
+    main_task: TaskId,
     // Owned (not `&'a Bytecode<'a>`) so arena-invariant values like
     // `Rc<RefCell<_>>` arrays do not force a self-borrow of a local.
     bc: Bytecode<'a>,
     queue: &'a [ArgQueueItem],
     diagnostics: DiagnosticStore,
+}
+
+struct RtTask<W> {
+    inner: TaskId,
+    waker: Option<W>,
+}
+
+/// In the sync runtime, we use the waker to store the I/O response directly.
+type SyncTask = RtTask<Result<IoResponse>>;
+
+impl<W> From<TaskId> for RtTask<W> {
+    fn from(task: TaskId) -> Self {
+        Self { inner: task, waker: None }
+    }
 }
 
 impl<'a, 'b> AwkRt<'a, 'b> {
@@ -43,9 +58,10 @@ impl<'a, 'b> AwkRt<'a, 'b> {
         queue: &'a [ArgQueueItem],
         diagnostics: DiagnosticStore,
     ) -> Self {
-        let task = intrp.spawn(CodeRange::default());
+        let spawned = VecDeque::new();
+        let main_task = intrp.spawn(CodeRange::default());
         intrp.set_stdout_tty(stdout().is_terminal());
-        Self { intrp, task, bc, queue, diagnostics }
+        Self { intrp, spawned, main_task, bc, queue, diagnostics }
     }
 
     pub fn main_event_loop(&mut self) -> Result<()> {
@@ -73,12 +89,32 @@ impl<'a, 'b> AwkRt<'a, 'b> {
 
     /// Runs `code` to completion, dispatching I/O signals from the VM.
     fn drive(&mut self, code: CodeRange) -> Result<CtrlSig> {
-        self.task.recycle(code);
-        let mut wake = None;
+        self.main_task.recycle(self.intrp, code);
+        self.drive_task(self.main_task.into())
+    }
+
+    fn drive_task(&mut self, mut task: SyncTask) -> Result<CtrlSig> {
+        let root_task = task.inner;
         loop {
-            match self.intrp.poll(&mut self.task, &self.bc, wake.take()) {
-                Ok(Signal::Suspend(req)) => wake = Some(self.perform_io(&req)),
-                Ok(Signal::Terminal(t)) => return Ok(t),
+            match self.intrp.poll(task.inner, &self.bc, task.waker.take()) {
+                Ok(Signal::Suspend(req)) => {
+                    task.waker = Some(self.perform_io(&req));
+                    cycle(&mut self.spawned, &mut task);
+                }
+                Ok(Signal::Terminal(t)) => {
+                    if task.inner == root_task || matches!(t, CtrlSig::Exit(_)) {
+                        return Ok(t);
+                    }
+                    task = self.spawned.pop_front().unwrap();
+                }
+                Ok(Signal::Spawn(task)) => self.spawned.push_back(task.into()),
+                Ok(Signal::Joined(id)) => {
+                    if let Some(pos) = self.spawned.iter().position(|task| task.inner == id) {
+                        task.waker = self.spawned[pos].waker.take();
+                        self.spawned.remove(pos);
+                    }
+                }
+                Ok(Signal::Yield) => cycle(&mut self.spawned, &mut task),
                 Err(err) => return self.report(&err),
             }
         }
@@ -139,14 +175,28 @@ impl<'a, 'b> AwkRt<'a, 'b> {
 
     /// Runs the END rules and exits. `code` is the status of an earlier `exit`, if any; a bare
     /// `exit` in END keeps it, and with neither the status is 0.
-    pub fn end_event_loop(&mut self, code: Option<i32>) -> Result<Infallible> {
+    pub fn end_event_loop(&mut self, mut code: Option<i32>) -> Result<Infallible> {
+        code = self.drive_all_tasks(code)?;
         match self.drive(self.bc.end_code())? {
-            CtrlSig::Exit(end_code) => self.finish(end_code.or(code).unwrap_or(0)),
-            CtrlSig::End => self.finish(code.unwrap_or(0)),
+            CtrlSig::Exit(end_code) => code = end_code.or(code),
+            CtrlSig::End => {}
             sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
-                Err(misplaced_ctrl_sig(&sig, "END").into())
+                return Err(misplaced_ctrl_sig(&sig, "END").into());
             }
         }
+        // END may have spawned tasks too.
+        code = self.drive_all_tasks(code)?;
+        self.finish(code.unwrap_or(0))
+    }
+
+    /// Runs every queued task and returns an exit status.
+    fn drive_all_tasks(&mut self, mut code: Option<i32>) -> Result<Option<i32>> {
+        while let Some(task) = self.spawned.pop_front() {
+            if let CtrlSig::Exit(other) = self.drive_task(task)? {
+                code = other.or(code);
+            }
+        }
+        Ok(code)
     }
 
     /// Executes the user's regular rules. Will consume the arguments queue and dispatch as needed.
@@ -224,6 +274,13 @@ impl<'a, 'b> AwkRt<'a, 'b> {
             }
             _ => todo!(),
         }
+    }
+}
+
+fn cycle<T>(queue: &mut VecDeque<T>, value: &mut T) {
+    if let Some(front) = queue.front_mut() {
+        mem::swap(front, value);
+        queue.rotate_left(1);
     }
 }
 
