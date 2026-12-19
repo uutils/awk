@@ -46,11 +46,12 @@ pub struct Args {
         short = 'd',
         long,
         num_args = 0..=1,
+        require_equals = true,
         default_missing_value = "./awkvars.out",
         help = "[default value, if empty: `./awkvars.out`]"
     )]
     pub dump_variables: Option<PathBuf>,
-    #[arg(short = 'D', long, num_args = 0..=1, default_missing_value = "", value_parser = parse_debug_mode)]
+    #[arg(short = 'D', long, num_args = 0..=1, require_equals = true, default_missing_value = "", value_parser = parse_debug_mode)]
     pub debug: Option<DebugMode>,
     #[arg(short = 'E', long)]
     pub exec: Option<PathBuf>,
@@ -62,7 +63,7 @@ pub struct Args {
     pub trace: bool,
     #[arg(short = 'l', long)]
     pub load: Vec<OsString>,
-    #[arg(short = 'L', long, num_args = 0..=1, default_missing_value = "basic", value_enum)]
+    #[arg(short = 'L', long, num_args = 0..=1, require_equals = true, default_missing_value = "basic", value_enum)]
     pub lint: Vec<LintMode>,
     #[arg(short = 'M', long)]
     pub bignum: bool,
@@ -73,6 +74,7 @@ pub struct Args {
     #[arg(short = 'o',
          long,
          num_args = 0..=1,
+         require_equals = true,
          default_missing_value = "./awkprof.out",
          help = "[default value, if empty: `./awkprof.out`]"
      )]
@@ -84,6 +86,7 @@ pub struct Args {
     #[arg(short = 'p',
         long,
         num_args = 0..=1,
+        require_equals = true,
         default_missing_value = "./awkprof.out",
         help = "[default value, if empty: `./awkprof.out`]"
     )]
@@ -147,7 +150,7 @@ impl Args {
 /// give an empty FS, but awk keeps it. A separate value is read verbatim.
 ///
 /// Only the arguments clap parses as options are rewritten. An option's value
-/// in the next argument, as in `-d vars.out`, is left alone, and so is
+/// in the next argument, as in `-v x=1`, is left alone, and so is
 /// everything from `--` or the first operand on: in `awk '{}' -F=`, `-F=` is
 /// an input file.
 fn split_attached_equals(
@@ -176,14 +179,21 @@ fn split_attached_equals(
                 && cmd.get_arguments().any(|opt| {
                     opt.get_long().is_some_and(|name| name.as_bytes() == long)
                         && opt.get_action().takes_values()
+                        && !opt.is_require_equals_set()
                 });
             out.push(arg);
             continue;
         }
-        let (split, next) = split_short_cluster(cmd, bytes);
+        let (fix, next) = split_short_cluster(cmd, bytes);
         value_next = next;
-        match split {
-            Some(at) => {
+        match fix {
+            Some(ClusterFix::Equals(at)) => {
+                let mut fixed = bytes.to_vec();
+                fixed.insert(at, b'=');
+                // SAFETY: only an ASCII byte was inserted between two characters.
+                out.push(unsafe { OsString::from_encoded_bytes_unchecked(fixed) });
+            }
+            Some(ClusterFix::Split(at)) => {
                 let (flags, value) = bytes.split_at(at);
                 // SAFETY: both halves of an encoded string split just before an
                 // ASCII `=` are valid encoded strings.
@@ -201,11 +211,19 @@ fn split_attached_equals(
     out
 }
 
-/// Reads a cluster of short options such as `-cF=`. Returns where its value
-/// starts if a value-taking option has an attached value that starts with
-/// `=`, and whether the cluster ends with an option that takes its value
-/// from the next argument.
-fn split_short_cluster(cmd: &clap::Command, cluster: &[u8]) -> (Option<usize>, bool) {
+/// How to rewrite a short option cluster for clap.
+enum ClusterFix {
+    /// Move the attached value that starts at this index into its own argument.
+    Split(usize),
+    /// Insert the `=` clap needs before this index: `-Lfatal` is `-L=fatal`.
+    Equals(usize),
+}
+
+/// Reads a cluster of short options such as `-cF=` or `-bLfatal`. Returns how
+/// to rewrite it, and whether it ends with an option that takes its value from
+/// the next argument. An option with an optional value only takes an attached
+/// one, as gawk does, and clap wants that after an `=`.
+fn split_short_cluster(cmd: &clap::Command, cluster: &[u8]) -> (Option<ClusterFix>, bool) {
     for (at, &flag) in cluster.iter().enumerate().skip(1) {
         let Some(opt) = cmd
             .get_arguments()
@@ -217,11 +235,14 @@ fn split_short_cluster(cmd: &clap::Command, cluster: &[u8]) -> (Option<usize>, b
         if !opt.get_action().takes_values() {
             continue;
         }
-        return match cluster.get(at + 1) {
-            None => (None, true),
-            Some(b'=') => (Some(at + 1), false),
-            Some(_) => (None, false),
+        let fix = match cluster.get(at + 1) {
+            None => return (None, !opt.is_require_equals_set()),
+            Some(b'=') if opt.is_require_equals_set() => None,
+            Some(b'=') => Some(ClusterFix::Split(at + 1)),
+            Some(_) if opt.is_require_equals_set() => Some(ClusterFix::Equals(at + 1)),
+            Some(_) => None,
         };
+        return (fix, false);
     }
     (None, false)
 }
@@ -476,12 +497,10 @@ mod tests {
 
     #[test]
     fn attached_field_separator_after_an_optional_value() {
-        // -d, -L and the like take a value only if it is attached or the next
-        // argument does not look like an option, so `-F=` is still -F.
+        // -d, -L and the like take a value only if it is attached, so `-F=` is still -F.
         for argv in [
             &["awk", "-d", "-F=", "{}"][..],
             &["awk", "-dvars.out", "-F=", "{}"],
-            &["awk", "-d", "vars.out", "-F=", "{}"],
             &["awk", "-Lfatal", "-F=", "{}"],
             &["awk", "--lint", "-F=", "{}"],
             &["awk", "--lint=fatal", "-F=", "{}"],
@@ -492,6 +511,43 @@ mod tests {
                 "{argv:?}"
             );
         }
+        // A separate value is not the option's: `vars.out` is the program text
+        // and `-F=` after it is an input.
+        let args = Args::try_parse_args(["awk", "-d", "vars.out", "-F=", "{}"]).unwrap();
+        assert_eq!(args.code.as_deref(), Some(OsStr::new("vars.out")));
+        assert!(args.assign.iter().all(|kv| !matches!(kv.var, Variable::Fs)));
+        assert!(matches!(
+            &args.read_queue[..],
+            [ArgQueueItem::File(a), ArgQueueItem::File(b)]
+                if a == Path::new("-F=") && b == Path::new("{}")
+        ));
+    }
+
+    #[test]
+    fn optional_value_after_a_separate_one_is_attached() {
+        for argv in [
+            &["awk", "--source", "{}", "-Lfatal"][..],
+            &["awk", "--assign", "x=1", "-Lfatal", "{}"],
+            &["awk", "-bLfatal", "{}"],
+            &["awk", "-v", "x=1", "-Lfatal", "{}"],
+        ] {
+            let args = Args::try_parse_args(argv).unwrap();
+            assert_eq!(args.lint, [LintMode::Fatal], "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn optional_value_options_do_not_take_the_next_argument() {
+        // The program text follows `--lint`, so what comes after it is an input.
+        let args = Args::try_parse_args(["awk", "--lint", "{}", "-F="]).unwrap();
+        assert!(args.assign.iter().all(|kv| !matches!(kv.var, Variable::Fs)));
+        assert!(matches!(
+            &args.read_queue[..],
+            [ArgQueueItem::File(path)] if path == Path::new("-F=")
+        ));
+        // An attached value after `=` is kept whole.
+        let args = Args::try_parse_args(["awk", "-L=fatal", "{}"]).unwrap();
+        assert_eq!(args.lint, [LintMode::Fatal]);
     }
 
     #[test]
