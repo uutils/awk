@@ -675,7 +675,7 @@ mod printf {
                 "{f}: {res:?}"
             );
         }
-        for f in ["%1$%|%d", "%1$k|%d"] {
+        for f in ["%1$%|%d", "%1$k|%d", "%d|%1$%|%d", "%d|%1$%|%1$d"] {
             let res = fmt(f.as_bytes(), &[num(4.)]);
             assert!(
                 matches!(res, Err(FormatError::MixedPositional)),

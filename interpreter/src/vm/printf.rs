@@ -61,7 +61,7 @@ struct Spec {
 struct Args<'v, 'a> {
     values: &'v [Value<'a>],
     next: usize,
-    positional: Option<bool>,
+    seen_position: bool,
     mode: ExecMode,
 }
 
@@ -74,8 +74,12 @@ impl<'v, 'a> Args<'v, 'a> {
 
     /// Returns `selected` by a position, or else the next argument.
     fn take(&mut self, selected: Option<&'v Value<'a>>) -> Result<&'v Value<'a>, FormatError> {
-        let is_positional = selected.is_some();
-        if *self.positional.get_or_insert(is_positional) != is_positional {
+        let mixed = if selected.is_some() {
+            self.next > 0
+        } else {
+            self.seen_position
+        };
+        if mixed {
             return Err(FormatError::MixedPositional);
         }
         if let Some(arg) = selected {
@@ -88,7 +92,7 @@ impl<'v, 'a> Args<'v, 'a> {
     }
 
     /// The argument for a `*`: positional only as `*N$`.
-    fn star(&mut self, fmt: &[u8], i: &mut usize, has_position: bool) -> Result<i64, FormatError> {
+    fn star(&mut self, fmt: &[u8], i: &mut usize) -> Result<i64, FormatError> {
         if self.mode == ExecMode::Posix {
             return Ok(self.take(None)?.to_num() as i64);
         }
@@ -98,7 +102,6 @@ impl<'v, 'a> Args<'v, 'a> {
             None if fmt.get(*i).is_some_and(u8::is_ascii_digit) => {
                 return Err(FormatError::StarDigitsWithoutDollar);
             }
-            None if has_position => return Err(FormatError::MixedPositional),
             None => self.take(None)?,
         };
         Ok(arg.to_num() as i64)
@@ -112,7 +115,7 @@ pub(crate) fn format(
     mode: ExecMode,
     out: &mut Vec<u8>,
 ) -> Result<(), FormatError> {
-    let mut args = Args { values: args, next: 0, positional: None, mode };
+    let mut args = Args { values: args, next: 0, seen_position: false, mode };
     let mut i = 0;
     while let Some(off) = memchr::memchr(b'%', &fmt[i..]) {
         out.extend_from_slice(&fmt[i..i + off]);
@@ -124,7 +127,7 @@ pub(crate) fn format(
         while let Some(&flag) = fmt.get(i) {
             if let Some(n) = read_position(fmt, &mut i, mode)? {
                 arg = Some(args.at(n)?);
-                args.positional.get_or_insert(true);
+                args.seen_position = true;
                 continue;
             }
             match flag {
@@ -136,7 +139,7 @@ pub(crate) fn format(
                 b'\'' => {}
                 b'*' => {
                     i += 1;
-                    let width = args.star(fmt, &mut i, arg.is_some())?;
+                    let width = args.star(fmt, &mut i)?;
                     spec.minus |= width < 0;
                     spec.width = usize::try_from(width.unsigned_abs()).unwrap_or(usize::MAX);
                     continue;
@@ -152,7 +155,7 @@ pub(crate) fn format(
             i += 1;
             spec.prec = if fmt.get(i) == Some(&b'*') {
                 i += 1;
-                let prec = args.star(fmt, &mut i, arg.is_some())?;
+                let prec = args.star(fmt, &mut i)?;
                 (prec >= 0).then(|| usize::try_from(prec).unwrap_or(usize::MAX))
             } else {
                 Some(read_number(fmt, &mut i))
