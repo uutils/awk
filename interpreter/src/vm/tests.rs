@@ -581,6 +581,10 @@ mod printf {
             Err(FormatError::TooLarge)
         ));
         assert!(matches!(
+            fmt(b"%.*d|", &[num(4_294_967_297.), num(1.)]),
+            Err(FormatError::TooLarge)
+        ));
+        assert!(matches!(
             fmt(b"%*s|", &[num(-3e9), text(b"a")]),
             Err(FormatError::TooLarge)
         ));

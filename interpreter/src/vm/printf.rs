@@ -120,7 +120,8 @@ pub(crate) fn format(fmt: &[u8], args: &[Value<'_>], out: &mut Vec<u8>) -> Resul
             i += 1;
             spec.prec = if fmt.get(i) == Some(&b'*') {
                 i += 1;
-                usize::try_from(args.star(fmt, &mut i)?).ok()
+                let prec = args.star(fmt, &mut i)?;
+                (prec >= 0).then(|| usize::try_from(prec).unwrap_or(usize::MAX))
             } else {
                 Some(read_number(fmt, &mut i))
             };
