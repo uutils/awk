@@ -2913,7 +2913,7 @@ fn printf_position_zero_is_fatal() {
             .arg(format!(r#"BEGIN {{ printf "{format}", "a" }}"#))
             .fails_with_code(2)
             .no_stdout()
-            .stderr_does_not_contain("Not enough arguments");
+            .stderr_contains("positions start at 1");
     }
 }
 
@@ -2924,7 +2924,7 @@ fn printf_star_followed_by_digits_needs_a_dollar() {
             .arg(format!(r#"BEGIN {{ printf "{format}", 3, 42 }}"#))
             .fails_with_code(2)
             .no_stdout()
-            .stderr_does_not_contain("Not enough arguments");
+            .stderr_contains("must be a position");
     }
 }
 
@@ -2936,7 +2936,7 @@ fn printf_positions_are_fatal_in_posix_mode() {
                 .args(&[mode, &format!(r#"BEGIN {{ printf "{format}", "a" }}"#)])
                 .fails_with_code(2)
                 .no_stdout()
-                .stderr_does_not_contain("Not enough arguments");
+                .stderr_contains("not available with");
         }
     }
 }

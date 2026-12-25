@@ -34,12 +34,11 @@ pub enum FormatError {
     NotEnoughArgs,
     #[error("`printf` cannot mix `N$` positions with plain conversions in one format!")]
     MixedPositional,
-    // TODO: write the messages of these three errors.
-    #[error("{self:?}")]
+    #[error("`printf` argument positions start at 1, so `0$` is not valid!")]
     ZeroPosition,
-    #[error("{self:?}")]
+    #[error("A number after `*` in a `printf` format must be a position, like `*2$`!")]
     StarDigitsWithoutDollar,
-    #[error("{self:?}")]
+    #[error("`printf` positions like `1$` are not available with `--posix` or `--traditional`!")]
     PosixPosition,
     #[error("A `printf` width or precision is larger than 2147483647!")]
     TooLarge,
