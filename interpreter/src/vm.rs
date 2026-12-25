@@ -836,7 +836,7 @@ impl<'a> Interpreter<'a> {
         let flush = stream.fill_with(|buf| {
             if matches!(fun, Command::Printf) {
                 let (fmt, args) = range.split_first().ok_or(FormatError::NoFormat)?;
-                return printf::format(&fmt.to_bytes(), args, buf);
+                return printf::format(&fmt.to_bytes(), args, self.mode, buf);
             }
             if range.is_empty() {
                 buf.extend_from_slice(self.record.raw());

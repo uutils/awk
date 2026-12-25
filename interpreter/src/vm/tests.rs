@@ -232,17 +232,21 @@ fn numeric_string_rejects_text_that_is_not_only_a_number() {
 }
 
 mod printf {
-    use crate::vm::{FormatError, printf::format, types::Value};
+    use crate::vm::{ExecMode, FormatError, printf::format, types::Value};
 
     fn fmt(f: &[u8], args: &[Value<'_>]) -> Result<String, FormatError> {
+        fmt_mode(ExecMode::Uu, f, args)
+    }
+
+    fn fmt_mode(mode: ExecMode, f: &[u8], args: &[Value<'_>]) -> Result<String, FormatError> {
         let mut out = Vec::new();
-        format(f, args, &mut out)?;
+        format(f, args, mode, &mut out)?;
         Ok(String::from_utf8(out).expect("UTF-8 output"))
     }
 
     fn fmt_bytes(f: &[u8], args: &[Value<'_>]) -> Vec<u8> {
         let mut out = Vec::new();
-        format(f, args, &mut out).expect("format");
+        format(f, args, ExecMode::Uu, &mut out).expect("format");
         out
     }
 
@@ -631,10 +635,92 @@ mod printf {
             fmt(b"%2$s|", &[text(b"a")]),
             Err(FormatError::NotEnoughArgs)
         ));
+    }
+
+    #[test]
+    fn position_may_follow_flags() {
+        assert_eq!(
+            fmt(b"%-1$5d|%+1$d|%1$-5d|%-1$05d|%1$1$d|", &[num(3.)]).unwrap(),
+            "3    |+3|3    |3    |3|"
+        );
+    }
+
+    #[test]
+    fn position_is_checked_even_when_nothing_is_formatted() {
+        for f in ["%5$k", "%5$%", "%5$"] {
+            let res = fmt(f.as_bytes(), &[num(1.)]);
+            assert!(
+                matches!(res, Err(FormatError::NotEnoughArgs)),
+                "{f}: {res:?}"
+            );
+        }
+        for f in ["%1$%|%d", "%1$k|%d"] {
+            let res = fmt(f.as_bytes(), &[num(4.)]);
+            assert!(
+                matches!(res, Err(FormatError::MixedPositional)),
+                "{f}: {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn position_zero_is_an_error_even_when_nothing_is_formatted() {
+        for f in ["%0$s", "%00$s", "%$s", "%0$z", "%0$", "%*0$d", "%.*0$d"] {
+            let res = fmt(f.as_bytes(), &[num(3.), num(42.)]);
+            assert!(
+                matches!(res, Err(FormatError::ZeroPosition)),
+                "{f}: {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn digits_after_a_star_need_a_dollar() {
+        for f in ["%*5d", "%.*5d", "%*05d", "%*0d", "%*5%", "%*5", "%1$*5d"] {
+            for args in [&[][..], &[num(3.), num(42.)]] {
+                if f.starts_with("%1$") && args.is_empty() {
+                    continue;
+                }
+                let res = fmt(f.as_bytes(), args);
+                assert!(
+                    matches!(res, Err(FormatError::StarDigitsWithoutDollar)),
+                    "{f}: {res:?}"
+                );
+            }
+        }
         assert!(matches!(
-            fmt(b"%0$s|", &[text(b"a")]),
+            fmt(b"%*5$d", &[num(3.)]),
             Err(FormatError::NotEnoughArgs)
         ));
+    }
+
+    #[test]
+    fn flags_may_follow_a_star() {
+        assert_eq!(
+            fmt(b"%*-d|%*+d|", &[num(5.), num(42.), num(5.), num(42.)]).unwrap(),
+            "42   |  +42|"
+        );
+    }
+
+    #[test]
+    fn posix_mode_has_no_positions() {
+        for f in ["%1$s", "%0$s", "%$s", "%*1$d", "%-1$d", "%5$", "%1$%"] {
+            let res = fmt_mode(ExecMode::Posix, f.as_bytes(), &[num(3.)]);
+            assert!(
+                matches!(res, Err(FormatError::PosixPosition)),
+                "{f}: {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn posix_mode_width_digits_replace_a_star() {
+        let args = [num(3.), num(42.), num(7.)];
+        let posix = |f| fmt_mode(ExecMode::Posix, f, &args).unwrap();
+        assert_eq!(posix(b"%*5d|%d"), "   42|7");
+        assert_eq!(posix(b"%*05d|%d"), "00042|7");
+        assert_eq!(posix(b"%.*5d|%d"), "%.*5d|42");
+        assert_eq!(posix(b"%.*1$d|%d"), "%.*1$d|42");
     }
 
     #[test]

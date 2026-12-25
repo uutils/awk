@@ -2905,3 +2905,51 @@ fn printf_hexadecimal_floats() {
             "0x1p+0|0X1.FFP+7|0x1.92p+1|0x000000000000001p+0|0x1p+0    |+0x1p+0|0x1.p+0\n",
         );
 }
+
+#[test]
+fn printf_position_zero_is_fatal() {
+    for format in ["%0$s", "%00$s", "%1$s|%0$s", "%0$z", "%0$%", "%0$"] {
+        ucmd()
+            .arg(format!(r#"BEGIN {{ printf "{format}", "a" }}"#))
+            .fails_with_code(2)
+            .no_stdout()
+            .stderr_does_not_contain("Not enough arguments");
+    }
+}
+
+#[test]
+fn printf_star_followed_by_digits_needs_a_dollar() {
+    for format in ["%*5d", "%.*5d", "%*05d", "%*5%", "%*5", "%1$*5d"] {
+        ucmd()
+            .arg(format!(r#"BEGIN {{ printf "{format}", 3, 42 }}"#))
+            .fails_with_code(2)
+            .no_stdout()
+            .stderr_does_not_contain("Not enough arguments");
+    }
+}
+
+#[test]
+fn printf_positions_are_fatal_in_posix_mode() {
+    for mode in ["--posix", "--traditional"] {
+        for format in ["%1$s", "%0$s", "%*1$d", "%5$", "%1$%"] {
+            ucmd()
+                .args(&[mode, &format!(r#"BEGIN {{ printf "{format}", "a" }}"#)])
+                .fails_with_code(2)
+                .no_stdout()
+                .stderr_does_not_contain("Not enough arguments");
+        }
+    }
+}
+
+#[test]
+fn printf_digits_after_a_star_in_posix_mode() {
+    for mode in ["--posix", "--traditional"] {
+        ucmd()
+            .args(&[
+                mode,
+                r#"BEGIN { printf "%*5d|%*05d|%.*5d|", 3, 42, 3, 42, 3, 42 }"#,
+            ])
+            .succeeds()
+            .stdout_only("   42|00042|%.*5d|");
+    }
+}

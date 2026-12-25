@@ -8,7 +8,7 @@
 use std::{
     io::{self, Write},
     iter,
-    num::NonZeroU64,
+    num::{NonZeroU64, NonZeroUsize},
 };
 
 use bigdecimal::RoundingMode;
@@ -20,7 +20,7 @@ use uucore::{
     },
 };
 
-use super::types::Value;
+use super::{ExecMode, types::Value};
 
 const MIN_I64: f64 = i64::MIN as f64;
 const EXP2_63: f64 = (1u128 << 63) as f64;
@@ -34,6 +34,13 @@ pub enum FormatError {
     NotEnoughArgs,
     #[error("`printf` cannot mix `N$` positions with plain conversions in one format!")]
     MixedPositional,
+    // TODO: write the messages of these three errors.
+    #[error("{self:?}")]
+    ZeroPosition,
+    #[error("{self:?}")]
+    StarDigitsWithoutDollar,
+    #[error("{self:?}")]
+    PosixPosition,
     #[error("A `printf` width or precision is larger than 2147483647!")]
     TooLarge,
     #[error(transparent)]
@@ -55,10 +62,11 @@ struct Args<'v, 'a> {
     values: &'v [Value<'a>],
     next: usize,
     positional: Option<bool>,
+    mode: ExecMode,
 }
 
 impl<'v, 'a> Args<'v, 'a> {
-    fn take(&mut self, position: Option<usize>) -> Result<&'v Value<'a>, FormatError> {
+    fn take(&mut self, position: Option<NonZeroUsize>) -> Result<&'v Value<'a>, FormatError> {
         let is_positional = position.is_some();
         if *self.positional.get_or_insert(is_positional) != is_positional {
             return Err(FormatError::MixedPositional);
@@ -66,22 +74,27 @@ impl<'v, 'a> Args<'v, 'a> {
         let index = position.map_or_else(
             || {
                 self.next += 1;
-                Some(self.next - 1)
+                self.next - 1
             },
-            |n| n.checked_sub(1),
+            |n| n.get() - 1,
         );
-        index
-            .and_then(|i| self.values.get(i))
-            .ok_or(FormatError::NotEnoughArgs)
+        self.values.get(index).ok_or(FormatError::NotEnoughArgs)
     }
 
     /// The argument for a `*`: positional only as `*N$`.
     fn star(&mut self, fmt: &[u8], i: &mut usize) -> Result<i64, FormatError> {
-        let arg = match read_position(fmt, i) {
-            Some(n) => n
-                .checked_sub(1)
-                .and_then(|n| self.values.get(n))
+        if self.mode == ExecMode::Posix {
+            return Ok(self.take(None)?.to_num() as i64);
+        }
+        // BUG(gawk): `*0$` reads the format string itself as the argument.
+        let arg = match read_position(fmt, i, self.mode)? {
+            Some(n) => self
+                .values
+                .get(n.get() - 1)
                 .ok_or(FormatError::NotEnoughArgs)?,
+            None if fmt.get(*i).is_some_and(u8::is_ascii_digit) => {
+                return Err(FormatError::StarDigitsWithoutDollar);
+            }
             None => self.take(None)?,
         };
         Ok(arg.to_num() as i64)
@@ -89,17 +102,26 @@ impl<'v, 'a> Args<'v, 'a> {
 }
 
 /// Formats `fmt` with `args`, appending to `out`.
-pub(crate) fn format(fmt: &[u8], args: &[Value<'_>], out: &mut Vec<u8>) -> Result<(), FormatError> {
-    let mut args = Args { values: args, next: 0, positional: None };
+pub(crate) fn format(
+    fmt: &[u8],
+    args: &[Value<'_>],
+    mode: ExecMode,
+    out: &mut Vec<u8>,
+) -> Result<(), FormatError> {
+    let mut args = Args { values: args, next: 0, positional: None, mode };
     let mut i = 0;
     while let Some(off) = memchr::memchr(b'%', &fmt[i..]) {
         out.extend_from_slice(&fmt[i..i + off]);
         let start = i + off;
         i = start + 1;
 
-        let position = read_position(fmt, &mut i);
+        let mut arg = None;
         let mut spec = Spec::default();
         while let Some(&flag) = fmt.get(i) {
+            if let Some(n) = read_position(fmt, &mut i, mode)? {
+                arg = Some(args.take(Some(n))?);
+                continue;
+            }
             match flag {
                 b'-' => spec.minus = true,
                 b'+' => spec.plus = true,
@@ -107,17 +129,18 @@ pub(crate) fn format(fmt: &[u8], args: &[Value<'_>], out: &mut Vec<u8>) -> Resul
                 b'#' => spec.alt = true,
                 b'0' => spec.zero = true,
                 b'\'' => {}
+                b'*' => {
+                    i += 1;
+                    let width = args.star(fmt, &mut i)?;
+                    spec.minus |= width < 0;
+                    spec.width = usize::try_from(width.unsigned_abs()).unwrap_or(usize::MAX);
+                    continue;
+                }
                 _ => break,
             }
             i += 1;
         }
-
-        if fmt.get(i) == Some(&b'*') {
-            i += 1;
-            let width = args.star(fmt, &mut i)?;
-            spec.minus |= width < 0;
-            spec.width = usize::try_from(width.unsigned_abs()).unwrap_or(usize::MAX);
-        } else {
+        if fmt.get(i).is_some_and(u8::is_ascii_digit) {
             spec.width = read_number(fmt, &mut i);
         }
         if fmt.get(i) == Some(&b'.') {
@@ -150,7 +173,8 @@ pub(crate) fn format(fmt: &[u8], args: &[Value<'_>], out: &mut Vec<u8>) -> Resul
                 if spec.width.max(spec.prec.unwrap_or(0)) > i32::MAX as usize {
                     return Err(FormatError::TooLarge);
                 }
-                convert(conv, spec, args.take(position)?, out)?;
+                let arg = arg.map_or_else(|| args.take(None), Ok)?;
+                convert(conv, spec, arg, out)?;
             }
             _ => out.extend_from_slice(&fmt[start..i]),
         }
@@ -160,13 +184,23 @@ pub(crate) fn format(fmt: &[u8], args: &[Value<'_>], out: &mut Vec<u8>) -> Resul
 }
 
 /// Reads `N$` at `i`, leaving `i` unchanged when there is none.
-fn read_position(fmt: &[u8], i: &mut usize) -> Option<usize> {
-    let mut j = *i;
-    let n = read_number(fmt, &mut j);
-    (j > *i && fmt.get(j) == Some(&b'$')).then(|| {
-        *i = j + 1;
-        n
-    })
+fn read_position(
+    fmt: &[u8],
+    i: &mut usize,
+    mode: ExecMode,
+) -> Result<Option<NonZeroUsize>, FormatError> {
+    let mut end = *i;
+    let n = read_number(fmt, &mut end);
+    if fmt.get(end) != Some(&b'$') {
+        return Ok(None);
+    }
+    if mode == ExecMode::Posix {
+        return Err(FormatError::PosixPosition);
+    }
+    *i = end + 1;
+    NonZeroUsize::new(n)
+        .map(Some)
+        .ok_or(FormatError::ZeroPosition)
 }
 
 fn read_number(fmt: &[u8], i: &mut usize) -> usize {
