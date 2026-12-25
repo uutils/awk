@@ -669,6 +669,21 @@ mod printf {
     }
 
     #[test]
+    fn plain_star_cannot_follow_a_position() {
+        for f in ["%d|%1$*k", "%d|%1$.*%"] {
+            let res = fmt(f.as_bytes(), &[num(4.), num(5.)]);
+            assert!(
+                matches!(res, Err(FormatError::MixedPositional)),
+                "{f}: {res:?}"
+            );
+        }
+        assert!(matches!(
+            fmt(b"%d|%1$*5k", &[num(4.), num(5.)]),
+            Err(FormatError::StarDigitsWithoutDollar)
+        ));
+    }
+
+    #[test]
     fn position_zero_is_an_error_even_when_nothing_is_formatted() {
         for f in ["%0$s", "%00$s", "%$s", "%0$z", "%0$", "%*0$d", "%.*0$d"] {
             let res = fmt(f.as_bytes(), &[num(3.), num(42.)]);

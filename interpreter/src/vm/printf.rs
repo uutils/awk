@@ -88,7 +88,7 @@ impl<'v, 'a> Args<'v, 'a> {
     }
 
     /// The argument for a `*`: positional only as `*N$`.
-    fn star(&mut self, fmt: &[u8], i: &mut usize) -> Result<i64, FormatError> {
+    fn star(&mut self, fmt: &[u8], i: &mut usize, has_position: bool) -> Result<i64, FormatError> {
         if self.mode == ExecMode::Posix {
             return Ok(self.take(None)?.to_num() as i64);
         }
@@ -98,6 +98,7 @@ impl<'v, 'a> Args<'v, 'a> {
             None if fmt.get(*i).is_some_and(u8::is_ascii_digit) => {
                 return Err(FormatError::StarDigitsWithoutDollar);
             }
+            None if has_position => return Err(FormatError::MixedPositional),
             None => self.take(None)?,
         };
         Ok(arg.to_num() as i64)
@@ -135,7 +136,7 @@ pub(crate) fn format(
                 b'\'' => {}
                 b'*' => {
                     i += 1;
-                    let width = args.star(fmt, &mut i)?;
+                    let width = args.star(fmt, &mut i, arg.is_some())?;
                     spec.minus |= width < 0;
                     spec.width = usize::try_from(width.unsigned_abs()).unwrap_or(usize::MAX);
                     continue;
@@ -151,7 +152,7 @@ pub(crate) fn format(
             i += 1;
             spec.prec = if fmt.get(i) == Some(&b'*') {
                 i += 1;
-                let prec = args.star(fmt, &mut i)?;
+                let prec = args.star(fmt, &mut i, arg.is_some())?;
                 (prec >= 0).then(|| usize::try_from(prec).unwrap_or(usize::MAX))
             } else {
                 Some(read_number(fmt, &mut i))
