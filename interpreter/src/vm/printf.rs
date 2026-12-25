@@ -66,19 +66,25 @@ struct Args<'v, 'a> {
 }
 
 impl<'v, 'a> Args<'v, 'a> {
-    fn take(&mut self, position: Option<NonZeroUsize>) -> Result<&'v Value<'a>, FormatError> {
-        let is_positional = position.is_some();
+    fn at(&self, position: NonZeroUsize) -> Result<&'v Value<'a>, FormatError> {
+        self.values
+            .get(position.get() - 1)
+            .ok_or(FormatError::NotEnoughArgs)
+    }
+
+    /// Returns `selected` by a position, or else the next argument.
+    fn take(&mut self, selected: Option<&'v Value<'a>>) -> Result<&'v Value<'a>, FormatError> {
+        let is_positional = selected.is_some();
         if *self.positional.get_or_insert(is_positional) != is_positional {
             return Err(FormatError::MixedPositional);
         }
-        let index = position.map_or_else(
-            || {
-                self.next += 1;
-                self.next - 1
-            },
-            |n| n.get() - 1,
-        );
-        self.values.get(index).ok_or(FormatError::NotEnoughArgs)
+        if let Some(arg) = selected {
+            return Ok(arg);
+        }
+        self.next += 1;
+        self.values
+            .get(self.next - 1)
+            .ok_or(FormatError::NotEnoughArgs)
     }
 
     /// The argument for a `*`: positional only as `*N$`.
@@ -88,10 +94,7 @@ impl<'v, 'a> Args<'v, 'a> {
         }
         // BUG(gawk): `*0$` reads the format string itself as the argument.
         let arg = match read_position(fmt, i, self.mode)? {
-            Some(n) => self
-                .values
-                .get(n.get() - 1)
-                .ok_or(FormatError::NotEnoughArgs)?,
+            Some(n) => self.at(n)?,
             None if fmt.get(*i).is_some_and(u8::is_ascii_digit) => {
                 return Err(FormatError::StarDigitsWithoutDollar);
             }
@@ -119,7 +122,8 @@ pub(crate) fn format(
         let mut spec = Spec::default();
         while let Some(&flag) = fmt.get(i) {
             if let Some(n) = read_position(fmt, &mut i, mode)? {
-                arg = Some(args.take(Some(n))?);
+                arg = Some(args.at(n)?);
+                args.positional.get_or_insert(true);
                 continue;
             }
             match flag {
@@ -173,8 +177,7 @@ pub(crate) fn format(
                 if spec.width.max(spec.prec.unwrap_or(0)) > i32::MAX as usize {
                     return Err(FormatError::TooLarge);
                 }
-                let arg = arg.map_or_else(|| args.take(None), Ok)?;
-                convert(conv, spec, arg, out)?;
+                convert(conv, spec, args.take(arg)?, out)?;
             }
             _ => out.extend_from_slice(&fmt[start..i]),
         }
