@@ -272,6 +272,14 @@ mod printf {
             fmt(b"%d", &[num(-9_223_372_036_854_775_808.0)]).unwrap(),
             "-9223372036854775808"
         );
+        assert_eq!(
+            fmt(b"%.21d", &[num(-9_223_372_036_854_775_808.0)]).unwrap(),
+            "-009223372036854775808"
+        );
+        assert_eq!(
+            fmt(b"%i", &[num(9_223_372_036_854_775_808.0)]).unwrap(),
+            "9223372036854775808"
+        );
         assert_eq!(fmt(b"%+.0d|", &[num(0.)]).unwrap(), "+|");
     }
 
@@ -674,6 +682,19 @@ mod printf {
         assert_eq!(fmt_bytes(b"[%.1s]", &[text(b"\xe3\x81")]), b"[\xe3]");
         assert_eq!(fmt_bytes(b"[%.2s]", &[text(b"\xe3\x81")]), b"[\xe3\x81]");
         assert_eq!(fmt_bytes(b"[%.2s]", &[text(b"\x80a")]), b"[\x80a]");
+    }
+
+    #[test]
+    fn precision_ends_on_a_character_of_any_length() {
+        let s = "a\u{e9}\u{3042}\u{1f600}\u{1f600}\u{1f600}z";
+        for n in 0..=8 {
+            let expected: String = s.chars().take(n).collect();
+            let f = format!("%.{n}s");
+            assert_eq!(fmt(f.as_bytes(), &[text(s.as_bytes())]).unwrap(), expected);
+        }
+        assert_eq!(fmt_bytes(b"%.2s", &[text(b"\xf0\x9f\x98a")]), b"\xf0\x9f");
+        assert_eq!(fmt(b"%.3s|%.0s", &[num(12345.), num(1.)]).unwrap(), "123|");
+        assert_eq!(fmt(b"%.2147483647s", &[text(b"ab")]).unwrap(), "ab");
     }
 
     #[test]

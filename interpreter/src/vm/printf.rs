@@ -5,7 +5,7 @@
 
 //! `printf` with awk's argument rules; uucore formats the numbers.
 
-use std::{io, num::NonZeroU64};
+use std::{io, iter, num::NonZeroU64};
 
 use bigdecimal::RoundingMode;
 use uucore::{
@@ -17,6 +17,10 @@ use uucore::{
 };
 
 use super::types::Value;
+
+const MIN_I64: f64 = i64::MIN as f64;
+const EXP2_63: f64 = (1u128 << 63) as f64;
+const EXP2_64: f64 = (1u128 << 64) as f64;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FormatError {
@@ -169,20 +173,19 @@ fn read_number(fmt: &[u8], i: &mut usize) -> usize {
 fn convert(conv: u8, spec: Spec, arg: &Value<'_>, out: &mut Vec<u8>) -> Result<(), FormatError> {
     let start = out.len();
     match conv {
-        b's' => {
-            arg.write_string(out);
-            if let Some(prec) = spec.prec {
-                let end: usize = char_lengths(&out[start..]).take(prec).sum();
-                out.truncate(start + end);
+        b's' => match (spec.prec, arg.as_str()) {
+            (Some(prec), Some(text)) => out.extend_from_slice(char_prefix(text, prec)),
+            (Some(prec), None) => {
+                arg.write_string(out);
+                let len = char_prefix(&out[start..], prec).len();
+                out.truncate(start + len);
             }
-        }
-        b'c' if arg.is_textual() => {
-            let text = arg.as_str().unwrap_or_default();
-            match char_lengths(text).next() {
-                Some(len) => out.extend_from_slice(&text[..len]),
-                None => out.push(0),
-            }
-        }
+            (None, _) => arg.write_string(out),
+        },
+        b'c' if arg.is_textual() => match char_prefix(arg.as_str().unwrap_or_default(), 1) {
+            b"" => out.push(0),
+            first => out.extend_from_slice(first),
+        },
         b'c' => push_codepoint(out, arg.to_num()),
         _ => {
             let n = arg.to_num();
@@ -231,7 +234,7 @@ fn convert_number(conv: u8, spec: Spec, n: f64, out: &mut Vec<u8>) -> Result<(),
         precision,
     };
     match conv {
-        b'd' | b'i' if n.abs() < 9_223_372_036_854_775_808.0 => SignedInt {
+        b'd' | b'i' if (MIN_I64..EXP2_63).contains(&n) => SignedInt {
             width: 0,
             precision: spec.prec,
             positive_sign,
@@ -249,22 +252,18 @@ fn convert_number(conv: u8, spec: Spec, n: f64, out: &mut Vec<u8>) -> Result<(),
             let width = sign + spec.prec.unwrap_or(0);
             return pad(out, start, Spec { width, ..Spec::default() }, true);
         }
-        b'o' | b'x' | b'X' | b'u'
-            if (-9_223_372_036_854_775_808.0..18_446_744_073_709_551_616.0).contains(&n) =>
-        {
-            UnsignedInt {
-                variant: match conv {
-                    b'o' => UnsignedIntVariant::Octal(prefix),
-                    b'u' => UnsignedIntVariant::Decimal,
-                    b'X' => UnsignedIntVariant::Hexadecimal(Case::Uppercase, prefix),
-                    _ => UnsignedIntVariant::Hexadecimal(Case::Lowercase, prefix),
-                },
-                width: 0,
-                precision: spec.prec,
-                alignment: NumberAlignment::RightSpace,
-            }
-            .fmt(out, if n < 0.0 { n as i64 as u64 } else { n as u64 })
+        b'o' | b'x' | b'X' | b'u' if (MIN_I64..EXP2_64).contains(&n) => UnsignedInt {
+            variant: match conv {
+                b'o' => UnsignedIntVariant::Octal(prefix),
+                b'u' => UnsignedIntVariant::Decimal,
+                b'X' => UnsignedIntVariant::Hexadecimal(Case::Uppercase, prefix),
+                _ => UnsignedIntVariant::Hexadecimal(Case::Lowercase, prefix),
+            },
+            width: 0,
+            precision: spec.prec,
+            alignment: NumberAlignment::RightSpace,
         }
+        .fmt(out, if n < 0.0 { n as i64 as u64 } else { n as u64 }),
         b'f' | b'F' => float(FloatVariant::Decimal, spec.prec).fmt(out, &n.into()),
         b'e' | b'E' => {
             let n = round_half_even(n, spec.prec.unwrap_or(6).saturating_add(1));
@@ -292,9 +291,15 @@ fn round_half_even(n: f64, digits: usize) -> ExtendedBigDecimal {
 
 /// Pads `out[start..]` to a width in characters; zeros go after a sign or `0x`.
 fn pad(out: &mut Vec<u8>, start: usize, spec: Spec, zero: bool) -> Result<(), FormatError> {
+    if spec.width == 0 {
+        return Ok(());
+    }
     let fill = spec
         .width
         .saturating_sub(char_lengths(&out[start..]).count());
+    if fill == 0 {
+        return Ok(());
+    }
     out.try_reserve(fill)
         .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
     if spec.minus {
@@ -304,18 +309,25 @@ fn pad(out: &mut Vec<u8>, start: usize, spec: Spec, zero: bool) -> Result<(), Fo
         if matches!(out.get(at..at + 2), Some(b"0x" | b"0X")) {
             at += 2;
         }
-        out.splice(at..at, std::iter::repeat_n(b'0', fill));
+        out.splice(at..at, iter::repeat_n(b'0', fill));
     } else {
-        out.splice(start..start, std::iter::repeat_n(b' ', fill));
+        out.splice(start..start, iter::repeat_n(b' ', fill));
     }
     Ok(())
+}
+
+/// The first `n` characters of `bytes`.
+fn char_prefix(bytes: &[u8], n: usize) -> &[u8] {
+    // A character is at most 4 bytes, so the rest need not be decoded.
+    let head = &bytes[..bytes.len().min(n.saturating_mul(4))];
+    &bytes[..char_lengths(head).take(n).sum()]
 }
 
 /// Byte length of each character; each byte of invalid UTF-8 is one character.
 fn char_lengths(bytes: &[u8]) -> impl Iterator<Item = usize> + '_ {
     bytes.utf8_chunks().flat_map(|chunk| {
         let valid = chunk.valid().chars().map(char::len_utf8);
-        valid.chain(std::iter::repeat_n(1, chunk.invalid().len()))
+        valid.chain(iter::repeat_n(1, chunk.invalid().len()))
     })
 }
 
