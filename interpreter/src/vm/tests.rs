@@ -424,6 +424,84 @@ mod printf {
     }
 
     #[test]
+    fn hexadecimal_floats_match_gawk() {
+        assert_eq!(
+            fmt(
+                b"%a|%a|%A|%a|%.20a",
+                &[num(0.1), num(0.), num(-255.5), num(f64::MAX), num(0.1)]
+            )
+            .unwrap(),
+            "0x1.999999999999ap-4|0x0p+0|-0X1.FFP+7|0x1.fffffffffffffp+1023|\
+             0x1.999999999999a0000000p-4"
+        );
+        assert_eq!(
+            fmt(
+                b"%.0a|%.3a|%#.0a|%#A|%#.2a|%.12a|%.13a",
+                &[
+                    num(0.),
+                    num(0.),
+                    num(1.),
+                    num(0.),
+                    num(1.),
+                    num(0.1),
+                    num(0.1)
+                ]
+            )
+            .unwrap(),
+            "0x0p+0|0x0.000p+0|0x1.p+0|0X0.P+0|0x1.00p+0|0x1.99999999999ap-4|\
+             0x1.999999999999ap-4"
+        );
+        assert_eq!(
+            fmt(
+                b"%030.3a|%+08a|% a|%-8a|%a|%5A",
+                &[
+                    num(-0.1),
+                    num(0.),
+                    num(1.),
+                    num(1.),
+                    num(-0.0),
+                    num(f64::INFINITY)
+                ]
+            )
+            .unwrap(),
+            "-0x00000000000000000001.99ap-4|+0x00p+0| 0x1p+0|0x1p+0  |-0x0p+0| +INF"
+        );
+    }
+
+    #[test]
+    fn hexadecimal_floats_round_ties_to_even_like_glibc() {
+        let halves = [1.5, 1.25, 1.75, 3., 2.5].map(num);
+        assert_eq!(
+            fmt(b"%.0a %.0a %.0a %.0a %.0a", &halves).unwrap(),
+            "0x2p+0 0x1p+0 0x2p+0 0x2p+1 0x1p+1"
+        );
+        let sixteenths = [1.03125, 1.09375, 1.96875, 1.97].map(num);
+        assert_eq!(
+            fmt(b"%.1a %.1a %.1a %.1a", &sixteenths).unwrap(),
+            "0x1.0p+0 0x1.2p+0 0x2.0p+0 0x2.0p+0"
+        );
+    }
+
+    #[test]
+    fn hexadecimal_subnormals_match_glibc() {
+        let tiny = f64::from_bits(1);
+        assert_eq!(
+            fmt(
+                b"%a|%.3a|%.0a|%a|%a",
+                &[
+                    num(tiny),
+                    num(tiny),
+                    num(tiny),
+                    num(f64::MIN_POSITIVE),
+                    num(f64::MIN_POSITIVE / 2.)
+                ]
+            )
+            .unwrap(),
+            "0x0.0000000000001p-1022|0x0.000p-1022|0x0p-1022|0x1p-1022|0x0.8p-1022"
+        );
+    }
+
+    #[test]
     fn alternate_form_keeps_the_point_for_g() {
         assert_eq!(
             fmt(b"%#.3g|%#g", &[num(123.), num(100_000.)]).unwrap(),

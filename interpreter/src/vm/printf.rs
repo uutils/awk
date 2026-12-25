@@ -5,7 +5,11 @@
 
 //! `printf` with awk's argument rules; uucore formats the numbers.
 
-use std::{io, iter, num::NonZeroU64};
+use std::{
+    io::{self, Write},
+    iter,
+    num::NonZeroU64,
+};
 
 use bigdecimal::RoundingMode;
 use uucore::{
@@ -141,7 +145,7 @@ pub(crate) fn format(fmt: &[u8], args: &[Value<'_>], out: &mut Vec<u8>) -> Resul
         match conv {
             b'%' => out.push(b'%'),
             b'c' | b's' | b'd' | b'i' | b'o' | b'x' | b'X' | b'u' | b'e' | b'E' | b'f' | b'F'
-            | b'g' | b'G' => {
+            | b'g' | b'G' | b'a' | b'A' => {
                 // C's printf takes the width and precision as an `int`.
                 if spec.width.max(spec.prec.unwrap_or(0)) > i32::MAX as usize {
                     return Err(FormatError::TooLarge);
@@ -195,7 +199,7 @@ fn convert(conv: u8, spec: Spec, arg: &Value<'_>, out: &mut Vec<u8>) -> Result<(
             let n = arg.to_num();
             if n.is_finite() {
                 convert_number(conv, spec, n, out)?;
-                let zero = spec.zero && (spec.prec.is_none() || b"eEfFgG".contains(&conv));
+                let zero = spec.zero && (spec.prec.is_none() || b"aAeEfFgG".contains(&conv));
                 return pad(out, start, spec, zero);
             }
             out.push(if n.is_sign_negative() { b'-' } else { b'+' });
@@ -268,6 +272,7 @@ fn convert_number(conv: u8, spec: Spec, n: f64, out: &mut Vec<u8>) -> Result<(),
             alignment: NumberAlignment::RightSpace,
         }
         .fmt(out, if n < 0.0 { n as i64 as u64 } else { n as u64 }),
+        b'a' | b'A' => return push_hex_float(conv, spec, n, out),
         b'f' | b'F' => float(FloatVariant::Decimal, spec.prec).fmt(out, &n.into()),
         b'e' | b'E' => {
             let n = round_half_even(n, spec.prec.unwrap_or(6).saturating_add(1));
@@ -279,6 +284,56 @@ fn convert_number(conv: u8, spec: Spec, n: f64, out: &mut Vec<u8>) -> Result<(),
             float(FloatVariant::Shortest, spec.prec).fmt(out, &n)
         }
     }?;
+    Ok(())
+}
+
+// uucore's `%a` follows the x86 `long double`, so it prints 1 as `0x8p-3`.
+fn push_hex_float(conv: u8, spec: Spec, n: f64, out: &mut Vec<u8>) -> Result<(), FormatError> {
+    const FRACTION_BITS: u32 = f64::MANTISSA_DIGITS - 1;
+    const FRACTION_DIGITS: usize = FRACTION_BITS as usize / 4;
+
+    let start = out.len();
+    if n.is_sign_negative() {
+        out.push(b'-');
+    } else if spec.plus {
+        out.push(b'+');
+    } else if spec.space {
+        out.push(b' ');
+    }
+
+    let bits = n.abs().to_bits();
+    let biased = (bits >> FRACTION_BITS) as i32;
+    let implicit = u64::from(biased != 0) << FRACTION_BITS;
+    let mantissa = (bits & ((1 << FRACTION_BITS) - 1)) | implicit;
+    let exponent = if bits == 0 {
+        0
+    } else {
+        biased.max(1) - (f64::MAX_EXP - 1)
+    };
+
+    let shortest = FRACTION_DIGITS.saturating_sub(mantissa.trailing_zeros() as usize / 4);
+    let digits = spec.prec.unwrap_or(shortest);
+    let kept = digits.min(FRACTION_DIGITS);
+    let dropped_bits = 4 * (FRACTION_DIGITS - kept);
+    let mut rounded = mantissa >> dropped_bits;
+    let dropped = mantissa - (rounded << dropped_bits);
+    let half = (1u64 << dropped_bits) / 2;
+    if dropped > half || (dropped == half && half != 0 && rounded % 2 == 1) {
+        rounded += 1;
+    }
+
+    write!(out, "0x{}", rounded >> (4 * kept))?;
+    if digits > 0 || spec.alt {
+        out.push(b'.');
+    }
+    if kept > 0 {
+        write!(out, "{:0kept$x}", rounded & ((1 << (4 * kept)) - 1))?;
+    }
+    out.resize(out.len() + digits - kept, b'0');
+    write!(out, "p{exponent:+}")?;
+    if conv == b'A' {
+        out[start..].make_ascii_uppercase();
+    }
     Ok(())
 }
 

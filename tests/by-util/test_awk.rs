@@ -2893,3 +2893,15 @@ fn printf_length_modifiers_are_ignored_once_each() {
         .succeeds()
         .stdout_only("%jjd|%zzd|42|");
 }
+
+#[test]
+fn printf_hexadecimal_floats() {
+    ucmd()
+        .arg(
+            r#"BEGIN { printf "%a|%A|%.2a|%020a|%-10a|%+a|%#a\n", 1, 255.5, 3.14159, 1, 1, 1, 1 }"#,
+        )
+        .succeeds()
+        .stdout_only(
+            "0x1p+0|0X1.FFP+7|0x1.92p+1|0x000000000000001p+0|0x1p+0    |+0x1p+0|0x1.p+0\n",
+        );
+}
