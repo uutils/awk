@@ -620,6 +620,18 @@ mod printf {
             fmt(b"%ld|%hd|%lld", &[num(1.), num(2.)]).unwrap(),
             "1|2|%lld"
         );
+        assert_eq!(
+            fmt(
+                b"%zs|%jc|%tg|%ze",
+                &[text(b"a"), num(66.), num(2.), num(3.)]
+            )
+            .unwrap(),
+            "a|B|2|3.000000e+00"
+        );
+        assert_eq!(
+            fmt(b"%ll%d|%lh|%z%|%jzthlL", &[num(3.)]).unwrap(),
+            "%ll3|%lh|%|%jzthlL"
+        );
         assert_eq!(fmt(b"%", &[]).unwrap(), "%");
         assert_eq!(fmt(b"%5", &[]).unwrap(), "%5");
     }

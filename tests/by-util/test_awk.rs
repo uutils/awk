@@ -2881,3 +2881,15 @@ fn printf_huge_position_is_a_missing_argument() {
         .no_stdout()
         .stderr_contains("Not enough arguments");
 }
+
+#[test]
+fn printf_length_modifiers_are_ignored_once_each() {
+    ucmd()
+        .arg(r#"BEGIN { printf "%jd|%zu|%tx|%hd|%Lf|%jzthlLd|", 1, 2, 255, 3, 4, 5 }"#)
+        .succeeds()
+        .stdout_only("1|2|ff|3|4.000000|5|");
+    ucmd()
+        .arg(r#"BEGIN { printf "%jjd|%zzd|%d|", 42 }"#)
+        .succeeds()
+        .stdout_only("%jjd|%zzd|42|");
+}

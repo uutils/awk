@@ -126,7 +126,10 @@ pub(crate) fn format(fmt: &[u8], args: &[Value<'_>], out: &mut Vec<u8>) -> Resul
                 Some(read_number(fmt, &mut i))
             };
         }
-        if matches!(fmt.get(i), Some(b'h' | b'l' | b'L')) {
+        let modifiers = i;
+        while let Some(m @ (b'h' | b'l' | b'L' | b'j' | b'z' | b't')) = fmt.get(i)
+            && !fmt[modifiers..i].contains(m)
+        {
             i += 1;
         }
 
