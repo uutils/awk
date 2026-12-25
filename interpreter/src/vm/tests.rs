@@ -659,6 +659,15 @@ mod printf {
     }
 
     #[test]
+    fn flags_may_follow_a_width() {
+        let args = [1., 2., 3., 4., 5., 3., 6., 7.].map(num);
+        assert_eq!(
+            fmt(b"%5+d|%5-d|%5 d|%5#x|%-5-d|%5*d|%12-5d|", &args).unwrap(),
+            "   +1|2    |    3|  0x4|5    |  6|7    |"
+        );
+    }
+
+    #[test]
     fn position_may_follow_flags() {
         assert_eq!(
             fmt(b"%-1$5d|%+1$d|%1$-5d|%-1$05d|%1$1$d|", &[num(3.)]).unwrap(),

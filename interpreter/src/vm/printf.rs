@@ -124,7 +124,9 @@ pub(crate) fn format(
         let mut arg = None;
         let mut spec = Spec::default();
         while let Some(&flag) = fmt.get(i) {
-            if let Some(n) = read_position(fmt, &mut i, mode)? {
+            if !fmt[i - 1].is_ascii_digit()
+                && let Some(n) = read_position(fmt, &mut i, mode)?
+            {
                 arg = Some(args.at(n)?);
                 args.seen_position = true;
                 continue;
@@ -143,12 +145,13 @@ pub(crate) fn format(
                     spec.width = usize::try_from(width.unsigned_abs()).unwrap_or(usize::MAX);
                     continue;
                 }
+                b'1'..=b'9' => {
+                    spec.width = read_number(fmt, &mut i);
+                    continue;
+                }
                 _ => break,
             }
             i += 1;
-        }
-        if fmt.get(i).is_some_and(u8::is_ascii_digit) {
-            spec.width = read_number(fmt, &mut i);
         }
         if fmt.get(i) == Some(&b'.') {
             i += 1;
