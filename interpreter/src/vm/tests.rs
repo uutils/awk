@@ -288,6 +288,27 @@ mod printf {
     }
 
     #[test]
+    fn fraction_that_truncates_to_zero_is_not_an_empty_integer() {
+        let tenth = [0.1; 6].map(num);
+        assert_eq!(
+            fmt(b"%.0d|%5.0i|%+.0d|%.0x|%.0o|%.0u|", &tenth).unwrap(),
+            "0|    0|+0|0|0|0|"
+        );
+        assert_eq!(
+            fmt(b"%#x|%#.0X|%#.3x|%#05x|%#5x|%#o|", &tenth).unwrap(),
+            "0x0|0X0|0x000|0x000|  0x0|0|"
+        );
+        assert_eq!(
+            fmt(b"%.0d|%#.0x|", &[num(-0.1), num(-0.1)]).unwrap(),
+            "0|0x0|"
+        );
+        assert_eq!(
+            fmt(b"%.0d|%#x|%#.3x|", &[num(0.), num(0.), num(0.)]).unwrap(),
+            "|0|000|"
+        );
+    }
+
+    #[test]
     fn unsigned_conversions_match_gawk() {
         assert_eq!(
             fmt(b"%x|%X|%o", &[num(-1.), num(255.), num(8.)]).unwrap(),
@@ -871,6 +892,14 @@ mod printf {
         assert_eq!(fmt_bytes(b"%c", &[num(256.)]), "\u{100}".as_bytes());
         // 1e10 has no code point in its low 32 bits, so its low byte: NUL.
         assert_eq!(fmt_bytes(b"%c", &[num(1e10)]), vec![0]);
+    }
+
+    #[test]
+    fn numeric_character_is_padded_like_a_string() {
+        assert_eq!(
+            fmt(b"%5c|%5c|", &[num(233.), text("\u{e9}".as_bytes())]).unwrap(),
+            "    \u{e9}|    \u{e9}|"
+        );
     }
 
     #[test]

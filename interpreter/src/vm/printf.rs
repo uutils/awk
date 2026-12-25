@@ -232,6 +232,7 @@ fn convert(conv: u8, spec: Spec, arg: &Value<'_>, out: &mut Vec<u8>) -> Result<(
             b"" => out.push(0),
             first => out.extend_from_slice(first),
         },
+        // BUG(gawk): it pads this one by bytes instead of characters.
         b'c' => push_codepoint(out, arg.to_num()),
         _ => {
             let n = arg.to_num();
@@ -279,10 +280,20 @@ fn convert_number(conv: u8, spec: Spec, n: f64, out: &mut Vec<u8>) -> Result<(),
         alignment: NumberAlignment::RightSpace,
         precision,
     };
+    // gawk only treats an exact zero as zero here, not 0.1.
+    let truncates_to_zero = n != 0. && n.trunc() == 0.;
+    let int_prec = if truncates_to_zero {
+        spec.prec.map(|prec| prec.max(1))
+    } else {
+        spec.prec
+    };
+    if truncates_to_zero && spec.alt && matches!(conv, b'x' | b'X') {
+        out.extend_from_slice(&[b'0', conv]);
+    }
     match conv {
         b'd' | b'i' if (MIN_I64..EXP2_63).contains(&n) => SignedInt {
             width: 0,
-            precision: spec.prec,
+            precision: int_prec,
             positive_sign,
             alignment: NumberAlignment::RightSpace,
         }
@@ -306,7 +317,7 @@ fn convert_number(conv: u8, spec: Spec, n: f64, out: &mut Vec<u8>) -> Result<(),
                 _ => UnsignedIntVariant::Hexadecimal(Case::Lowercase, prefix),
             },
             width: 0,
-            precision: spec.prec,
+            precision: int_prec,
             alignment: NumberAlignment::RightSpace,
         }
         .fmt(out, if n < 0.0 { n as i64 as u64 } else { n as u64 }),
