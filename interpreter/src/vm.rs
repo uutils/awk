@@ -517,7 +517,9 @@ impl<'a> Interpreter<'a> {
                     let val = self.get_val(rhs, tyr, metadata, Value::clone)?;
                     let place = Place::new(lhs, tyl);
 
-                    self.get_array(place, metadata, |arr| arr.array_insert(key, val.clone()))?;
+                    if self.get_array(place, metadata, |arr| arr.array_insert(key, val.clone()))? {
+                        return Err(self.scalar_use_error(metadata));
+                    }
                     self.write_reg(dest, val);
                 }
                 Instruction::DeleteA { arg, ty } => {

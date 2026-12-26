@@ -351,7 +351,7 @@ impl<'a> Value<'a> {
         matches!(self, Self(AwkValue::Array(_)))
     }
 
-    pub fn array_insert(&mut self, key: Vec<u8>, val: Self) -> Option<()> {
+    pub fn array_insert(&mut self, key: Vec<u8>, val: Self) -> Option<bool> {
         self.0.array_insert(key, val.0)
     }
 
@@ -492,9 +492,9 @@ impl<'a> AwkValue<'a> {
         }
     }
 
-    fn array_insert(&mut self, key: Vec<u8>, val: Self) -> Option<()> {
-        self.as_array()?.borrow_mut().insert(key, Value(val));
-        Some(())
+    fn array_insert(&mut self, key: Vec<u8>, val: Self) -> Option<bool> {
+        let old = self.as_array()?.borrow_mut().insert(key, Value(val));
+        Some(old.is_some_and(|old| old.is_array()))
     }
 
     fn array_remove(&mut self, key: &[u8]) -> Option<()> {

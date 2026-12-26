@@ -3040,3 +3040,43 @@ fn an_element_as_a_condition_keeps_its_truth_value() {
         .succeeds()
         .stdout_only("tftff5\n");
 }
+
+#[test]
+fn assigning_a_scalar_to_a_subarray_is_fatal() {
+    for statement in [
+        "a[1] = 2",
+        "a[1] = a[1][1]",
+        "a[1] += 2",
+        "a[1]++",
+        "--a[1]",
+        "delete a[1][1]; a[1] = 2",
+        "if (1 in a[2]) print 1; a[2] = 2",
+        "for (k in a[2]) print k; a[2] = 2",
+    ] {
+        fails_on_array_as_scalar(
+            &format!(r#"BEGIN {{ a[1][1] = 1; print "b"; {statement}; print "e" }}"#),
+            "b\n",
+        );
+    }
+    fails_on_array_as_scalar("BEGIN { a[1][2][3]; a[1][2] = 2; print 1 }", "");
+    fails_on_array_as_scalar(
+        r#"function g() { print "g"; return 1 } BEGIN { a[1][1]; a[g()] = g(); print 1 }"#,
+        "g\ng\n",
+    );
+}
+
+#[test]
+fn a_deleted_or_untouched_subarray_can_become_a_scalar() {
+    for statement in [
+        "a[1][1]; delete a[1]; a[1] = 2",
+        "a[1][1]; delete a; a[1] = 2",
+        "n = length(a[1]); a[1] = 2",
+        "n = isarray(a[1]); a[1] = 2",
+        "a[1] = 1; a[1] = 2",
+    ] {
+        ucmd()
+            .arg(format!("BEGIN {{ {statement}; print a[1] }}"))
+            .succeeds()
+            .stdout_only("2\n");
+    }
+}
