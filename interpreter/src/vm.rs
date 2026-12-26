@@ -562,6 +562,8 @@ impl<'a> Interpreter<'a> {
                     self.write_reg(dest, Value::new_string(buf));
                 }
                 Instruction::IntrinsicCall { dest, start, end, fun } => {
+                    // The call requires changing the interpreter while its arguments are
+                    // still being read.
                     let registers = mem::take(&mut self.ctx.registers);
                     let args = registers.get_range(start..end, self.ctx.reg_offset);
                     let result = self.call_builtin(fun, args);
