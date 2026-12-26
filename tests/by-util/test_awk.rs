@@ -2710,6 +2710,20 @@ fn for_in_over_an_array_parameter_and_a_subscripted_array() {
 }
 
 #[test]
+fn in_binds_looser_than_arithmetic_and_concatenation() {
+    for (program, expected) in [
+        (r#"BEGIN { $0 = "q"; n["q"]; print $1 in n }"#, "1\n"),
+        ("BEGIN { n[-1]; print -1 in n }", "1\n"),
+        ("BEGIN { n[12]; print 1 2 in n }", "1\n"),
+        ("BEGIN { n[7]; print 1 + 2 * 3 in n }", "1\n"),
+        ("BEGIN { n[0]; print 1 == 2 in n }", "1\n"),
+        ("BEGIN { n[1]; print 0 && 5 in n, 1 in n in n }", "0 1\n"),
+    ] {
+        ucmd().arg(program).succeeds().stdout_only(expected);
+    }
+}
+
+#[test]
 fn for_in_over_a_scalar_is_fatal() {
     ucmd()
         .arg("BEGIN { a = 1; for (k in a) print k }")
