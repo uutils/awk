@@ -291,7 +291,7 @@ impl Interpreter<'_> {
 
 pub(crate) enum Separator<'a> {
     Byte(u8, Value<'a>),
-    Str(Finder<'static>, Value<'a>),
+    Str(Box<Finder<'static>>, Value<'a>),
     BlankLines,
     Regex(Value<'a>, usize),
 }
@@ -335,7 +335,7 @@ impl<'a> Separator<'a> {
         let rt = Value::new_string(bytes.into());
         match *bytes {
             [byte] => Self::Byte(byte, rt),
-            _ => Self::Str(Finder::new(bytes).into_owned(), rt),
+            _ => Self::Str(Box::new(Finder::new(bytes).into_owned()), rt),
         }
     }
 }
