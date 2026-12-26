@@ -13,7 +13,10 @@
 //! Behavior follows the [gawk built-in function](https://www.gnu.org/software/gawk/manual/html_node/Built_002din.html)
 //! documentation. Non-trivial builtins are stubbed with `todo!` until implemented.
 
-use std::{mem::take, num::NonZeroUsize};
+use std::{
+    mem::take,
+    num::{NonZeroU64, NonZeroUsize},
+};
 
 use minrx::{MatchError, RegexError};
 use parser::{AriadneSpan, BuiltinFunction, PlacingFunction};
@@ -109,6 +112,7 @@ pub(crate) fn call_builtin<'a>(
         BuiltinFunction::Match => builtin_match(vm, args),
         BuiltinFunction::Sub => builtin_sub(vm, PlacingFunction::Sub.into(), args),
         BuiltinFunction::Gsub => builtin_sub(vm, PlacingFunction::Gsub.into(), args),
+        BuiltinFunction::Gensub => builtin_gensub(vm, args),
         BuiltinFunction::Toupper => Ok(map_string(require_args(args, 1, 1)?, |b| {
             b.to_ascii_uppercase()
         })),
@@ -133,7 +137,6 @@ pub(crate) fn call_builtin<'a>(
         // Placeholders — call glue and dispatch exist; bodies come later.
         BuiltinFunction::Split
         | BuiltinFunction::Sprintf
-        | BuiltinFunction::Gensub
         | BuiltinFunction::Patsplit
         | BuiltinFunction::Close
         | BuiltinFunction::Fflush
@@ -250,6 +253,31 @@ fn sub_into<'a>(
     let regex = pattern.automaton(vm.settings)?;
     let subject = subject.unwrap_or_else(|| vm.record.raw());
     Ok(subst::substitute(regex, &replacement, which, subject, out)?)
+}
+
+fn builtin_gensub<'a>(vm: &mut VmState<'a>, args: &[Value<'a>]) -> Result<Value<'a>, BuiltinError> {
+    if args.iter().any(Value::is_array) {
+        return Err(BuiltinError::ArrayAsScalar);
+    }
+    let (pattern, how, target) = (&args[0], &args[2], args.get(3));
+    let which = match (how.as_str(), how.to_num()) {
+        (Some([b'g' | b'G', ..]), _) if !how.is_regex() => Which::All,
+        (_, n) if n.is_nan() => Which::Nth(NonZeroU64::MAX),
+        (_, n) => Which::Nth(NonZeroU64::new(n as u64).unwrap_or(NonZeroU64::MIN)),
+    };
+    let replacement = args[1].to_bytes();
+    let replacement = Replacement::parse(&replacement, Escapes::Gensub);
+
+    let pattern = vm.regexes.resolve(pattern, vm.settings.mode);
+    let regex = pattern.automaton(vm.settings)?;
+    let subject = target.map_or_else(|| vm.record.raw().into(), Value::to_bytes);
+    let mut out = Vec::new();
+    let count = subst::substitute(regex, &replacement, which, &subject, &mut out)?;
+    Ok(match target {
+        _ if count > 0 => Value::new_string(out),
+        Some(target) => target.clone().into_text(),
+        None => vm.record.get_val(0, vm.settings)?,
+    })
 }
 
 const fn require_args<'a, 'b>(

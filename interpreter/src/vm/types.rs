@@ -359,6 +359,15 @@ impl<'a> Value<'a> {
         self.0.matches_regex(pattern, settings)
     }
 
+    pub fn into_text(self) -> Self {
+        match self.0 {
+            AwkValue::Float(_) | AwkValue::Int(_) | AwkValue::Bool(_) | AwkValue::Regex(_) => {
+                Self::new_string(self.to_bytes().as_ref().into())
+            }
+            _ => self,
+        }
+    }
+
     pub fn array_len(&self) -> Option<usize> {
         self.0.array_len()
     }

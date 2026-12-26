@@ -4468,6 +4468,23 @@ fn invalid_sub_calls_fail() {
         (r#"a[1][1]; sub(/a/, "b", a[1])"#, array_as_scalar),
         (r#"x = @/a/; gsub(/a/, "(", x)"#, "unbalanced ("),
         (r#"x[1] = @/a/; sub(/a/, "[", x[1])"#, "unbalanced ["),
+        (r#"a[1]; print gensub(/a/, "b", "g", a)"#, array_as_scalar),
+        (
+            r#"a[1][1]; print gensub(a[1], "b", "g", "a")"#,
+            array_as_scalar,
+        ),
+        (
+            r#"a[1][1]; print gensub(/a/, a[1], "g", "a")"#,
+            array_as_scalar,
+        ),
+        (
+            r#"a[1][1]; print gensub(/a/, "b", a[1], "a")"#,
+            array_as_scalar,
+        ),
+        (
+            r#"a[1][1]; print gensub(/a/, "b", "g", a[1])"#,
+            array_as_scalar,
+        ),
     ] {
         ucmd()
             .arg(format!("BEGIN {{ {body} }}"))
@@ -4496,5 +4513,150 @@ fn whole_numbers_keep_every_digit_as_strings() {
             ))
             .succeeds()
             .stdout_only(format!("{expected}\n{expected}\n{expected}\n"));
+    }
+}
+
+#[test]
+fn gensub_replaces_the_chosen_matches() {
+    for (how, expected) in [
+        (r#""g""#, "XXX"),
+        (r#""Gx""#, "XXX"),
+        ("1", "Xaa"),
+        ("2", "aXa"),
+        ("4", "aaa"),
+        ("2.9", "aXa"),
+        ("0.5", "Xaa"),
+        (r#""2x""#, "aXa"),
+        ("1e30", "aaa"),
+        (r#""+nan""#, "aaa"),
+        (r#""-nan""#, "aaa"),
+    ] {
+        let body = format!(r#"print gensub(/a/, "X", {how}, "aaa")"#);
+        check_begin(&[], &[(&body, expected)]);
+    }
+    check_begin(
+        &[],
+        &[
+            (r#"print gensub(/x*/, "-", 2, "abc")"#, "a-bc"),
+            (r#"print gensub(/x*/, "-", 4, "abc")"#, "abc-"),
+            (r#"print gensub(/b*/, "-", 2, "abc")"#, "a-c"),
+            (r#"print gensub(/b*/, "-", 3, "abc")"#, "ab-c"),
+            (r#"print gensub(/b*/, "-", 4, "abc")"#, "abc-"),
+            (r#"$0 = "aa"; print gensub(/a/, "b", "g"), $0"#, "bb aa"),
+            (
+                r#"$0 = "a b"; $2 = "a"; print gensub(/a/, "b", "g"); print gensub(/z/, "b", "g")"#,
+                "b b\na a",
+            ),
+            (r#"s = "aa"; print gensub("a", "b", "g", s), s"#, "bb aa"),
+            (r#"print typeof(gensub(/z/, "b", "g", 12))"#, "string"),
+            (r#"print typeof(gensub(/z/, "b", "g", @/a/))"#, "string"),
+            (r#"print typeof(gensub(/z/, "b", "g", x))"#, "unassigned"),
+            (
+                r#"IGNORECASE = 1; print gensub(/A/, "q", "g", "aAa")"#,
+                "qqq",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn gensub_replacement_groups_and_backslashes() {
+    check_begin(
+        &[],
+        &[
+            (
+                r#"print gensub(/(a)(b)?/, "[\\1|\\2|\\3|\\0|&]", "g", "abac")"#,
+                "[a|b||ab|ab][a|||a|a]c",
+            ),
+            (
+                r#"print gensub(/([a-z]+) ([a-z]+)/, "\\2 \\1", "g", "a b, c d")"#,
+                "b a, d c",
+            ),
+            (r#"print gensub(/(b)/, "<\\1>", 2, "abcb")"#, "abc<b>"),
+            (r#"print gensub(/(b)/, "<\\1>", "g", "éb")"#, "é<b>"),
+            (r#"print gensub(/(b*)/, "<\\1>", 2, "bb")"#, "bb<>"),
+            (
+                r#"print gensub(/x*(b?)/, "<\\1>", "g", "abc")"#,
+                "<>a<b>c<>",
+            ),
+            (r#"print gensub(/a|(b)/, "<\\1>", "g", "ab")"#, "<><b>"),
+            (
+                r#"print gensub(/(\<a)/, "[\\1]", "g", "aaa a")"#,
+                "[a]aa [a]",
+            ),
+            (
+                r#"print gensub(/(\Ba)/, "[\\1]", "g", "aaa a")"#,
+                "a[a][a] a",
+            ),
+            (
+                r#"print gensub(/(\>,[a-z]+)/, "[\\1]", "g", "ab,cd,ef")"#,
+                "ab[,cd][,ef]",
+            ),
+            (r#"print gensub(/(^a)/, "[\\1]", "g", "aaa")"#, "[a]aa"),
+            (
+                // BUG(gawk): the group holds text from outside the match.
+                r#"print gensub(/(a)x((b?c|d)|e)|f/, "[\\1]", 2, "axbc--axbc")"#,
+                "axbc--[a]",
+            ),
+            (r#"print gensub(/(^a|b)/, "[\\1]", "g", "aab")"#, "[a]a[b]"),
+            (r#"print gensub(/(a$|b)/, "[\\1]", "g", "aba")"#, "a[b][a]"),
+            (
+                r#"print gensub(/(b)/, "[\\1]", "g", "a\0b\nb")"#,
+                "a\0[b]\n[b]",
+            ),
+            (
+                // BUG(gawk): the group is empty.
+                r#"print gensub(/(a)x(((b)|c)|d)|e/, "[\\1]", "g", "axb")"#,
+                "[a]",
+            ),
+            (
+                r#"print gensub("x)(a)", "<\\1>", "g", "x)a x)a")"#,
+                "<a> <a>",
+            ),
+            (
+                r#"print gensub("[)]()|x)(\\)|a)", "<\\2>", "g", "x)) x)a )x))")"#,
+                "<)> <a> <><)>",
+            ),
+        ],
+    );
+    for (repl, expected) in [
+        (r"\&", "a&b"),
+        (r"\\&", r"a\Xb"),
+        (r"\\\&", r"a\&b"),
+        (r"\q", "aqb"),
+        (r"\\q", r"a\qb"),
+        (r"\\1", r"a\1b"),
+        (r"x\", r"ax\b"),
+        (r"\\\", r"a\\b"),
+    ] {
+        let literal = repl.replace('\\', r"\\");
+        let body = format!(r#"print gensub(/X/, "{literal}", "g", "aXb")"#);
+        check_begin(&[], &[(&body, expected)]);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn gensub_groups_in_a_utf8_locale() {
+    for (body, expected) in [
+        (r#"/(\Ba)/, "[\\1]", "g", "aaéa""#, "a[a]é[a]"),
+        (r#"/(\<a)/, "[\\1]", "g", "a aéa""#, "[a] [a]éa"),
+        (r#"/(\B.)/, "[\\1]", "g", "aé日 é""#, "a[é][日] é"),
+        (r#"/(b|日)/, "<\\1>", "g", "éb日日b""#, "é<b><日><日><b>"),
+        (r#"/(x?)/, "<\\1>", "g", "é日x""#, "<>é<>日<x>"),
+        (r#"/(x?)/, "<\\1>", 3, "日éa""#, "日é<>a"),
+        (r#"/(x|y?)/, "<\\1>", "g", "éyé""#, "<>é<y>é<>"),
+        (r#"/(\Bb)/, "<\\1>", "g", "ab\xffbb""#, "a<b>\u{fffd}b<b>"),
+        (r#"/(\<b)/, "<\\1>", "g", "b\xffb""#, "<b>\u{fffd}<b>"),
+    ] {
+        let result = ucmd()
+            .env("LC_ALL", "C.UTF-8")
+            .arg(format!("BEGIN {{ print gensub({body}) }}"))
+            .succeeds();
+        assert_eq!(
+            String::from_utf8_lossy(result.stdout()),
+            format!("{expected}\n"),
+            "{body}"
+        );
     }
 }
