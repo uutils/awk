@@ -13,6 +13,7 @@
 //! Behavior follows the [gawk built-in function](https://www.gnu.org/software/gawk/manual/html_node/Built_002din.html)
 //! documentation. Non-trivial builtins are stubbed with `todo!` until implemented.
 
+use minrx::{MatchError, RegexError};
 use parser::{AriadneSpan, BuiltinFunction};
 use rc_vec::RcVec as Vec;
 
@@ -21,7 +22,7 @@ use crate::vm::Interpreter;
 use crate::{
     InterpreterError,
     vm::{
-        Ctx, Record,
+        Record, VmState,
         types::{Value, str_to_num},
     },
 };
@@ -32,9 +33,26 @@ const BIT_MASK: u64 = (1u64 << 53) - 1;
 #[derive(Debug)]
 pub(crate) enum BuiltinError {
     /// Wrong number of arguments; `expected` is the arity bound shown to the user.
-    Arity { expected: u8, given: u8 },
+    Arity {
+        expected: u8,
+        given: u8,
+    },
     /// A negative number was passed to a bitwise function.
     NegativeOperand(f64),
+    ArrayAsScalar,
+    Regex(RegexError),
+}
+
+impl From<RegexError> for BuiltinError {
+    fn from(err: RegexError) -> Self {
+        Self::Regex(err)
+    }
+}
+
+impl From<MatchError> for BuiltinError {
+    fn from(err: MatchError) -> Self {
+        Self::Regex(err.into())
+    }
 }
 
 impl BuiltinError {
@@ -46,6 +64,8 @@ impl BuiltinError {
             Self::NegativeOperand(n) => {
                 InterpreterError::NegativeBitwiseOperand(span, n.to_string())
             }
+            Self::ArrayAsScalar => InterpreterError::ScalarUseOfArrary(span),
+            Self::Regex(err) => InterpreterError::Regex(Some(span), err),
         }
     }
 }
@@ -53,32 +73,17 @@ impl BuiltinError {
 #[cfg(test)]
 impl<'a> Interpreter<'a> {
     pub(crate) fn call_builtin(
-        &self,
+        &mut self,
         fun: BuiltinFunction,
         args: &[Value<'a>],
     ) -> Result<Value<'a>, BuiltinError> {
-        call_builtin(&self.vm.record, fun, args)
+        call_builtin(&mut self.vm, fun, args)
     }
 }
 
-impl<'a> Ctx<'_, 'a> {
-    /// Dispatch a built-in function over `args`.
-    ///
-    /// Kept on [`Ctx`] so future builtins can use `ExecMode`, I/O, and
-    /// other VM state without reshaping the call site. Currently `&self` is
-    /// enough; switch to `&mut self` (and copy/own args at the call site) when
-    /// a builtin needs to mutate the VM.
-    pub(crate) fn call_builtin(
-        &self,
-        fun: BuiltinFunction,
-        args: &[Value<'a>],
-    ) -> Result<Value<'a>, BuiltinError> {
-        call_builtin(&self.vm.record, fun, args)
-    }
-}
-
-fn call_builtin<'a>(
-    record: &Record,
+/// Dispatch a built-in function over `args`.
+pub(crate) fn call_builtin<'a>(
+    vm: &mut VmState<'a>,
     fun: BuiltinFunction,
     args: &[Value<'a>],
 ) -> Result<Value<'a>, BuiltinError> {
@@ -95,9 +100,10 @@ fn call_builtin<'a>(
             let args = require_args(args, 2, 2)?;
             Ok(Value::new_num(args[0].to_num().atan2(args[1].to_num())))
         }
-        BuiltinFunction::Length => builtin_length(record, args),
+        BuiltinFunction::Length => builtin_length(&vm.record, args),
         BuiltinFunction::Index => index(args),
         BuiltinFunction::Substr => substr(args),
+        BuiltinFunction::Match => builtin_match(vm, args),
         BuiltinFunction::Toupper => Ok(map_string(require_args(args, 1, 1)?, |b| {
             b.to_ascii_uppercase()
         })),
@@ -123,7 +129,6 @@ fn call_builtin<'a>(
         BuiltinFunction::Split
         | BuiltinFunction::Sub
         | BuiltinFunction::Gsub
-        | BuiltinFunction::Match
         | BuiltinFunction::Sprintf
         | BuiltinFunction::Gensub
         | BuiltinFunction::Patsplit
@@ -151,6 +156,25 @@ fn builtin_length<'a>(record: &Record, args: &[Value<'a>]) -> Result<Value<'a>, 
         [v] => Ok(Value::new_num(value_length(v) as f64)),
         _ => Err(BuiltinError::Arity { expected: 1, given: args.len() as u8 }),
     }
+}
+
+fn builtin_match<'a>(vm: &mut VmState<'a>, args: &[Value<'a>]) -> Result<Value<'a>, BuiltinError> {
+    let [subject, pattern] = require_args(args, 2, 2)? else {
+        unreachable!("`require_args` checked the number of arguments")
+    };
+    if subject.is_array() || pattern.is_array() {
+        return Err(BuiltinError::ArrayAsScalar);
+    }
+
+    let pattern = vm.regexes.resolve(pattern, vm.settings.mode);
+    let regex = pattern.automaton(vm.settings)?;
+    let (start, length) = regex.find(subject.to_bytes())?.map_or((0., -1.), |m| {
+        ((m.start + 1) as f64, (m.end - m.start) as f64)
+    });
+
+    vm.symbols.rstart = Value::new_num(start);
+    vm.symbols.rlength = Value::new_num(length);
+    Ok(Value::new_num(start))
 }
 
 const fn require_args<'a, 'b>(

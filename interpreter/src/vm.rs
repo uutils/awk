@@ -36,6 +36,7 @@ use thunderdome::Arena as Thunderdome;
 
 use crate::{
     AssignError, InterpreterError,
+    builtins::call_builtin,
     io::IoTable,
     ir::{
         Arg, ArgTy, BuiltInVar, Instruction, IxWidth, Label, PlaceTy, Reg, RegWidth, UserNonLocal,
@@ -106,7 +107,7 @@ pub struct VmSettings {
 pub(crate) struct VmState<'a> {
     pub(crate) symbols: SymbolTable<'a>,
     pub(crate) record: Record,
-    regexes: RegexCache,
+    pub(crate) regexes: RegexCache,
     /// Regex for the current `RS`, if it was needed; reset when `RS` is assigned.
     rs_regex: Option<Rc<AwkRegex>>,
     consts: Consts<'a>,
@@ -794,9 +795,9 @@ impl<'a> Interpreter<'a> {
                     ctx.write_reg(dest, Value::new_string(buf));
                 }
                 Instruction::IntrinsicCall { dest, start, end, fun } => {
-                    let args = ctx.read_reg_range(start..end);
+                    let args = ctx.ctx.registers.get_range(start..end, ctx.ctx.reg_offset);
 
-                    match ctx.call_builtin(fun, args) {
+                    match call_builtin(ctx.vm, fun, args) {
                         Ok(val) => ctx.write_reg(dest, val),
                         Err(err) => {
                             return Err(err.into_interpreter_error(ctx.get_span(metadata)));
