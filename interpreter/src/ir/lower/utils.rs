@@ -311,6 +311,7 @@ impl From<&LinearReg> for Reg {
 #[repr(u8)]
 pub(super) enum RtType {
     Scalar,
+    Regex,
     Array,
     Any,
 }
@@ -331,11 +332,14 @@ impl CallConvGen {
             BuiltinFunction::Split => Self(SmallVec::from_slice(&[
                 RtType::Scalar,
                 RtType::Array,
-                RtType::Scalar,
+                RtType::Regex,
                 RtType::Array,
             ])),
-            BuiltinFunction::Sub => Self(SmallVec::from_elem(RtType::Scalar, 3)),
-            BuiltinFunction::Gsub => Self(SmallVec::from_elem(RtType::Scalar, 3)),
+            BuiltinFunction::Sub | BuiltinFunction::Gsub => Self(SmallVec::from_slice(&[
+                RtType::Regex,
+                RtType::Scalar,
+                RtType::Scalar,
+            ])),
             BuiltinFunction::Match => Self(SmallVec::from_slice(&[
                 RtType::Scalar,
                 RtType::Scalar,
@@ -345,7 +349,12 @@ impl CallConvGen {
             BuiltinFunction::Sprintf => Self(SmallVec::from_elem(RtType::Scalar, argc)),
             BuiltinFunction::Toupper => Self(SmallVec::from_elem(RtType::Scalar, 1)),
             BuiltinFunction::Tolower => Self(SmallVec::from_elem(RtType::Scalar, 1)),
-            BuiltinFunction::Gensub => Self(SmallVec::from_elem(RtType::Scalar, 4)),
+            BuiltinFunction::Gensub => Self(SmallVec::from_slice(&[
+                RtType::Regex,
+                RtType::Scalar,
+                RtType::Scalar,
+                RtType::Scalar,
+            ])),
             BuiltinFunction::Patsplit => Self(SmallVec::from_slice(&[
                 RtType::Scalar,
                 RtType::Array,
