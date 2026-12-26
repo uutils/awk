@@ -305,6 +305,7 @@ impl<'a> SymbolTable<'a> {
             BuiltInVar::Ofmt => &self.ofmt,
             BuiltInVar::Rstart => &self.rstart,
             BuiltInVar::Rlength => &self.rlength,
+            BuiltInVar::Errno => &self.errno,
             _ => todo!(),
         }
     }
@@ -328,6 +329,7 @@ impl<'a> SymbolTable<'a> {
             BuiltInVar::Ofmt => &mut self.ofmt,
             BuiltInVar::Rstart => &mut self.rstart,
             BuiltInVar::Rlength => &mut self.rlength,
+            BuiltInVar::Errno => &mut self.errno,
             _ => todo!(),
         }
     }

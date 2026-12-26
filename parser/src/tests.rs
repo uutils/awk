@@ -785,6 +785,13 @@ fn test_parser_builtin_variables() {
 }
 
 #[test]
+fn test_parser_errno_is_a_builtin_variable() {
+    test_parser!("{ ERRNO; awk::ERRNO }" => {
+        rules: [s![(body ERRNO ERRNO)]],
+    });
+}
+
+#[test]
 fn test_parser_concurrent() {
     let source = r"
         @concurrent { print 1 }

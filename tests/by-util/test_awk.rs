@@ -3651,3 +3651,29 @@ fn sandbox_allows_plain_getline() {
         .succeeds()
         .stdout_only("2\n");
 }
+
+#[uutests::wasi_ignore(ErrnoMessageMismatch)]
+#[test]
+fn errno_describes_why_getline_failed() {
+    check_getline(
+        r#"BEGIN { print "[" ERRNO "]"; getline l < "nofile"; print ERRNO, ERRNO + 0, typeof(ERRNO)
+                   print getline l < "a", ERRNO; getline l < "."; print ERRNO; getline; print "[" ERRNO "]" }"#,
+        &["b"],
+        "[]\nNo such file or directory 0 string\n1 No such file or directory\nIs a directory\n[]\n",
+    );
+}
+
+#[uutests::wasi_ignore(ErrnoMessageMismatch)]
+#[test]
+fn errno_describes_why_a_file_did_not_open_in_beginfile() {
+    check_getline(
+        r#"BEGINFILE { if (ERRNO) { print "skip", ERRNO; nextfile } } { print }"#,
+        &["nofile", "two"],
+        "skip No such file or directory\n2\n",
+    );
+}
+
+#[test]
+fn errno_can_be_assigned() {
+    check_getline(r#"BEGIN { ERRNO = "x"; print ERRNO }"#, &[], "x\n");
+}

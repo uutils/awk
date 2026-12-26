@@ -19,6 +19,7 @@ use memchr::{memchr, memchr_iter, memmem::Finder};
 use minrx::RegexError;
 use slab::Slab;
 use smallvec::SmallVec;
+use uucore::error::strip_errno;
 
 use super::ExecMode;
 use crate::{Interpreter, exactly_one_char, first_char, vm::types::Value};
@@ -302,13 +303,10 @@ impl<'a> Interpreter<'a> {
     ) -> io::Result<()> {
         // If path is none, this is stdin (filename `-`).
         let name = f.map_or(b"-".as_slice(), |p| p.as_os_str().as_encoded_bytes());
-        let errno = match res {
-            Some(ref e) => e.raw_os_error().unwrap_or(-1) as _,
-            None => 0,
-        };
+        let errno = res.as_ref().map(strip_errno).unwrap_or_default();
 
         self.symbols.filename = Value::new_string(name.into());
-        self.symbols.errno = Value::new_int(errno);
+        self.symbols.errno = Value::new_string(errno.as_bytes().into());
         self.symbols.fnr = Value::new_int(0);
         // Like gawk, BEGINFILE never sees the previous file's last record.
         // Without BEGINFILE, $0 survives an empty last file for END.

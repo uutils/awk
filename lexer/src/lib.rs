@@ -213,6 +213,8 @@ pub enum Token {
     RstartVariable,
     #[regex("(awk::)?RLENGTH", accept_operator)]
     RlengthVariable,
+    #[regex("(awk::)?ERRNO", accept_operator)]
+    ErrnoVariable,
     #[regex("(awk::)?ENVIRON", accept_operator)]
     EnvironVariable,
     #[regex("(awk::)?PROCINFO", accept_operator)]
