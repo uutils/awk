@@ -2953,3 +2953,35 @@ fn printf_digits_after_a_star_in_posix_mode() {
             .stdout_only("   42|00042|%.*5d|");
     }
 }
+
+#[test]
+fn a_subarray_used_as_a_scalar_is_fatal() {
+    for statement in [
+        "print a[1]",
+        "print 1, (a[1])",
+        "print 1 ? a[1] : 2",
+        r#"printf "%s", a[1]"#,
+        r#"x = "q" a[1] "z""#,
+        r#"x = a[1] "z""#,
+        "b[a[1]]",
+        "b[1, a[1]] = 2",
+        "x = (a[1], 2) in b",
+        "delete b[a[1]]",
+        "x = substr(a[1], 1)",
+        "x = toupper(a[1])",
+        "x = int(a[1])",
+        "x = and(a[1], 1)",
+    ] {
+        let result = ucmd()
+            .arg(format!(
+                r#"BEGIN {{ a[1][1] = 1; print "before"; {statement} }}"#
+            ))
+            .fails_with_code(2);
+        result.stdout_is("before\n");
+        assert!(!result.stderr_str().contains("panicked"), "{statement}");
+    }
+    ucmd()
+        .arg("BEGIN { a[1][1] = 1; print length(a[1]), isarray(a[1]), typeof(a[1]) }")
+        .succeeds()
+        .stdout_only("1 1 array\n");
+}
