@@ -342,6 +342,22 @@ pub enum BuiltinFunction {
     Rshift,
 }
 
+impl BuiltinFunction {
+    pub const fn takes_arrays(self) -> bool {
+        matches!(
+            self,
+            Self::Length
+                | Self::Typeof
+                | Self::Isarray
+                | Self::Split
+                | Self::Patsplit
+                | Self::Match
+                | Self::Asort
+                | Self::Asorti
+        )
+    }
+}
+
 /// A subset of [`BuiltinFunction`] whose last argument is passed by-reference
 /// and may be written back to. This means the VM must defer operand fetch for
 /// this last argument and execute different code, so they are specialized.
