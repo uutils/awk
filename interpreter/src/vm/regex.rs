@@ -48,12 +48,14 @@ pub fn automaton(
     pattern: &[u8],
     VmSettings { mode, icase }: VmSettings,
 ) -> Result<Regex, BuildError> {
+    let builder = RegexBuilder::new()
+        .case_insensitive(icase)
+        .escapes_in_brackets(true);
     match mode {
         // On POSIX mode, gawk does not enable brace compat or other extensions.
         // TODO: C-locale-dependant native encoding? Must test.
-        ExecMode::Posix => RegexBuilder::new().case_insensitive(icase),
-        _ => RegexBuilder::new()
-            .case_insensitive(icase)
+        ExecMode::Posix => builder,
+        _ => builder
             .brace_compat(true)
             .bsd_extensions(true)
             .gnu_extensions(true),

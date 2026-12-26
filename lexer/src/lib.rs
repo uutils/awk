@@ -632,7 +632,20 @@ fn parse_escape<const REGEX: bool>(
     let is_regex_operator = |c: char| {
         matches!(
             c,
-            '[' | ']' | '{' | '}' | '(' | ')' | '*' | '+' | '^' | '$' | '.' | '?' | '|' | '\\'
+            '[' | ']'
+                | '{'
+                | '}'
+                | '('
+                | ')'
+                | '*'
+                | '+'
+                | '^'
+                | '$'
+                | '.'
+                | '?'
+                | '|'
+                | '-'
+                | '\\'
         )
     };
     let is_gnu_regex_op = |c: char| {

@@ -708,6 +708,7 @@ fn lexer_test_regex_escaped_operators_keep_backslash() {
     // `\|` and `\\` are regex operators: the backslash stays in the regex.
     assert_eq!(&lex(b"/a\\|b/", false, false), &[regex(br"a\|b")]);
     assert_eq!(&lex(b"/a\\\\b/", false, false), &[regex(br"a\\b")]);
+    assert_eq!(&lex(br"/[a\-z]/", false, false), &[regex(br"[a\-z]")]);
 }
 
 #[test]

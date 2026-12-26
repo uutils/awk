@@ -147,6 +147,55 @@ fn regex_literal_escaped_pipe_and_backslash_are_literal() {
 }
 
 #[test]
+fn regex_escapes_in_brackets_are_literal() {
+    for mode in [&[][..], &["--posix"], &["--traditional"]] {
+        for c in "$()*+.?[]^{|}-".chars() {
+            ucmd()
+                .args(mode)
+                .arg(format!(
+                    r#"BEGIN {{ print ("{c}" ~ /[\{c}]/), ("\\" ~ /[\{c}]/), ("{c}" ~ /[^\{c}]/), ("\\" ~ /[^\{c}]/) }}"#
+                ))
+                .succeeds()
+                .stdout_only("1 0 0 1\n");
+        }
+    }
+}
+
+#[test]
+fn regex_operator_letters_in_brackets_are_literal() {
+    ucmd()
+        .arg(r#"BEGIN { print ("s" ~ /[\s]/), (" " ~ /[\s]/), ("\\" ~ /[\s]/), ("B" ~ /[\B]/), ("<" ~ /[\<]/) }"#)
+        .succeeds()
+        .stdout_only("1 0 0 1 1\n");
+}
+
+#[test]
+fn regex_escaped_bracket_and_dash_in_a_list() {
+    ucmd()
+        .arg(r#"BEGIN { print ("]" ~ /^[[:alpha:]\]]$/), ("a" ~ /^[]\]a]$/), ("a]" ~ /^[\[:alpha:]]$/), ("Z" ~ /[A-\]]/) }"#)
+        .succeeds()
+        .stdout_only("1 1 1 1\n");
+    ucmd()
+        .arg(r#"BEGIN { print ("-" ~ /[a\-z]/), ("m" ~ /[a\-z]/), ("," ~ /[+\--]/), ("m" ~ /[a\\-z]/), ("a-b" ~ /a\-b/) }"#)
+        .succeeds()
+        .stdout_only("1 0 0 1 1\n");
+}
+
+#[test]
+fn escapes_in_brackets_of_a_separator_string() {
+    ucmd()
+        .arg(r#"BEGIN { FS = "[\\]\\-]" } { print NF, $2 }"#)
+        .pipe_in("a]b-c\\d\n")
+        .succeeds()
+        .stdout_only("3 b\n");
+    ucmd()
+        .arg(r#"BEGIN { RS = "[\\?x]" } { print NR ":" $0 }"#)
+        .pipe_in("a?b\\cxd")
+        .succeeds()
+        .stdout_only("1:a\n2:b\\c\n3:d\n");
+}
+
+#[test]
 fn range_pattern_runs_from_start_through_end() {
     // The range covers each record from one matching `start` through the next
     // matching `end`, both included. `end` also ends a range opened on the same
