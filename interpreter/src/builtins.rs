@@ -250,9 +250,15 @@ fn sub_into<'a>(
     let replacement = Replacement::parse(&replacement, escapes);
 
     let pattern = vm.regexes.resolve(&args[0], vm.settings.mode);
-    let regex = pattern.automaton(vm.settings)?;
     let subject = subject.unwrap_or_else(|| vm.record.raw());
-    Ok(subst::substitute(regex, &replacement, which, subject, out)?)
+    Ok(subst::substitute(
+        &pattern,
+        vm.settings,
+        &replacement,
+        which,
+        subject,
+        out,
+    )?)
 }
 
 fn builtin_gensub<'a>(vm: &mut VmState<'a>, args: &[Value<'a>]) -> Result<Value<'a>, BuiltinError> {
@@ -269,10 +275,16 @@ fn builtin_gensub<'a>(vm: &mut VmState<'a>, args: &[Value<'a>]) -> Result<Value<
     let replacement = Replacement::parse(&replacement, Escapes::Gensub);
 
     let pattern = vm.regexes.resolve(pattern, vm.settings.mode);
-    let regex = pattern.automaton(vm.settings)?;
     let subject = target.map_or_else(|| vm.record.raw().into(), Value::to_bytes);
     let mut out = Vec::new();
-    let count = subst::substitute(regex, &replacement, which, &subject, &mut out)?;
+    let count = subst::substitute(
+        &pattern,
+        vm.settings,
+        &replacement,
+        which,
+        &subject,
+        &mut out,
+    )?;
     Ok(match target {
         _ if count > 0 => Value::new_string(out),
         Some(target) => target.clone().into_text(),

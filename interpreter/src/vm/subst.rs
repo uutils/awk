@@ -5,12 +5,15 @@
 
 use std::num::NonZeroU64;
 
-use memchr::memchr2;
-use minrx::{Match, MatchError, Regex};
+use memchr::{memchr2, memmem};
+use minrx::{Match, MatchError, RegexError};
 use parser::PlacingFunction;
 use smallvec::SmallVec;
 
-use crate::vm::types::VecAdaptor;
+use crate::vm::{
+    VmSettings,
+    types::{AwkRegex, VecAdaptor},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Escapes {
@@ -116,19 +119,28 @@ impl<'r> Replacement<'r> {
 }
 
 pub(crate) fn substitute(
-    regex: &Regex,
+    pattern: &AwkRegex,
+    settings: VmSettings,
     replacement: &Replacement,
     which: Which,
     subject: &[u8],
     out: &mut impl VecAdaptor<u8>,
-) -> Result<usize, MatchError> {
-    if replacement.has_groups() {
-        let matches = regex.captures_iter(subject);
-        splice(matches, replacement, which, subject, out)
+) -> Result<usize, RegexError> {
+    let count = if let Some(text) = pattern.literal(settings.icase) {
+        let matches = memmem::find_iter(subject, text).map(|start| {
+            let end = start + text.len();
+            Ok([Some(Match { start, end })])
+        });
+        splice(matches, replacement, which, subject, out)?
+    } else if replacement.has_groups() {
+        let matches = pattern.automaton(settings)?.captures_iter(subject);
+        splice(matches, replacement, which, subject, out)?
     } else {
-        let matches = regex.find_iter(subject).map(|m| Ok([Some(m?)]));
-        splice(matches, replacement, which, subject, out)
-    }
+        let matches = pattern.automaton(settings)?.find_iter(subject);
+        let matches = matches.map(|m| Ok([Some(m?)]));
+        splice(matches, replacement, which, subject, out)?
+    };
+    Ok(count)
 }
 
 fn splice(
