@@ -3153,3 +3153,17 @@ fn assigning_to_a_scalar_parameter() {
         ucmd().arg(program).succeeds().stdout_only(expected);
     }
 }
+
+#[test]
+fn assigning_a_scalar_to_argv_is_fatal() {
+    for statement in [
+        "ARGV = 1",
+        "delete ARGV; ARGV = 1",
+        "b[1]; for (ARGV in b) print 1",
+    ] {
+        fails_on_array_as_scalar(
+            &format!(r#"BEGIN {{ print "b"; {statement}; print "e" }}"#),
+            "b\n",
+        );
+    }
+}

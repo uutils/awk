@@ -1171,8 +1171,14 @@ impl Place {
                 *var = val;
                 Ok(())
             }
-            // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
-            PlaceTy::BtInVal => intrp.sync_btin_write(unsafe { self.arg.sys }, val, span),
+            PlaceTy::BtInVal => {
+                // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
+                let sys = unsafe { self.arg.sys };
+                if !sys.is_always_scalar() && intrp.symbols.get_btin(sys).is_array() {
+                    return Err(InterpreterError::ScalarUseOfArrary(span));
+                }
+                intrp.sync_btin_write(sys, val, span)
+            }
         }
     }
 }
