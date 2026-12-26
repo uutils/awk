@@ -365,45 +365,56 @@ impl<'a, 'b> Pratt<'a, 'b> {
             ))
         } else if next == Token::Join {
             self.parser
-                .parse_function_call::<false>(lex, |mut args, span| {
+                .parse_function_call::<false>(lex, |_, mut args, span| {
                     check_arity(&"join", 1..=1, &args, span)?;
                     Ok(ExprNode::JoinTask(args.remove(0)))
                 })
         } else if next == Token::Yield {
-            self.parser.parse_function_call::<false>(lex, |args, span| {
-                check_arity(&"yield", 0..=0, &args, span)?;
-                Ok(ExprNode::Yield)
-            })
-        } else if let Some(placing) = next.maps_to_placing_call() {
-            // attempt to parse the target argument as a place, elsewhere fall
-            // back to regular built-in functions.
             self.parser
-                .parse_function_call::<false>(lex, |mut args, span| {
+                .parse_function_call::<false>(lex, |_, args, span| {
+                    check_arity(&"yield", 0..=0, &args, span)?;
+                    Ok(ExprNode::Yield)
+                })
+        } else if let Some(placing) = next.maps_to_placing_call() {
+            self.parser
+                .parse_function_call::<false>(lex, |parser, mut args, span| {
                     let fun = BuiltinFunction::from(placing);
                     check_arity(&fun, fun.arity(), &args, span)?;
                     let has_target = args.len() == usize::from(placing.reg_arity()) + 1;
                     let Some(target) = has_target.then(|| args.pop()).flatten() else {
                         return Ok(ExprNode::BuiltinCall(fun, args));
                     };
-                    Ok(match Place::try_lower_from(target) {
-                        Ok(place) => ExprNode::PlacingCall(placing, args, place),
-                        Err(arg) => {
+                    match Place::try_lower_from(target) {
+                        Ok(place) => Ok(ExprNode::PlacingCall(placing, args, place)),
+                        // Like gawk, accept a literal and only count its matches.
+                        Err(
+                            arg @ Expr::Leaf(
+                                Atom::Number(_) | Atom::Integer(_) | Atom::String(_),
+                                _,
+                            ),
+                        ) => {
                             args.push(arg);
-                            ExprNode::BuiltinCall(fun, args)
+                            Ok(ExprNode::BuiltinCall(fun, args))
                         }
-                    })
+                        Err(target) => {
+                            let target = parser.span_of(&target);
+                            Err(ParsingError::UnchangeableTarget(span, placing, target))
+                        }
+                    }
                 })
         } else if let Some(builtin) = next.maps_to_builtin() {
-            self.parser.parse_function_call::<false>(lex, |args, span| {
-                check_arity(&builtin, builtin.arity(), &args, span)?;
-                Ok(ExprNode::BuiltinCall(builtin, args))
-            })
+            self.parser
+                .parse_function_call::<false>(lex, |_, args, span| {
+                    check_arity(&builtin, builtin.arity(), &args, span)?;
+                    Ok(ExprNode::BuiltinCall(builtin, args))
+                })
         } else if let Token::IndirectCall(name) = next {
             // BUG(gawk): it accepts special variables iff qualified,
             // even if it is with the `awk` namespace.
             let name = Variable::User(name.qualify(lex, self.parser.namespace)?);
-            self.parser
-                .parse_function_call::<true>(lex, |args, _| Ok(ExprNode::IndirectCall(name, args)))
+            self.parser.parse_function_call::<true>(lex, |_, args, _| {
+                Ok(ExprNode::IndirectCall(name, args))
+            })
         } else if next.is_place() && lex.peek_is(&Token::OpenParent) && lex.is_juxtaposed() {
             let name = match self.parser.get_place(lex, next) {
                 Ok(var) => format!("{var:?}"),
@@ -417,7 +428,7 @@ impl<'a, 'b> Pratt<'a, 'b> {
             let name = lex
                 .expect_identifier()?
                 .qualify(lex, self.parser.namespace)?;
-            self.parser.parse_function_call::<false>(lex, |args, _| {
+            self.parser.parse_function_call::<false>(lex, |_, args, _| {
                 Ok(ExprNode::SpawnUserFunction(name, args))
             })
         } else {

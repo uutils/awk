@@ -20,6 +20,8 @@ use either::Either;
 use lexer::{LexingError, Span};
 use thiserror::Error;
 
+use crate::PlacingFunction;
+
 #[derive(Debug, Clone)]
 pub struct AriadneSpan(pub FileCache, pub Span);
 
@@ -162,6 +164,8 @@ pub enum ParsingError {
     FunctionCallUnclosed(Span, String),
     #[error("{} is invalid as number of arguments for {}", .1, .2)]
     InvalidArgumentCount(Span, usize, String),
+    #[error("Invalid arguments for `{}` call", .1)]
+    UnchangeableTarget(Span, PlacingFunction, Option<Span>),
     #[error("Expected to be a valid identifier.")]
     ExpectedIdentifier(Span, Option<Either<Span, Span>>),
     #[error("Expected an unary operation.")]
@@ -235,6 +239,7 @@ impl ParsingError {
             | &Self::FunctionCallSeparatedIdent(span)
             | &Self::FunctionCallUnclosed(span, _)
             | &Self::InvalidArgumentCount(span, _, _)
+            | &Self::UnchangeableTarget(span, ..)
             | &Self::ExpectedIdentifier(span, _)
             | &Self::ExpectedUnaryOperator(span)
             | &Self::ExpectedBinaryOperator(span)
@@ -312,6 +317,9 @@ impl ParsingError {
             )),
             &Self::CommandDoubleCall(_, span) => {
                 Some(("Unexpected additional arguments.", span, 0))
+            }
+            &Self::UnchangeableTarget(_, _, Some(span)) => {
+                Some(("Third parameter is not a changeable object.", span, 0))
             }
             _ => None,
         }

@@ -848,10 +848,18 @@ impl<'a> Parser<'a> {
         result
     }
 
+    fn span_of(&self, expr: &Expr<'a>) -> Option<Span> {
+        let (Expr::Leaf(_, metadata) | Expr::Node(_, metadata)) = expr;
+        self.ast
+            .loc_metadata
+            .get(*metadata)
+            .map(|(_, AriadneSpan(_, span))| *span)
+    }
+
     fn parse_function_call<const SPACE_SENSITIVE: bool>(
         &mut self,
         lex: &mut Lexer<'a>,
-        generate: impl FnOnce(Vec<'a, Expr<'a>>, Span) -> Result<ExprNode<'a>>,
+        generate: impl FnOnce(&Self, Vec<'a, Expr<'a>>, Span) -> Result<ExprNode<'a>>,
     ) -> Result<Expr<'a>> {
         let ident_span = lex.span();
         let is_juxtaposed = !SPACE_SENSITIVE || lex.is_juxtaposed();
@@ -867,7 +875,7 @@ impl<'a> Parser<'a> {
         if !is_juxtaposed {
             return Err(ParsingError::FunctionCallSeparatedIdent(c_span));
         }
-        let expr = generate(args, c_span)?;
+        let expr = generate(self, args, c_span)?;
         debug_assert!(!matches!(expr, ExprNode::FunctionCall(_, _)));
         Ok(Expr::node(expr, self, c_span))
     }
