@@ -2085,6 +2085,235 @@ fn uninitialized_value_compares_as_zero_with_a_number() {
 }
 
 #[test]
+fn fields_that_look_like_numbers_compare_as_numbers() {
+    ucmd()
+        .arg("{ print ($1 > $2), ($1 > 1100) }")
+        .pipe_in("12 9\n")
+        .succeeds()
+        .stdout_only("1 0\n");
+    ucmd()
+        .arg("{ print ($1 == 0), ($2 == 0), ($3 == 0), ($4 == 0) }")
+        .pipe_in("abc 0 0.0 -0\n")
+        .succeeds()
+        .stdout_only("0 1 1 1\n");
+    ucmd()
+        .arg("{ print ($1 == 5), ($2 == 100), ($3 < 1) }")
+        .pipe_in("+5 1e2 x\n")
+        .succeeds()
+        .stdout_only("1 1 0\n");
+    ucmd()
+        .arg(r#"{ print ($2 == 0), ($2 == "") }"#)
+        .pipe_in("x\n")
+        .succeeds()
+        .stdout_only("0 1\n");
+    ucmd()
+        .arg("{ print typeof($1), typeof($2) }")
+        .pipe_in("x 10\n")
+        .succeeds()
+        .stdout_only("string strnum\n");
+    ucmd()
+        .arg(r#"{ print ($1 ? "t" : "f"), ($2 ? "t" : "f"), ($3 ? "t" : "f") }"#)
+        .pipe_in("0 0.0 0x1\n")
+        .succeeds()
+        .stdout_only("f f t\n");
+    ucmd()
+        .arg(r#"{ print ($0 == 0), ($1 == 0), ($0 == "") }"#)
+        .pipe_in("\n")
+        .succeeds()
+        .stdout_only("0 0 1\n");
+    ucmd()
+        .arg(r#"{ print ($0 == 12), ($0 < 2), ($1 == " 12") }"#)
+        .pipe_in(" 12 \n")
+        .succeeds()
+        .stdout_only("1 0 0\n");
+}
+
+#[test]
+fn assigned_string_field_keeps_comparing_as_a_string() {
+    ucmd()
+        .arg(r#"{ $1 = "12"; print ($1 > 1100), ($1 == 12); $2 = 12; print ($2 > 1100); $0 = $0; print ($1 > 1100) }"#)
+        .pipe_in("x y\n")
+        .succeeds()
+        .stdout_only("1 1\n0\n0\n");
+}
+
+#[test]
+fn field_assigned_a_number_is_a_number() {
+    ucmd()
+        .arg("{ $1 = 0.1 + 0.2; print ($1 == 0.3) }")
+        .pipe_in("x\n")
+        .succeeds()
+        .stdout_only("0\n");
+    ucmd()
+        .arg("{ $1 = 12; print typeof($1) }")
+        .pipe_in("x\n")
+        .succeeds()
+        .stdout_only("number\n");
+    ucmd()
+        .arg("{ $1++; $3 = 5; $4 = $2; print typeof($1), typeof($2), typeof($3), typeof($4) }")
+        .pipe_in("1 7\n")
+        .succeeds()
+        .stdout_only("number strnum number strnum\n");
+    ucmd()
+        .arg("{ $1 = 12; NF = 1; print typeof($1), typeof($0); $0 = $0; print typeof($1) }")
+        .pipe_in("x y\n")
+        .succeeds()
+        .stdout_only("number string\nstrnum\n");
+    ucmd()
+        .arg(r"NR == 1 { $1 = 12 } NR == 2 { print typeof($1) }")
+        .pipe_in("5\n5\n")
+        .succeeds()
+        .stdout_only("strnum\n");
+}
+
+#[test]
+fn missing_field_is_unassigned_but_compares_as_a_string() {
+    ucmd()
+        .arg(r#"{ x = $2; print typeof($2), typeof(x), ($2 == 0), ($2 == ""); NF = 3; print typeof($3) }"#)
+        .pipe_in("a\n")
+        .succeeds()
+        .stdout_only("unassigned unassigned 0 1\nunassigned\n");
+    ucmd()
+        .arg("{ print ($1 == $2), ($2 < $1), ($2 == x) }")
+        .pipe_in("0\n")
+        .succeeds()
+        .stdout_only("0 1 1\n");
+    ucmd()
+        .arg(r#"{ print $2 + 1, ($2 ? "t" : "f"), length($2), "[" $2 "]" }"#)
+        .pipe_in("a\n")
+        .succeeds()
+        .stdout_only("1 f 0 []\n");
+    ucmd()
+        .arg("function f(p) { return typeof(p) (p == 0) } { a[1] = $2; print f($2), f(a[1]) }")
+        .pipe_in("a\n")
+        .succeeds()
+        .stdout_only("unassigned0 unassigned0\n");
+}
+
+#[test]
+fn fields_added_by_growing_the_record_are_unassigned() {
+    ucmd()
+        .arg(r#"{ $4 = "z"; print typeof($1), typeof($2), typeof($3), typeof($4), ($3 == 0) }"#)
+        .pipe_in("1 a\n")
+        .succeeds()
+        .stdout_only("strnum string unassigned string 0\n");
+    ucmd()
+        .arg("{ NF = 1; NF = 3; print typeof($1), typeof($2), ($2 == 0) }")
+        .pipe_in("1 2 3\n")
+        .succeeds()
+        .stdout_only("strnum unassigned 0\n");
+    ucmd()
+        .args(&[
+            "-F,",
+            "{ NF = 4; print typeof($2), typeof($4); $0 = $0 \"\"; print typeof($4) }",
+        ])
+        .pipe_in("a,,b\n")
+        .succeeds()
+        .stdout_only("string unassigned\nunassigned\n");
+}
+
+#[test]
+fn field_assigned_an_unassigned_value_stays_unassigned() {
+    ucmd()
+        .arg("{ $1 = $9; print typeof($1), ($1 == 0); $1 = x; print typeof($1), ($1 == 0) }")
+        .pipe_in("a\n")
+        .succeeds()
+        .stdout_only("unassigned 0\nunassigned 1\n");
+    ucmd()
+        .arg("{ $0 = x; print typeof($0), ($0 == 0), typeof($1) }")
+        .pipe_in("a\n")
+        .succeeds()
+        .stdout_only("unassigned 1 unassigned\n");
+}
+
+#[test]
+fn field_assigned_a_regexp_stays_a_regexp() {
+    ucmd()
+        .arg(r#"{ $1 = @/0/; print typeof($1), ($1 == 0), $1 + 1, ($1 ? "t" : "f"); x = $1; print typeof(x) }"#)
+        .pipe_in("a b\n")
+        .succeeds()
+        .stdout_only("regexp 1 1 t\nregexp\n");
+    ucmd()
+        .arg(r#"{ $2 = @/1[0-9]/; print ($1 ~ $2), ("b" ~ $2); $0 = $0; print typeof($2) }"#)
+        .pipe_in("a12 b\n")
+        .succeeds()
+        .stdout_only("1 0\nstring\n");
+    ucmd()
+        .arg("{ $0 = @/12/; print typeof($0), typeof($1) }")
+        .pipe_in("a\n")
+        .succeeds()
+        .stdout_only("regexp strnum\n");
+}
+
+#[test]
+fn record_is_unassigned_until_one_is_read() {
+    ucmd()
+        .arg(r#"BEGIN { print typeof($0), typeof($1), ($0 == 0), ($0 == ""); $0 = $0; print typeof($0) }"#)
+        .succeeds()
+        .stdout_only("unassigned unassigned 0 1\nunassigned\n");
+    ucmd()
+        .arg("BEGIN { x = $0 } { print typeof($0) } END { print typeof($0), typeof(x) }")
+        .pipe_in("\n5\n")
+        .succeeds()
+        .stdout_only("string\nstrnum\nstrnum unassigned\n");
+    ucmd()
+        .arg("END { print typeof($0), ($0 == 0) }")
+        .pipe_in("")
+        .succeeds()
+        .stdout_only("unassigned 0\n");
+}
+
+#[test]
+fn record_assigned_a_number_is_a_number() {
+    ucmd()
+        .arg("{ $0 = 12; print typeof($0), typeof($1) }")
+        .pipe_in("x\n")
+        .succeeds()
+        .stdout_only("number strnum\n");
+}
+
+#[test]
+fn record_assigned_a_string_compares_as_a_string() {
+    ucmd()
+        .arg(r#"BEGIN { $0 = "00E0"; print ($0 && 1), ($0 != ""), ($1 && 1); $1 = "00E0"; print ($1 && 1) }"#)
+        .succeeds()
+        .stdout_only("1 1 0\n1\n");
+    ucmd()
+        .arg(r#"{ $0 = "9"; print ($0 < 10), ($1 < 10); x = $1; $0 = x; print ($0 < 10) }"#)
+        .pipe_in("x\n")
+        .succeeds()
+        .stdout_only("0 1\n1\n");
+}
+
+#[test]
+fn rebuilt_record_compares_as_a_string() {
+    ucmd()
+        .arg("{ $1 = $1; print ($0 < 10), ($1 < 10); NF = 1; print ($0 < 10) }")
+        .pipe_in("9\n")
+        .succeeds()
+        .stdout_only("0 1\n0\n");
+    ucmd()
+        .arg("{ $1 = 0; print ($0 ? \"t\" : \"f\"), ($1 ? \"t\" : \"f\") }")
+        .pipe_in("x\n")
+        .succeeds()
+        .stdout_only("t f\n");
+}
+
+#[test]
+fn next_record_is_a_numeric_string_again() {
+    ucmd()
+        .arg(r#"NR == 1 { $0 = "5" } NR == 2 { print ($0 < 10) }"#)
+        .pipe_in("5\n5\n")
+        .succeeds()
+        .stdout_only("1\n");
+    ucmd()
+        .arg(r#"NR == 1 { $1 = "5" } NR == 2 { print ($1 < 10) }"#)
+        .pipe_in("5\n5\n")
+        .succeeds()
+        .stdout_only("1\n");
+}
+
+#[test]
 fn string_to_number_uses_leading_numeric_prefix() {
     ucmd()
         .arg(
