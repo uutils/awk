@@ -13,6 +13,7 @@
 //! Behavior follows the [gawk built-in function](https://www.gnu.org/software/gawk/manual/html_node/Built_002din.html)
 //! documentation. Non-trivial builtins are stubbed with `todo!` until implemented.
 
+use minrx::RegexError;
 use parser::{AriadneSpan, BuiltinFunction};
 
 use crate::{
@@ -31,9 +32,22 @@ const BIT_MASK: u64 = (1u64 << 53) - 1;
 #[derive(Debug)]
 pub(crate) enum BuiltinError {
     /// Wrong number of arguments; `expected` is the arity bound shown to the user.
-    Arity { expected: u8, given: u8 },
+    Arity {
+        expected: u8,
+        given: u8,
+    },
     /// A negative number was passed to a bitwise function.
     NegativeOperand(f64),
+    ArrayAsScalar,
+    ScalarAsArray,
+    OverlappingArrays,
+    Regex(RegexError),
+}
+
+impl From<RegexError> for BuiltinError {
+    fn from(err: RegexError) -> Self {
+        Self::Regex(err)
+    }
 }
 
 impl BuiltinError {
@@ -45,6 +59,10 @@ impl BuiltinError {
             Self::NegativeOperand(n) => {
                 InterpreterError::NegativeBitwiseOperand(span, n.to_string())
             }
+            Self::ArrayAsScalar => InterpreterError::ScalarUseOfArrary(span),
+            Self::ScalarAsArray => InterpreterError::ArrayUseOfScalar(span),
+            Self::OverlappingArrays => InterpreterError::OverlappingArrays(span),
+            Self::Regex(err) => InterpreterError::Regex(span, err),
         }
     }
 }
@@ -52,12 +70,10 @@ impl BuiltinError {
 impl<'a> Interpreter<'a> {
     /// Dispatch a built-in function over `args`.
     ///
-    /// Kept on [`Interpreter`] so future builtins can use `ExecMode`, I/O, and
-    /// other VM state without reshaping the call site. Currently `&self` is
-    /// enough; switch to `&mut self` (and copy/own args at the call site) when
-    /// a builtin needs to mutate the VM.
+    /// Kept on [`Interpreter`] so builtins can use `ExecMode`, I/O, and other
+    /// VM state without reshaping the call site.
     pub(crate) fn call_builtin(
-        &self,
+        &mut self,
         fun: BuiltinFunction,
         args: &[Value<'a>],
     ) -> Result<Value<'a>, BuiltinError> {
@@ -102,9 +118,9 @@ impl<'a> Interpreter<'a> {
                 let v = &require_args(args, 1, 1)?[0];
                 Ok(Value::new_int(v.is_array() as i32))
             }
+            BuiltinFunction::Split => self.split(args),
             // Placeholders — call glue and dispatch exist; bodies come later.
-            BuiltinFunction::Split
-            | BuiltinFunction::Sub
+            BuiltinFunction::Sub
             | BuiltinFunction::Gsub
             | BuiltinFunction::Match
             | BuiltinFunction::Sprintf
@@ -137,7 +153,7 @@ impl<'a> Interpreter<'a> {
     }
 }
 
-const fn require_args<'a, 'b>(
+pub(crate) const fn require_args<'a, 'b>(
     args: &'b [Value<'a>],
     min: u8,
     max: u8,
