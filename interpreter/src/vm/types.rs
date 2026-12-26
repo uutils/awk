@@ -51,11 +51,13 @@ enum AwkValue<'a> {
     Str(&'a AwkStr),
     Regex(Rc<AwkRegex>),
     StrNum(Rc<AwkStrNum>),
+    Input(Rc<AwkStr>),
     Array(Rc<RefCell<ArrayMap<'a>>>),
     Bool(AwkBool),
     Int(AwkInt),
     Untyped,
     Unassigned,
+    MissingField,
     /// The keys a `for (k in a)` loop visits. Only ever held in a register.
     Keys(Rc<[Value<'a>]>),
 }
@@ -174,6 +176,47 @@ pub struct AwkInt(i32);
 #[derive(Clone, Copy, Debug, Deref, Display, PartialEq, Eq, PartialOrd, Ord, Hash, From)]
 struct AwkBool(bool);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum FieldKind {
+    Input,
+    Text,
+    Number(f64),
+    Regex,
+    Unassigned,
+    /// A field past `NF`: unlike `Unassigned`, it compares with a number as a string.
+    #[default]
+    Missing,
+}
+
+impl FieldKind {
+    pub fn of(val: &Value) -> Self {
+        match val.0 {
+            AwkValue::StrNum(_) | AwkValue::Input(_) => Self::Input,
+            AwkValue::Float(_) | AwkValue::Int(_) | AwkValue::Bool(_) => Self::Number(val.to_num()),
+            AwkValue::Regex(_) => Self::Regex,
+            AwkValue::Untyped | AwkValue::Unassigned => Self::Unassigned,
+            AwkValue::MissingField => Self::Missing,
+            AwkValue::String(_) | AwkValue::Str(_) | AwkValue::Array(_) | AwkValue::Keys(_) => {
+                Self::Text
+            }
+        }
+    }
+
+    #[inline]
+    pub fn read<'a>(self, text: &[u8]) -> Value<'a> {
+        match self {
+            Self::Input => Value(AwkValue::Input(
+                AwkStr::new_rc(RcVec::into_uniq_slice(text.into())).into(),
+            )),
+            Self::Text => Value::new_string(text.into()),
+            Self::Number(num) => Value::new_num(num),
+            Self::Regex => Value::new_regex(text.into()),
+            Self::Unassigned => Value::new_unassigned(),
+            Self::Missing => Value::new_missing_field(),
+        }
+    }
+}
+
 impl<'a> Value<'a> {
     #[inline(always)]
     pub fn new_num(f: impl Into<AwkNum>) -> Self {
@@ -207,6 +250,10 @@ impl<'a> Value<'a> {
             num: AwkNum(num),
             str: AwkStr::new_rc(RcVec::into_uniq_slice(vec)).into(),
         })))
+    }
+
+    pub const fn new_missing_field() -> Self {
+        Self(AwkValue::MissingField)
     }
 
     pub fn new_regex(vec: RcVec<u8>) -> Self {
@@ -292,7 +339,7 @@ impl<'a> Value<'a> {
     }
 
     #[inline(always)]
-    pub const fn type_of(&self) -> Self {
+    pub fn type_of(&self) -> Self {
         Self(self.0.type_of())
     }
 
@@ -308,11 +355,12 @@ impl<'a> Value<'a> {
 
     /// True for a string value, which `%c` formats as its first character.
     #[inline(always)]
-    pub const fn is_textual(&self) -> bool {
-        matches!(
-            self.0,
-            AwkValue::String(_) | AwkValue::Str(_) | AwkValue::Regex(_)
-        )
+    pub fn is_textual(&self) -> bool {
+        match &self.0 {
+            AwkValue::String(_) | AwkValue::Str(_) | AwkValue::Regex(_) => true,
+            AwkValue::Input(s) => numeric_string_value(s).is_none(),
+            _ => false,
+        }
     }
 
     #[inline(always)]
@@ -420,6 +468,7 @@ impl<'a> AwkValue<'a> {
                 | Self::Int(_)
                 | Self::Untyped
                 | Self::Unassigned
+                | Self::MissingField
         )
     }
 
@@ -457,7 +506,10 @@ impl<'a> AwkValue<'a> {
             &Self::Int(AwkInt(n)) => n != 0,
             &Self::Bool(AwkBool(b)) => b,
             Self::String(str) => !str.is_empty(),
+            Self::Str(str) => !str.is_empty(),
+            Self::Regex(regex) => !regex.is_empty(),
             Self::StrNum(s) => s.num.0 != 0.,
+            Self::Input(s) => numeric_string_value(s).map_or(!s.is_empty(), |num| num != 0.),
             _ => false,
         }
     }
@@ -479,6 +531,7 @@ impl<'a> AwkValue<'a> {
             &Self::Bool(AwkBool(b)) => b as usize as f64,
             Self::String(s) => str_to_num(s),
             Self::Str(s) => str_to_num(s),
+            Self::Input(s) => str_to_num(s),
             Self::StrNum(s) => s.num.0,
             _ => 0.,
         }
@@ -498,6 +551,8 @@ impl<'a> AwkValue<'a> {
             Self::Str(s) => Some(s),
             Self::Regex(r) => Some(&r.src),
             Self::StrNum(s) => Some(&s.str),
+            Self::Input(s) => Some(s),
+            Self::MissingField => Some(b""),
             _ => None,
         }
     }
@@ -620,15 +675,17 @@ impl<'a> AwkValue<'a> {
         }
     }
 
-    const fn type_of(&self) -> Self {
+    fn type_of(&self) -> Self {
         let name: &'static [u8] = match self {
             Self::Int(_) | Self::Float(_) | Self::Bool(_) => b"number",
             Self::String(_) | Self::Str(_) => b"string",
             Self::StrNum(_) => b"strnum",
+            Self::Input(s) if numeric_string_value(s).is_some() => b"strnum",
+            Self::Input(_) => b"string",
             Self::Regex(_) => b"regexp",
             Self::Array(_) => b"array",
             Self::Untyped | Self::Keys(_) => b"untyped",
-            Self::Unassigned => b"unassigned",
+            Self::Unassigned | Self::MissingField => b"unassigned",
         };
         Self::Str(AwkStr::new(name))
     }
@@ -698,24 +755,37 @@ impl<'a> Rem for &'_ Value<'a> {
 }
 
 impl AwkValue<'_> {
-    /// Whether comparing with `other` is numeric because of a numeric string:
-    /// one compares as a number against a number, another numeric string or
-    /// an uninitialized value, and as a string against a string.
-    fn is_numeric_against_strnum(&self, other: &Self) -> bool {
+    /// Both operands as numbers, if a numeric string makes this comparison
+    /// numeric: against a number, another numeric string or an uninitialized
+    /// value. `None` if it isn't, or if an input text isn't a number.
+    #[inline(always)]
+    fn strnum_operands(&self, other: &Self) -> Option<(f64, f64)> {
+        let strnum = |v: &Self| matches!(v, Self::StrNum(_) | Self::Input(_));
         let numeric = |v: &Self| {
-            matches!(
-                v,
-                Self::Float(_)
-                    | Self::Int(_)
-                    | Self::Bool(_)
-                    | Self::StrNum(_)
-                    | Self::Untyped
-                    | Self::Unassigned
-            )
+            strnum(v)
+                || matches!(
+                    v,
+                    Self::Float(_)
+                        | Self::Int(_)
+                        | Self::Bool(_)
+                        | Self::Untyped
+                        | Self::Unassigned
+                )
         };
-        matches!((self, other), (Self::StrNum(_), _) | (_, Self::StrNum(_)))
-            && numeric(self)
-            && numeric(other)
+        if !(strnum(self) || strnum(other)) || !(numeric(self) && numeric(other)) {
+            return None;
+        }
+        let num = |v: &Self| match v {
+            Self::Input(s) => numeric_string_value(s),
+            _ => Some(v.to_num()),
+        };
+        Some((num(self)?, num(other)?))
+    }
+
+    fn number_text(&self) -> SmallVec<[u8; 24]> {
+        let mut text = SmallVec::new();
+        self.write_string(&mut text);
+        text
     }
 }
 
@@ -737,20 +807,14 @@ impl PartialEq for AwkValue<'_> {
             | (Self::Float(_) | Self::Int(_) | Self::Bool(_), Self::Untyped | Self::Unassigned) => {
                 self.to_num() == other.to_num()
             }
-            _ if self.is_numeric_against_strnum(other) => self.to_num() == other.to_num(),
+            _ if let Some((lhs, rhs)) = self.strnum_operands(other) => lhs == rhs,
             // String-based comparisons
             _ if let (Some(lhs), Some(rhs)) = (self.as_str(), other.as_str()) => lhs == rhs,
-            (&Self::Float(AwkNum(f)), _) if let Some(s) = other.as_str() => {
-                f.to_string().as_bytes() == s
+            (Self::Float(_) | Self::Int(_), _) if let Some(s) = other.as_str() => {
+                self.number_text()[..] == *s
             }
-            (_, &Self::Float(AwkNum(f))) if let Some(s) = self.as_str() => {
-                f.to_string().as_bytes() == s
-            }
-            (&Self::Int(AwkInt(i)), _) if let Some(s) = other.as_str() => {
-                i.to_string().as_bytes() == s
-            }
-            (_, &Self::Int(AwkInt(i))) if let Some(s) = self.as_str() => {
-                i.to_string().as_bytes() == s
+            (_, Self::Float(_) | Self::Int(_)) if let Some(s) = self.as_str() => {
+                other.number_text()[..] == *s
             }
             (&Self::Bool(AwkBool(b)), _) if let Some(s) = other.as_str() => {
                 (if b { b"1" } else { b"0" }) == s
@@ -790,24 +854,16 @@ impl PartialOrd for AwkValue<'_> {
             | (Self::Float(_) | Self::Int(_) | Self::Bool(_), Self::Untyped | Self::Unassigned) => {
                 self.to_num().partial_cmp(&other.to_num())
             }
-            _ if self.is_numeric_against_strnum(other) => {
-                self.to_num().partial_cmp(&other.to_num())
-            }
+            _ if let Some((lhs, rhs)) = self.strnum_operands(other) => lhs.partial_cmp(&rhs),
             // String-based comparisons
             (_, _) if let (Some(lhs), Some(rhs)) = (self.as_str(), other.as_str()) => {
                 lhs.as_ref().partial_cmp(rhs)
             }
-            (&Self::Float(AwkNum(f)), _) if let Some(s) = other.as_str() => {
-                f.to_string().as_bytes().partial_cmp(s)
+            (Self::Float(_) | Self::Int(_), _) if let Some(s) = other.as_str() => {
+                self.number_text()[..].partial_cmp(s)
             }
-            (_, &Self::Float(AwkNum(f))) if let Some(s) = self.as_str() => {
-                s.partial_cmp(f.to_string().as_bytes())
-            }
-            (&Self::Int(AwkInt(i)), _) if let Some(s) = other.as_str() => {
-                i.to_string().as_bytes().partial_cmp(s)
-            }
-            (_, &Self::Int(AwkInt(i))) if let Some(s) = self.as_str() => {
-                s.partial_cmp(i.to_string().as_bytes())
+            (_, Self::Float(_) | Self::Int(_)) if let Some(s) = self.as_str() => {
+                s.partial_cmp(&other.number_text()[..])
             }
             (&Self::Bool(AwkBool(b)), _) if let Some(s) = other.as_str() => {
                 (if b { b"1" } else { b"0" }).as_ref().partial_cmp(s)
@@ -862,11 +918,14 @@ impl Display for AwkValue<'_> {
             AwkValue::String(s) => write!(f, "{}", String::from_utf8_lossy(s)),
             AwkValue::Str(s) => write!(f, "{}", String::from_utf8_lossy(s)),
             AwkValue::StrNum(s) => write!(f, "{}", String::from_utf8_lossy(&s.str)),
+            AwkValue::Input(s) => write!(f, "{}", String::from_utf8_lossy(s)),
             AwkValue::Regex(s) => write!(f, "/{}/", String::from_utf8_lossy(s)),
             &AwkValue::Bool(AwkBool(b)) => write!(f, "{}", b as usize),
-            AwkValue::Array(_) | AwkValue::Untyped | AwkValue::Unassigned | AwkValue::Keys(_) => {
-                Ok(())
-            }
+            AwkValue::Array(_)
+            | AwkValue::Untyped
+            | AwkValue::Unassigned
+            | AwkValue::MissingField
+            | AwkValue::Keys(_) => Ok(()),
         }
     }
 }

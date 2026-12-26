@@ -26,7 +26,7 @@ use crate::{
     vm::{
         Function, VmSettings,
         regex::RegexCache,
-        types::{ArrayMap, AwkRegex, Value},
+        types::{ArrayMap, AwkRegex, FieldKind, Value},
     },
 };
 
@@ -116,6 +116,8 @@ pub struct Record {
     raw: Vec<u8>,
     /// Empty if the record is unsplit; otherwise, starts with the span of `$0`.
     fields: Vec<Span>,
+    field_kinds: Vec<FieldKind>,
+    dollar_zero_kind: FieldKind,
     split_mode: SplitMode,
 }
 
@@ -383,7 +385,7 @@ impl Record {
     /// Splits the fields if unsplit and grants access to the inner buffer of
     /// spans of the record.
     fn split_fields_raw(&mut self, settings: VmSettings) -> Result<&mut Vec<Span>, RegexError> {
-        let Self { raw, fields, split_mode } = self;
+        let Self { raw, fields, split_mode, .. } = self;
         if fields.is_empty() {
             fields.push(Span::from(0..raw.len())); // $0
             // An empty record has no fields, whatever FS is
@@ -568,10 +570,13 @@ impl Record {
 
     /// Materializes the value of the `n`th field. Splits the fields if unsplit.
     pub fn get_val<'a>(&mut self, n: usize, settings: VmSettings) -> Result<Value<'a>, RegexError> {
-        self.get_raw(n, settings).map(|val| match val {
-            Some(val) => Value::new_string(val.into()),
-            None => Value::new_unassigned(),
-        })
+        let kind = if n == 0 {
+            self.dollar_zero_kind
+        } else {
+            self.field_kinds.get(n).copied().unwrap_or(FieldKind::Input)
+        };
+        let text = self.get_raw(n, settings)?;
+        Ok(text.map_or_else(Value::new_missing_field, |text| kind.read(text)))
     }
 
     /// Like [`Self::get_val`], but creates the field if it is missing.
@@ -582,8 +587,11 @@ impl Record {
     ) -> Result<Value<'a>, RegexError> {
         let end = self.raw.len();
         let fields = self.split_fields_raw(settings)?;
-        if n >= fields.len() {
+        let old_len = fields.len();
+        if n >= old_len {
             fields.resize(n + 1, Span::from(end..end));
+            self.field_kinds.resize(old_len, FieldKind::Input);
+            self.field_kinds.resize(n + 1, FieldKind::Missing);
         }
         self.get_val(n, settings)
     }
@@ -609,6 +617,8 @@ impl Record {
     /// Rewrites the entire record and invalidates the field splits.
     fn write_record_raw(&mut self, val: Value) {
         self.fields.clear();
+        self.field_kinds.clear();
+        self.dollar_zero_kind = FieldKind::of(&val);
         self.raw.clear();
         val.write_string(&mut self.raw);
     }
@@ -616,6 +626,7 @@ impl Record {
     pub fn swap_raw(&mut self, buf: &mut Vec<u8>) {
         self.clear();
         swap(&mut self.raw, buf);
+        self.dollar_zero_kind = FieldKind::Text;
     }
 
     /// Writes to a field and reconstructs the record. Check the doc comment of
@@ -660,11 +671,23 @@ impl Record {
         // If writing out-of-bounds, we grow the record by one OFS each and
         // materialize empty fields. This is partly why re-splitting isn't
         // idempotent, as a regex engine could eat up the consecutive FSs.
-        if at >= fields.len() {
+        let old_len = fields.len();
+        if at >= old_len {
             let raw_len = self.raw.len();
             fields.resize(at + 1, Span::from(raw_len..raw_len));
         } else if truncate {
             fields.truncate(at + 1);
+        }
+        let kind = new.map_or(FieldKind::Input, FieldKind::of);
+        // The code keeps a list of field types. It stays empty for ordinary records,
+        // because every field is plain input. That saves work.
+        if !self.field_kinds.is_empty() || kind != FieldKind::Input || at >= old_len {
+            // Existing fields count as input but newly added ones count as missing.
+            self.field_kinds.resize(old_len, FieldKind::Input);
+            self.field_kinds.resize(fields.len(), FieldKind::Missing);
+            if new.is_some() {
+                self.field_kinds[at] = kind;
+            }
         }
 
         let mut ofs = SmallVec::<[u8; 16]>::new_const();
@@ -685,6 +708,7 @@ impl Record {
             *span = Span::from(start..buf.len());
         }
         fields[0] = Span::from(0..buf.len());
+        self.dollar_zero_kind = FieldKind::Text;
 
         self.raw = buf;
         self.fields = fields;
@@ -698,6 +722,8 @@ impl Record {
     pub fn clear(&mut self) {
         self.raw.clear();
         self.fields.clear();
+        self.field_kinds.clear();
+        self.dollar_zero_kind = FieldKind::Input;
     }
 
     pub fn write_new(&mut self) -> &mut Vec<u8> {
