@@ -752,15 +752,17 @@ impl<'a> CodeGen<'a> {
                         this.emit_getline(dest, place.as_ref(), instr);
                     }
                     ExprNode::Getline(Getline::PipeOut(place, pipe)) => {
-                        this.lower_expr_into(pipe, dest);
-                        let (rhs, tyr) = TypedArg::new_reg(dest).into_arg();
+                        let (mut this, name) = this.alloc_reg();
+                        this.lower_expr_into(pipe, name);
+                        let (rhs, tyr) = TypedArg::new_reg(name).into_arg();
                         let instr =
                             |lhs, tyl| Instruction::GetlinePipe { dest, lhs, rhs, tyl, tyr };
                         this.emit_getline(dest, place.as_ref(), instr);
                     }
                     ExprNode::Getline(Getline::CoprocessOut(place, coprocess)) => {
-                        this.lower_expr_into(coprocess, dest);
-                        let (rhs, tyr) = TypedArg::new_reg(dest).into_arg();
+                        let (mut this, name) = this.alloc_reg();
+                        this.lower_expr_into(coprocess, name);
+                        let (rhs, tyr) = TypedArg::new_reg(name).into_arg();
                         let instr =
                             |lhs, tyl| Instruction::GetlineCoproc { dest, lhs, rhs, tyl, tyr };
                         this.emit_getline(dest, place.as_ref(), instr);

@@ -3245,11 +3245,178 @@ fn getline_file_binds_tighter_than_concatenation() {
 
 #[test]
 fn sandbox_forbids_redirected_getline() {
-    for getline in [r#"getline x < "a""#, r#"getline x < "-""#] {
+    for getline in [
+        r#"getline x < "a""#,
+        r#"getline x < "-""#,
+        r#""echo run >&2" | getline x"#,
+        r#""echo run >&2" |& getline x"#,
+    ] {
         let program = format!(r#"BEGIN {{ print "before"; {getline}; print "after" }}"#);
         getline_ucmd("--sandbox", &[&program])
             .fails_with_code(2)
             .stdout_is("before\n")
+            .stderr_does_not_contain("run\n")
             .stderr_does_not_contain("panicked");
+    }
+}
+
+#[uutests::wasi_ignore(NoSubprocessSpawning)]
+#[test]
+fn getline_from_command_leaves_nr_alone() {
+    check_getline(
+        r#"BEGIN { while (("cat a" | getline) > 0) print NR, FNR, NF, $1; print NR, $0 }"#,
+        &[],
+        "0 0 2 a1\n0 0 2 a2\n0 0 2 a3\n0 a3 z\n",
+    );
+    check_getline(
+        r#"{ "cat b" | getline x; print NR, FNR, x, $0 }"#,
+        &["a"],
+        "1 1 b1 p a1 x\n2 2 b2 q a2 y\n3 3 b2 q a3 z\n",
+    );
+}
+
+#[uutests::wasi_ignore(NoSubprocessSpawning)]
+#[test]
+fn getline_from_command_runs_it_in_a_shell() {
+    check_getline(
+        r#"BEGIN { "echo \"a  b\" $((1 + 2))" | getline x; print x; "echo " "10" | getline y; print (y > 9) }"#,
+        &[],
+        "a  b 3\n1\n",
+    );
+}
+
+#[uutests::wasi_ignore(NoSubprocessSpawning)]
+#[test]
+fn getline_ignores_the_status_of_the_command() {
+    check_getline(
+        r#"BEGIN { cmd = "echo hi; exit 3"; r = (cmd | getline x); print r, x; r = (cmd | getline x); print r, x }"#,
+        &[],
+        "1 hi\n0 hi\n",
+    );
+    check_getline(
+        r#"BEGIN { r = ("kill -9 $$" | getline); print r }"#,
+        &[],
+        "0\n",
+    );
+}
+
+#[test]
+fn getline_from_empty_command_is_fatal() {
+    for op in ["|", "|&"] {
+        getline_ucmd(
+            &format!(r#"BEGIN {{ r = ("" {op} getline); print r }}"#),
+            &[],
+        )
+        .fails_with_code(2)
+        .stderr_does_not_contain("panicked")
+        .no_stdout();
+    }
+}
+
+#[uutests::wasi_ignore(NoSubprocessSpawning)]
+#[test]
+fn getline_from_command_shares_standard_input() {
+    getline_ucmd(r#"BEGIN { "cat" | getline x; print x }"#, &[])
+        .pipe_in("in\n")
+        .succeeds()
+        .stdout_only("in\n");
+}
+
+#[uutests::wasi_ignore(NoSubprocessSpawning)]
+#[test]
+fn getline_from_coprocess_reads_its_output() {
+    check_getline(
+        r#"BEGIN { while ((r = "cat a" |& getline) > 0) print r, NR, NF, $1; print r, $0; "echo v" |& getline x; print x }"#,
+        &[],
+        "1 0 2 a1\n1 0 2 a2\n1 0 2 a3\n0 a3 z\nv\n",
+    );
+}
+
+#[uutests::wasi_ignore(NoSubprocessSpawning)]
+#[test]
+fn getline_keeps_a_coprocess_input_open_until_exit() {
+    getline_ucmd(r#"BEGIN { "echo q; cat" |& getline x; print x }"#, &[])
+        .pipe_in("not for the coprocess\n")
+        .succeeds()
+        .stdout_only("q\n");
+}
+
+#[uutests::wasi_ignore(NoSubprocessSpawning)]
+#[test]
+fn getline_streams_of_different_kinds_may_share_a_name() {
+    let ts = uutests::util::TestScenario::new("awk");
+    ts.fixtures.write("echo cmd", "file\n");
+    ts.cmd(crate::TESTS_BINARY)
+        .arg(r#"BEGIN { c = "echo cmd"; getline x < c; c | getline y; c |& getline z; print x, y, z }"#)
+        .succeeds()
+        .stdout_only("file cmd cmd\n");
+}
+
+#[uutests::wasi_ignore(NoSubprocessSpawning)]
+#[test]
+#[cfg(unix)]
+fn getline_closes_the_pipe_of_an_unfinished_command_at_exit() {
+    for op in ["|", "|&"] {
+        getline_ucmd(
+            &format!(r#"BEGIN {{ "yes; echo $? >&2" {op} getline x; print x }}"#),
+            &[],
+        )
+        .succeeds()
+        .stdout_is("y\n")
+        .stderr_is("141\n");
+    }
+}
+
+#[uutests::wasi_ignore(NoSubprocessSpawning)]
+#[test]
+#[cfg(unix)]
+fn commands_are_waited_for_at_exit() {
+    getline_ucmd(
+        r#"BEGIN { "echo x; exec >&-; sleep 0.3; echo late >&2" | getline x; print x; exit 4 }"#,
+        &[],
+    )
+    .fails_with_code(4)
+    .stdout_is("x\n")
+    .stderr_is("late\n");
+}
+
+#[uutests::wasi_ignore(NoSubprocessSpawning)]
+#[test]
+#[cfg(unix)]
+fn output_shows_up_on_a_terminal_before_a_command_runs() {
+    let program = r#"BEGIN { printf "A "; "echo B >&2" | getline }"#;
+    let ts = uutests::util::TestScenario::new("awk");
+    let run = |terminal| {
+        ts.cmd_shell(format!("{} '{program}' 2>&1", crate::TESTS_BINARY))
+            .terminal_simulation(terminal)
+            .succeeds()
+            .stdout_move_str()
+    };
+    assert_eq!(run(true), "A B\r\n");
+    assert_eq!(run(false), "B\nA ");
+}
+
+#[uutests::wasi_ignore(NoSubprocessSpawning)]
+#[test]
+fn getline_target_after_a_command_is_only_the_variable() {
+    for (program, expected) in [
+        (
+            r#"BEGIN { r = "echo a" | getline x "b"; print r, x }"#,
+            "1b a\n",
+        ),
+        (
+            r#"BEGIN { r = "echo a" | getline x + 1; print r, x }"#,
+            "2 a\n",
+        ),
+        (
+            r#"BEGIN { r = "echo a" | getline n[1] n[2]; print r, n[1] }"#,
+            "1 a\n",
+        ),
+        (
+            r#"BEGIN { r = "echo a" |& getline x + 1; print r, x }"#,
+            "2 a\n",
+        ),
+    ] {
+        check_getline(program, &[], expected);
     }
 }

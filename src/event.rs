@@ -6,11 +6,12 @@
 use std::{
     collections::HashMap,
     convert::Infallible,
+    ffi::OsStr,
     fs::File,
     io::{self, ErrorKind, IsTerminal, Read, Result, Stdin, Write, stderr, stdin},
     mem::ManuallyDrop,
     path::Path,
-    process::exit,
+    process::{Child, Command, Stdio, exit},
 };
 
 use interpreter::{
@@ -36,6 +37,7 @@ pub struct AwkRt<'a, 'b> {
     queue: &'a [ArgQueueItem],
     diagnostics: DiagnosticStore,
     sources: HashMap<StreamId, ReadSource>,
+    interactive: bool,
 }
 
 impl<'a, 'b> AwkRt<'a, 'b> {
@@ -46,7 +48,8 @@ impl<'a, 'b> AwkRt<'a, 'b> {
         diagnostics: DiagnosticStore,
     ) -> Self {
         let task = intrp.spawn(CodeRange::default());
-        intrp.set_stdout_tty(stdout().is_terminal());
+        let interactive = stdout().is_terminal();
+        intrp.set_stdout_tty(interactive);
         Self {
             intrp,
             task,
@@ -54,6 +57,7 @@ impl<'a, 'b> AwkRt<'a, 'b> {
             queue,
             diagnostics,
             sources: HashMap::new(),
+            interactive,
         }
     }
 
@@ -74,9 +78,24 @@ impl<'a, 'b> AwkRt<'a, 'b> {
 
     /// Flushes the output and exits.
     fn finish(&mut self, code: i32) -> ! {
-        match self.flush_streams() {
+        let flushed = self.flush_streams();
+        self.wait_for_commands();
+        match flushed {
             Ok(()) => exit(code),
             Err(err) => exit_err(Some(err), AWK_FATAL_CODE),
+        }
+    }
+
+    fn wait_for_commands(&mut self) {
+        let mut children = Vec::new();
+        for (_, source) in self.sources.drain() {
+            if let ReadSource::Command(mut child) = source {
+                drop((child.stdin.take(), child.stdout.take()));
+                children.push(child);
+            }
+        }
+        for mut child in children {
+            let _ = child.wait();
         }
     }
 
@@ -219,6 +238,9 @@ impl<'a, 'b> AwkRt<'a, 'b> {
     }
 
     fn perform_io(&mut self, req: IoRequest) -> Result<IoResponse> {
+        if self.interactive && matches!(req, IoRequest::Open { .. } | IoRequest::Read { .. }) {
+            self.flush_streams()?;
+        }
         match req {
             IoRequest::Open { id, source } => {
                 self.sources.insert(id, ReadSource::open(source)?);
@@ -282,11 +304,23 @@ const fn misplaced_ctrl_sig(sig: &CtrlSig, rule: &'static str) -> EventError {
 enum ReadSource {
     Stdin(Stdin),
     File(File),
+    Command(Child),
 }
 
 impl ReadSource {
     fn open(source: InputSource) -> Result<Self> {
-        let InputSource::File(path) = source;
+        let path = match source {
+            InputSource::File(path) => path,
+            InputSource::Command(command) => {
+                let child = shell(&command).stdout(Stdio::piped()).spawn()?;
+                return Ok(Self::Command(child));
+            }
+            InputSource::Coprocess(command) => {
+                let mut command = shell(&command);
+                let child = command.stdin(Stdio::piped()).stdout(Stdio::piped());
+                return Ok(Self::Command(child.spawn()?));
+            }
+        };
         let file = match path {
             FilePath::Stdin => return Ok(Self::Stdin(stdin())),
             FilePath::Stdout => File::open("/dev/stdout"),
@@ -296,6 +330,17 @@ impl ReadSource {
         };
         file.map(Self::File)
     }
+}
+
+fn shell(command: &OsStr) -> Command {
+    let (program, flag) = if cfg!(windows) {
+        ("cmd", "/C")
+    } else {
+        ("/bin/sh", "-c")
+    };
+    let mut shell = Command::new(program);
+    shell.arg(flag).arg(command);
+    shell
 }
 
 #[cfg(unix)]
@@ -316,6 +361,7 @@ impl Read for ReadSource {
         match self {
             Self::File(f) => f.read(buf),
             Self::Stdin(f) => f.read(buf),
+            Self::Command(child) => child.stdout.as_mut().map_or(Ok(0), |f| f.read(buf)),
         }
     }
 }

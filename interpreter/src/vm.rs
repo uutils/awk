@@ -318,7 +318,9 @@ impl<'a> Interpreter<'a> {
                 Ok(())
             }
             (Some(Pending::Open { .. }), Some(Ok(_))) => Ok(()),
-            (Some(Pending::Open { id, dest }), Some(Err(e))) => {
+            (Some(Pending::Open { id, dest }), Some(Err(e)))
+                if self.io.kind(id) == StreamKind::File =>
+            {
                 self.io.remove(id);
                 self.getline_failed(dest, &e);
                 Ok(())
@@ -335,7 +337,7 @@ impl<'a> Interpreter<'a> {
             (Some(Pending::Read { .. }), Some(Ok(IoResponse::Empty))) => {
                 panic!("a read must be completed with its buffer")
             }
-            (Some(Pending::Generic), Some(Err(e))) => {
+            (Some(Pending::Generic | Pending::Open { .. }), Some(Err(e))) => {
                 Err(InterpreterError::Io(self.get_span(metadata), e))
             }
             (None, Some(_)) => panic!("completion delivered to a task that is not suspended"),
@@ -669,17 +671,21 @@ impl<'a> Interpreter<'a> {
                 Instruction::Next => return Ok(Signal::Terminal(CtrlSig::Next)),
                 Instruction::NextFile => return Ok(Signal::Terminal(CtrlSig::NextFile)),
                 Instruction::GetlineInput { .. } => todo!(),
-                Instruction::GetlineFile { dest, lhs, rhs, tyl, tyr } => {
+                Instruction::GetlineFile { dest, lhs, rhs, tyl, tyr }
+                | Instruction::GetlinePipe { dest, lhs, rhs, tyl, tyr }
+                | Instruction::GetlineCoproc { dest, lhs, rhs, tyl, tyr } => {
+                    let kind = match instr {
+                        Instruction::GetlineFile { .. } => StreamKind::File,
+                        Instruction::GetlinePipe { .. } => StreamKind::Command,
+                        _ => StreamKind::Coprocess,
+                    };
                     let place = tyl.map(|ty| Place::new(lhs, ty));
-                    let file = (rhs, tyr);
                     if let Some(req) =
-                        self.getline_redirected(dest, place, file, StreamKind::File, metadata)?
+                        self.getline_redirected(dest, place, (rhs, tyr), kind, metadata)?
                     {
                         return Ok(Signal::Suspend(req));
                     }
                 }
-                Instruction::GetlinePipe { .. } => todo!(),
-                Instruction::GetlineCoproc { .. } => todo!(),
                 Instruction::PlacingCall { .. } => todo!(),
             }
             self.ctx.program_counter += 1;

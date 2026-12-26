@@ -6,6 +6,7 @@
 #[cfg(unix)]
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 use std::{
+    ffi::OsString,
     io::{self, ErrorKind, Read},
     mem::{self},
     num::NonZero,
@@ -50,6 +51,8 @@ pub enum IoResponse {
 #[derive(Debug)]
 pub enum InputSource {
     File(FilePath),
+    Command(OsString),
+    Coprocess(OsString),
 }
 
 impl InputSource {
@@ -57,6 +60,8 @@ impl InputSource {
         match kind {
             StreamKind::File if name == b"-" => Self::File(FilePath::Stdin),
             StreamKind::File => Self::File(name.into()),
+            StreamKind::Command => Self::Command(os_string(name)),
+            StreamKind::Coprocess => Self::Coprocess(os_string(name)),
         }
     }
 }
@@ -97,6 +102,8 @@ pub(crate) struct IoTable {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StreamKind {
     File,
+    Command,
+    Coprocess,
 }
 
 pub(crate) struct Stream {
@@ -193,6 +200,10 @@ impl IoTable {
         id
     }
 
+    pub(crate) fn kind(&self, id: StreamId) -> StreamKind {
+        self.slots[id.0].kind
+    }
+
     pub(crate) fn remove(&mut self, id: StreamId) {
         self.by_name.retain(|_, ids| {
             ids.retain(|other| *other != id);
@@ -246,11 +257,15 @@ impl From<&[u8]> for FilePath {
                 // the `is_positive` check.
                 Self::Fd(unsafe { NonZero::new_unchecked(n) })
             }
-            s => cfg_select! {
-                unix => Self::Path(OsStr::from_bytes(s).into()),
-                _ => Self::Path(String::from_utf8_lossy(s).into_owned().into()),
-            },
+            s => Self::Path(os_string(s).into()),
         }
+    }
+}
+
+fn os_string(bytes: &[u8]) -> OsString {
+    cfg_select! {
+        unix => OsStr::from_bytes(bytes).into(),
+        _ => String::from_utf8_lossy(bytes).into_owned().into(),
     }
 }
 
