@@ -33,8 +33,9 @@ pub(super) struct RawSymbolTable<'a, T>(IndexMap<Identifier, T, RandomState, &'a
 pub struct SymbolTable<'a> {
     pub(super) user: RawSymbolTable<'a, Value<'a>>,
     pub(super) functions: RawSymbolTable<'a, Option<Function>>,
-    // Built-in variables as dedicated fields. `ENVIRON`, `PROCINFO`, `SYMTAB`, and
-    // `FUNCTAB` are intentionally omitted — they will be separate instructions.
+    used_builtins: u32,
+    // Built-in variables as dedicated fields. `PROCINFO`, `SYMTAB`, and `FUNCTAB`
+    // are intentionally omitted — they will be separate instructions.
     /// Number of elements in `ARGV`. Set from the CLI at startup; the program may
     /// change it to add/drop input files.
     pub(super) argc: Value<'a>,
@@ -50,6 +51,7 @@ pub struct SymbolTable<'a> {
     /// `sprintf` format for number→string conversion outside `print`. Default
     /// `"%.6g"`. Read on numeric-to-string coercion.
     pub(super) convfmt: Value<'a>,
+    pub(super) environ: Value<'a>,
     /// GNU extension: set to a descriptive string when redirected `getline`, a
     /// read, or `close` fails.
     pub(super) errno: Value<'a>,
@@ -177,6 +179,7 @@ impl<'a> SymbolTable<'a> {
         Self {
             user: RawSymbolTable::new_in(arena),
             functions: RawSymbolTable::new_in(arena),
+            used_builtins: 0,
             // Static / well-known defaults; I/O-driven values stay at their
             // pre-input zeros/empties until the reader wires them up.
             argc: Value::new_int(0),
@@ -184,6 +187,7 @@ impl<'a> SymbolTable<'a> {
             argv: Value::empty_array(),
             binmode: Value::new_int(0),
             convfmt: Value::new_str(b"%.6g"),
+            environ: Value::empty_array(),
             errno: Value::new_str(b""),
             fieldwidths: Value::new_str(b""),
             filename: Value::new_str(b""),
@@ -286,6 +290,14 @@ impl<'a> SymbolTable<'a> {
         self.user.get_id(name)
     }
 
+    pub const fn mark_used(&mut self, var: BuiltInVar) {
+        self.used_builtins |= 1 << var as u32;
+    }
+
+    pub const fn is_used(&self, var: BuiltInVar) -> bool {
+        self.used_builtins & (1 << var as u32) != 0
+    }
+
     pub fn get_btin(&self, var: BuiltInVar) -> &Value<'a> {
         match var {
             BuiltInVar::Nr => &self.nr,
@@ -305,6 +317,7 @@ impl<'a> SymbolTable<'a> {
             BuiltInVar::Ofmt => &self.ofmt,
             BuiltInVar::Rstart => &self.rstart,
             BuiltInVar::Rlength => &self.rlength,
+            BuiltInVar::Environ => &self.environ,
             _ => todo!(),
         }
     }
@@ -328,6 +341,7 @@ impl<'a> SymbolTable<'a> {
             BuiltInVar::Ofmt => &mut self.ofmt,
             BuiltInVar::Rstart => &mut self.rstart,
             BuiltInVar::Rlength => &mut self.rlength,
+            BuiltInVar::Environ => &mut self.environ,
             _ => todo!(),
         }
     }

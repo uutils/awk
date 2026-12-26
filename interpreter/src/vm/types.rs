@@ -160,6 +160,12 @@ struct AwkRegex {
 #[derive(Clone, Debug, Default, Deref, DerefMut)]
 pub struct ArrayMap<'a>(HashMap<Vec<u8>, Value<'a>, RandomState>);
 
+impl<'a> FromIterator<(Vec<u8>, Value<'a>)> for ArrayMap<'a> {
+    fn from_iter<I: IntoIterator<Item = (Vec<u8>, Value<'a>)>>(iter: I) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
+
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Deref, Display, PartialEq, Eq, PartialOrd, Ord, Hash, From)]
 pub struct AwkInt(i32);

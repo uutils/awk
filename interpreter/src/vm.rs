@@ -241,6 +241,18 @@ impl<'a> Interpreter<'a> {
     {
         self.symbols.set_argc_argv(args);
     }
+
+    pub fn set_environ<I>(&mut self, vars: impl FnOnce() -> I)
+    where
+        I: IntoIterator<Item = (StdVec<u8>, StdVec<u8>)>,
+    {
+        if self.symbols.is_used(BuiltInVar::Environ) {
+            let vars = vars()
+                .into_iter()
+                .map(|(name, value)| (name, Value::new_input_string(value.as_slice().into())));
+            self.symbols.environ = Value::new_array(vars.collect());
+        }
+    }
 }
 
 impl<'a> Consts<'a> {
@@ -1151,8 +1163,14 @@ impl Place {
                 *var = val;
                 Ok(())
             }
-            // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
-            PlaceTy::BtInVal => intrp.sync_btin_write(unsafe { self.arg.sys }, val, span),
+            PlaceTy::BtInVal => {
+                // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
+                let sys = unsafe { self.arg.sys };
+                if !sys.is_always_scalar() && intrp.symbols.get_btin(sys).is_array() {
+                    return Err(InterpreterError::ScalarUseOfArrary(span));
+                }
+                intrp.sync_btin_write(sys, val, span)
+            }
         }
     }
 }
