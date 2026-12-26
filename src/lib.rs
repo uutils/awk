@@ -9,6 +9,7 @@ mod cli;
 mod event;
 
 use std::{
+    env::vars_os,
     ffi::{OsStr, OsString},
     fmt::Display,
     fs,
@@ -183,6 +184,9 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             };
             return Err(USimpleError::new(code, format!("{kind}: {err}")));
         }
+    }
+    if bc.needs_environ {
+        intrp.set_environ(vars_os().map(|(k, v)| (k.into_encoded_bytes(), v.into_encoded_bytes())));
     }
     intrp.set_argv(
         once(args.program_name.as_os_str())

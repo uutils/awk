@@ -328,6 +328,13 @@ impl<'a> Interpreter<'a> {
         self.vm.symbols.set_argc_argv(args);
     }
 
+    pub fn set_environ(&mut self, vars: impl IntoIterator<Item = (StdVec<u8>, StdVec<u8>)>) {
+        let vars = vars
+            .into_iter()
+            .map(|(name, value)| (name, Value::new_input_string(value.as_slice().into())));
+        self.vm.symbols.environ = Value::new_array(vars.collect());
+    }
+
     /// Reads and triggers side-effects of built-in variables on read.
     ///
     /// Splitting the record to count its fields fails if `FS` or `FPAT` is
@@ -1552,7 +1559,11 @@ impl Place {
             PlaceTy::BtInVal => {
                 let span = intrp.get_span(metadata);
                 // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
-                intrp.vm.sync_btin_write(unsafe { self.arg.sys }, val, span)
+                let sys = unsafe { self.arg.sys };
+                if !sys.is_always_scalar() && intrp.vm.symbols.get_btin(sys).is_array() {
+                    return Err(InterpreterError::ScalarUseOfArrary(span));
+                }
+                intrp.vm.sync_btin_write(sys, val, span)
             }
         }
     }

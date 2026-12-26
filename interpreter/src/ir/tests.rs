@@ -391,3 +391,27 @@ fn builtin_call_nested_in_expression_lowers_icall() {
         assert!(bc.contains("sqrt,"), "expected sqrt bcall:\n{bc}");
     });
 }
+
+#[test]
+fn only_a_program_that_uses_environ_needs_it() {
+    for (source, needed) in [
+        ("BEGIN { }", false),
+        ("BEGIN { print ARGV[0]; environ = 1 }", false),
+        ("BEGIN { print ENVIRON[\"x\"] }", true),
+        (
+            "function f(a) { return length(a) } BEGIN { f(ENVIRON) }",
+            true,
+        ),
+        (
+            "function f() { for (k in ENVIRON) print k } BEGIN { }",
+            true,
+        ),
+        ("BEGIN { ENVIRON[\"x\"] = 1 }", true),
+        ("BEGIN { delete ENVIRON }", true),
+        ("BEGIN { print (\"x\" in ENVIRON) }", true),
+    ] {
+        with_lower(source, |cg| {
+            assert_eq!(cg.bc.needs_environ, needed, "{source}");
+        });
+    }
+}
