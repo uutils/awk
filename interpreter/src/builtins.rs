@@ -52,12 +52,10 @@ impl BuiltinError {
 impl<'a> Interpreter<'a> {
     /// Dispatch a built-in function over `args`.
     ///
-    /// Kept on [`Interpreter`] so future builtins can use `ExecMode`, I/O, and
-    /// other VM state without reshaping the call site. Currently `&self` is
-    /// enough; switch to `&mut self` (and copy/own args at the call site) when
-    /// a builtin needs to mutate the VM.
+    /// Kept on [`Interpreter`] so builtins can use `ExecMode`, I/O, and other
+    /// VM state without reshaping the call site.
     pub(crate) fn call_builtin(
-        &self,
+        &mut self,
         fun: BuiltinFunction,
         args: &[Value<'a>],
     ) -> Result<Value<'a>, BuiltinError> {

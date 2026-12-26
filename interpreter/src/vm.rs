@@ -193,7 +193,7 @@ pub enum CtrlSig {
     Exit(Option<i32>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Registers<'a>(StdVec<Value<'a>>);
 
 /// This is the information the VM needs to know ahead-of-time before executing
@@ -562,9 +562,12 @@ impl<'a> Interpreter<'a> {
                     self.write_reg(dest, Value::new_string(buf));
                 }
                 Instruction::IntrinsicCall { dest, start, end, fun } => {
-                    let args = self.read_reg_range(start..end);
+                    let registers = mem::take(&mut self.ctx.registers);
+                    let args = registers.get_range(start..end, self.ctx.reg_offset);
+                    let result = self.call_builtin(fun, args);
+                    self.ctx.registers = registers;
 
-                    match self.call_builtin(fun, args) {
+                    match result {
                         Ok(val) => self.write_reg(dest, val),
                         Err(err) => {
                             return Err(err.into_interpreter_error(self.get_span(metadata)));
