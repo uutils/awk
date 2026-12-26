@@ -34,6 +34,10 @@ impl Interpreter<'_> {
             return Err(InterpreterError::Io(self.get_span(metadata), err));
         }
         let Some(id) = self.io.find(name, kind) else {
+            if self.sandbox {
+                let err = io::ErrorKind::PermissionDenied.into();
+                return Err(InterpreterError::Io(self.get_span(metadata), err));
+            }
             let id = self.io.open(name, kind);
             self.ctx.pending = Some(Pending::Open { id, dest });
             let source = InputSource::new(name, kind);

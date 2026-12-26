@@ -3242,3 +3242,14 @@ fn getline_file_binds_tighter_than_concatenation() {
         check_getline(program, &[], expected);
     }
 }
+
+#[test]
+fn sandbox_forbids_redirected_getline() {
+    for getline in [r#"getline x < "a""#, r#"getline x < "-""#] {
+        let program = format!(r#"BEGIN {{ print "before"; {getline}; print "after" }}"#);
+        getline_ucmd("--sandbox", &[&program])
+            .fails_with_code(2)
+            .stdout_is("before\n")
+            .stderr_does_not_contain("panicked");
+    }
+}

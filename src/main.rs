@@ -138,6 +138,7 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
         ExecMode::Uu
     };
     let mut intrp = Interpreter::new(mode, cg, metadata);
+    intrp.set_sandbox(args.sandbox);
     // `-v name=value` and `-F sepstring` (`-v FS=sepstring`), in command-line
     // order, before BEGIN. Escapes such as `\t` are decoded as in a string
     // literal.

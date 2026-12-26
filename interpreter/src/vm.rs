@@ -93,6 +93,7 @@ pub struct Interpreter<'a> {
     consts: Consts<'a>,
     io: IoTable,
     mode: ExecMode,
+    sandbox: bool,
     metadata: MetadataStore<AriadneSpan>,
 }
 
@@ -237,8 +238,13 @@ impl<'a> Interpreter<'a> {
             consts: code.consts,
             io: IoTable::new(),
             mode,
+            sandbox: false,
             metadata,
         }
+    }
+
+    pub const fn set_sandbox(&mut self, sandbox: bool) {
+        self.sandbox = sandbox;
     }
 
     /// Sets `ARGC` and `ARGV` before the program runs. `ARGV[0]` is the program name.
