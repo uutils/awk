@@ -720,9 +720,13 @@ impl Record {
         self.fields = None;
     }
 
-    pub fn write_new(&mut self) -> &mut Vec<u8> {
-        self.clear();
-        &mut self.raw
+    pub fn receive(&mut self, record: &[u8], val: Option<&mut Value>) {
+        if let Some(val) = val {
+            *val = Value::new_input_string(record.into());
+        } else {
+            self.clear();
+            self.raw.extend_from_slice(record);
+        }
     }
 }
 

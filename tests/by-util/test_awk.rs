@@ -1658,6 +1658,28 @@ fn fieldwidths_basic_split() {
 }
 
 #[test]
+fn paragraph_mode_input_of_only_newlines_has_no_records() {
+    ucmd()
+        .arg(r#"BEGIN { RS = "" } { print "R" $0 } END { print NR, FNR, "[" RT "]" }"#)
+        .pipe_in("\n\n\n")
+        .succeeds()
+        .stdout_only("0 0 []\n");
+}
+
+#[test]
+fn rt_keeps_the_last_separator_at_end_of_input() {
+    for rs in ["\\n", "[\\n]+"] {
+        ucmd()
+            .arg(format!(
+                r#"BEGIN {{ RS = "{rs}" }} END {{ print NR, "[" RT "]" }}"#
+            ))
+            .pipe_in("a\nb\n")
+            .succeeds()
+            .stdout_only("2 [\n]\n");
+    }
+}
+
+#[test]
 fn fieldwidths_partial_and_short_records() {
     ucmd()
         .arg(
@@ -2952,4 +2974,680 @@ fn printf_digits_after_a_star_in_posix_mode() {
             .succeeds()
             .stdout_only("   42|00042|%.*5d|");
     }
+}
+
+fn getline_ucmd(program: &str, operands: &[&str]) -> uutests::util::UCommand {
+    let ts = uutests::util::TestScenario::new("awk");
+    for (name, contents) in [
+        ("a", "a1 x\na2 y\na3 z\n"),
+        ("b", "b1 p\nb2 q\n"),
+        ("two", "2\n"),
+        ("empty", ""),
+        ("nonl", "no newline"),
+        ("newlines", "\n\n\n"),
+    ] {
+        ts.fixtures.write(name, contents);
+    }
+    let mut cmd = ts.cmd(crate::TESTS_BINARY);
+    cmd.arg(program).args(operands);
+    cmd
+}
+
+fn check_getline(program: &str, operands: &[&str], expected: &str) {
+    getline_ucmd(program, operands)
+        .succeeds()
+        .stdout_only(expected);
+}
+
+#[test]
+fn getline_from_file_sets_the_record() {
+    check_getline(
+        r#"BEGIN { while ((r = getline < "a") > 0) print r, NR, FNR, NF, $2, RT; print r, $0; print getline < "a" }"#,
+        &[],
+        "1 0 0 2 x \n\n1 0 0 2 y \n\n1 0 0 2 z \n\n0 a3 z\n0\n",
+    );
+}
+
+#[test]
+fn getline_var_from_file_leaves_the_record_alone() {
+    check_getline(
+        r#"BEGIN { $0 = "q w e"; while ((getline l < "a") > 0) print NR, NF, $0, l; print l }"#,
+        &[],
+        "0 3 q w e a1 x\n0 3 q w e a2 y\n0 3 q w e a3 z\na3 z\n",
+    );
+    check_getline(
+        r"NR == 2 { while ((getline l < FILENAME) > 0) n++; print n, NR, FNR, $0 }",
+        &["a"],
+        "3 2 2 a2 y\n",
+    );
+}
+
+#[test]
+fn getline_from_unreadable_file_returns_minus_one() {
+    check_getline(
+        r#"BEGIN { l = "k"; $0 = "z"; print getline l < "nofile"; print getline < "nofile"; print l, $0 }"#,
+        &[],
+        "-1\n-1\nk z\n",
+    );
+    check_getline(
+        r#"BEGIN { print getline l < "."; print getline l < "." }"#,
+        &[],
+        "-1\n-1\n",
+    );
+}
+
+#[test]
+fn getline_from_empty_file_name_is_fatal() {
+    for name in [r#""""#, "unset"] {
+        getline_ucmd(&format!("BEGIN {{ print getline l < {name} }}"), &[])
+            .fails_with_code(2)
+            .stderr_does_not_contain("panicked")
+            .no_stdout();
+    }
+}
+
+#[test]
+fn getline_targets_any_place() {
+    check_getline(
+        r#"BEGIN { $0 = "p q r"; print getline $2 < "b"; print; print getline $5 < "b"; print $0 "|" NF }"#,
+        &[],
+        "1\np b1 p r\n1\np b1 p r  b2 q|5\n",
+    );
+    check_getline(
+        r#"BEGIN { $0 = "p q r"; getline NF < "two"; print $0 "|" NF }"#,
+        &[],
+        "p q|2\n",
+    );
+    check_getline(r#"BEGIN { getline RT < "a"; print RT }"#, &[], "a1 x\n");
+    check_getline(
+        r#"function f(v) { getline v < "a"; return v } BEGIN { print f() }"#,
+        &[],
+        "a1 x\n",
+    );
+    getline_ucmd(r#"BEGIN { x[1]; getline x < "a" }"#, &[])
+        .fails_with_code(2)
+        .stderr_does_not_contain("panicked");
+}
+
+#[test]
+fn getline_evaluates_the_place_even_at_end_of_file() {
+    check_getline(
+        r#"BEGIN { while ((getline a[++c] < "a") > 0) {} print c }"#,
+        &[],
+        "4\n",
+    );
+}
+
+#[test]
+fn getline_creates_the_element_even_without_a_record() {
+    for (program, expected) in [
+        (
+            r#"BEGIN { while ((getline a[n++] < "a") > 0) {} print n, length(a) }"#,
+            "4 4\n",
+        ),
+        (
+            r#"BEGIN { print getline a["k"] < "nosuch", length(a) }"#,
+            "-1 1\n",
+        ),
+        (
+            r#"BEGIN { print getline a["x"]["y"] < "empty", length(a["x"]) }"#,
+            "0 1\n",
+        ),
+        (
+            r#"BEGIN { a["k"] = 5; getline a["k"] < "empty"; print a["k"] }"#,
+            "5\n",
+        ),
+    ] {
+        check_getline(program, &[], expected);
+    }
+}
+
+#[test]
+fn getline_evaluates_the_file_before_the_place() {
+    check_getline(
+        r#"function f(s) { printf "%s ", s; return s == "F" ? "a" : 1 }
+           BEGIN { getline z[f("P")] < f("F"); print z[1] }"#,
+        &[],
+        "F P a1 x\n",
+    );
+    check_getline(
+        r#"BEGIN { f = "a"; getline z[f = "b"] < f; print z["b"] }"#,
+        &[],
+        "a1 x\n",
+    );
+}
+
+#[test]
+fn getline_result_may_overwrite_a_local_used_by_the_place() {
+    check_getline(
+        r#"function f(  r, z) {
+             r = 1; r = (getline z[r] < "a"); print r, z[1]
+             r = 1; r = (getline z[r = 7] < "a"); print r, z[7]
+             r = (getline r < "a"); print r
+           }
+           BEGIN { f() }"#,
+        &[],
+        "1 a1 x\n1 a2 y\n1\n",
+    );
+}
+
+#[test]
+fn getline_var_is_a_numeric_string() {
+    check_getline(
+        r#"BEGIN { getline x < "two"; print x < 10, typeof(x); getline x < "a"; print typeof(x) }"#,
+        &[],
+        "1 strnum\nstring\n",
+    );
+}
+
+#[test]
+fn getline_follows_rs_changes_mid_file() {
+    check_getline(
+        r#"BEGIN { getline x < "a"; RS = " "; getline y < "a"; print x "|" y "|" RT "|"
+                   RS = "[0-9]"; getline y < "a"; print y "|" RT "|"
+                   RS = ""; getline y < "a"; print y "|" RT "|" }"#,
+        &[],
+        "a1 x|a2| |\ny\na|3|\n z|\n|\n",
+    );
+}
+
+#[test]
+fn getline_updates_rt_only_with_a_record() {
+    check_getline(
+        r#"BEGIN { getline x < "nonl"; print x "[" RT "]"; getline x < "a"
+                   print getline y < "empty", "[" RT "]"; print getline y < "nofile", "[" RT "]"
+                   RS = ""; print getline y < "newlines", "[" RT "]" }"#,
+        &[],
+        "no newline[]\n0 [\n]\n-1 [\n]\n0 []\n",
+    );
+}
+
+#[test]
+fn getline_reads_each_stream_independently() {
+    check_getline(
+        r#"BEGIN { while ((getline x < "a") > 0 && (getline y < "b") > 0) print x, y; print x, y }"#,
+        &[],
+        "a1 x b1 p\na2 y b2 q\na3 z b2 q\n",
+    );
+    check_getline(
+        r#"function f(n,  x) { if (n) { getline x < "a"; f(n - 1); print x } } BEGIN { f(3) }"#,
+        &[],
+        "a3 z\na2 y\na1 x\n",
+    );
+}
+
+#[test]
+fn getline_reads_records_longer_than_one_read() {
+    let ts = uutests::util::TestScenario::new("awk");
+    let long = "x".repeat(300_000);
+    ts.fixtures
+        .write("long", &format!("{long}\nshort\n{long}y"));
+    ts.cmd(crate::TESTS_BINARY)
+        .arg(r#"BEGIN { while ((getline x < "long") > 0) print length(x), length(RT) }"#)
+        .succeeds()
+        .stdout_only("300000 1\n5 1\n300001 0\n");
+}
+
+#[test]
+fn getline_reads_standard_input_by_name() {
+    for name in ["-", "/dev/stdin", "/dev/fd/0"] {
+        getline_ucmd(
+            &format!(r#"BEGIN {{ while ((getline l < "{name}") > 0) print "<" l ">" }}"#),
+            &[],
+        )
+        .pipe_in("s1\ns2\n")
+        .succeeds()
+        .stdout_only("<s1>\n<s2>\n");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn getline_reads_inherited_file_descriptors() {
+    let ts = uutests::util::TestScenario::new("awk");
+    ts.fixtures.write("a", "a1 x\n");
+    let script = format!(
+        r#"{} 'BEGIN {{ print getline l < "/dev/fd/3", l; print getline l < "/dev/fd/99" }}' 3< a"#,
+        crate::TESTS_BINARY
+    );
+    ts.cmd_shell(script).succeeds().stdout_only("1 a1 x\n-1\n");
+}
+
+#[test]
+fn getline_file_binds_tighter_than_concatenation() {
+    for (program, expected) in [
+        (r#"BEGIN { print getline < "two" "x"; print }"#, "1x\n2\n"),
+        (
+            r#"BEGIN { f = "two"; print getline l < f 1; print l }"#,
+            "11\n2\n",
+        ),
+        (
+            r#"BEGIN { f[1] = "two"; print getline < f[1] "x"; print }"#,
+            "1x\n2\n",
+        ),
+        (
+            r#"BEGIN { print getline < "two" ++x, x; print }"#,
+            "11 1\n2\n",
+        ),
+        (r#"BEGIN { print getline < ("t" "wo"); print }"#, "1\n2\n"),
+        (
+            "BEGIN { print getline < 1 + 2; print getline < 2 ^ 2 }",
+            "-1\n-1\n",
+        ),
+        (
+            r#"BEGIN { while (getline l < "b" > 0) print l }"#,
+            "b1 p\nb2 q\n",
+        ),
+    ] {
+        check_getline(program, &[], expected);
+    }
+}
+
+#[test]
+fn sandbox_forbids_redirected_getline() {
+    for getline in [
+        r#"getline x < "a""#,
+        r#"getline x < "-""#,
+        r#""echo run >&2" | getline x"#,
+        r#""echo run >&2" |& getline x"#,
+    ] {
+        let program = format!(r#"BEGIN {{ print "before"; {getline}; print "after" }}"#);
+        getline_ucmd("--sandbox", &[&program])
+            .fails_with_code(2)
+            .stdout_is("before\n")
+            .stderr_does_not_contain("run\n")
+            .stderr_does_not_contain("panicked");
+    }
+}
+
+#[uutests::wasi_ignore(NoSubprocessSpawning)]
+#[test]
+fn getline_from_command_leaves_nr_alone() {
+    check_getline(
+        r#"BEGIN { while (("cat a" | getline) > 0) print NR, FNR, NF, $1; print NR, $0 }"#,
+        &[],
+        "0 0 2 a1\n0 0 2 a2\n0 0 2 a3\n0 a3 z\n",
+    );
+    check_getline(
+        r#"{ "cat b" | getline x; print NR, FNR, x, $0 }"#,
+        &["a"],
+        "1 1 b1 p a1 x\n2 2 b2 q a2 y\n3 3 b2 q a3 z\n",
+    );
+}
+
+#[uutests::wasi_ignore(NoSubprocessSpawning)]
+#[test]
+fn getline_from_command_runs_it_in_a_shell() {
+    check_getline(
+        r#"BEGIN { "echo \"a  b\" $((1 + 2))" | getline x; print x; "echo " "10" | getline y; print (y > 9) }"#,
+        &[],
+        "a  b 3\n1\n",
+    );
+}
+
+#[uutests::wasi_ignore(NoSubprocessSpawning)]
+#[test]
+fn getline_ignores_the_status_of_the_command() {
+    check_getline(
+        r#"BEGIN { cmd = "echo hi; exit 3"; r = (cmd | getline x); print r, x; r = (cmd | getline x); print r, x }"#,
+        &[],
+        "1 hi\n0 hi\n",
+    );
+    check_getline(
+        r#"BEGIN { r = ("kill -9 $$" | getline); print r }"#,
+        &[],
+        "0\n",
+    );
+}
+
+#[test]
+fn getline_from_empty_command_is_fatal() {
+    for op in ["|", "|&"] {
+        getline_ucmd(
+            &format!(r#"BEGIN {{ r = ("" {op} getline); print r }}"#),
+            &[],
+        )
+        .fails_with_code(2)
+        .stderr_does_not_contain("panicked")
+        .no_stdout();
+    }
+}
+
+#[uutests::wasi_ignore(NoSubprocessSpawning)]
+#[test]
+fn getline_from_command_shares_standard_input() {
+    getline_ucmd(r#"BEGIN { "cat" | getline x; print x }"#, &[])
+        .pipe_in("in\n")
+        .succeeds()
+        .stdout_only("in\n");
+}
+
+#[uutests::wasi_ignore(NoSubprocessSpawning)]
+#[test]
+fn getline_from_coprocess_reads_its_output() {
+    check_getline(
+        r#"BEGIN { while ((r = "cat a" |& getline) > 0) print r, NR, NF, $1; print r, $0; "echo v" |& getline x; print x }"#,
+        &[],
+        "1 0 2 a1\n1 0 2 a2\n1 0 2 a3\n0 a3 z\nv\n",
+    );
+}
+
+#[uutests::wasi_ignore(NoSubprocessSpawning)]
+#[test]
+fn getline_keeps_a_coprocess_input_open_until_exit() {
+    getline_ucmd(r#"BEGIN { "echo q; cat" |& getline x; print x }"#, &[])
+        .pipe_in("not for the coprocess\n")
+        .succeeds()
+        .stdout_only("q\n");
+}
+
+#[uutests::wasi_ignore(NoSubprocessSpawning)]
+#[test]
+fn getline_streams_of_different_kinds_may_share_a_name() {
+    let ts = uutests::util::TestScenario::new("awk");
+    ts.fixtures.write("echo cmd", "file\n");
+    ts.cmd(crate::TESTS_BINARY)
+        .arg(r#"BEGIN { c = "echo cmd"; getline x < c; c | getline y; c |& getline z; print x, y, z }"#)
+        .succeeds()
+        .stdout_only("file cmd cmd\n");
+}
+
+#[uutests::wasi_ignore(NoSubprocessSpawning)]
+#[test]
+#[cfg(unix)]
+fn getline_closes_the_pipe_of_an_unfinished_command_at_exit() {
+    for op in ["|", "|&"] {
+        getline_ucmd(
+            &format!(r#"BEGIN {{ "yes; echo $? >&2" {op} getline x; print x }}"#),
+            &[],
+        )
+        .succeeds()
+        .stdout_is("y\n")
+        .stderr_is("141\n");
+    }
+}
+
+#[uutests::wasi_ignore(NoSubprocessSpawning)]
+#[test]
+#[cfg(unix)]
+fn commands_are_waited_for_at_exit() {
+    getline_ucmd(
+        r#"BEGIN { "echo x; exec >&-; sleep 0.3; echo late >&2" | getline x; print x; exit 4 }"#,
+        &[],
+    )
+    .fails_with_code(4)
+    .stdout_is("x\n")
+    .stderr_is("late\n");
+}
+
+#[uutests::wasi_ignore(NoSubprocessSpawning)]
+#[test]
+#[cfg(unix)]
+fn output_shows_up_on_a_terminal_before_a_command_runs() {
+    let program = r#"BEGIN { printf "A "; "echo B >&2" | getline }"#;
+    let ts = uutests::util::TestScenario::new("awk");
+    let run = |terminal| {
+        ts.cmd_shell(format!("{} '{program}' 2>&1", crate::TESTS_BINARY))
+            .terminal_simulation(terminal)
+            .succeeds()
+            .stdout_move_str()
+    };
+    assert_eq!(run(true), "A B\r\n");
+    assert_eq!(run(false), "B\nA ");
+}
+
+#[uutests::wasi_ignore(NoSubprocessSpawning)]
+#[test]
+fn getline_target_after_a_command_is_only_the_variable() {
+    for (program, expected) in [
+        (
+            r#"BEGIN { r = "echo a" | getline x "b"; print r, x }"#,
+            "1b a\n",
+        ),
+        (
+            r#"BEGIN { r = "echo a" | getline x + 1; print r, x }"#,
+            "2 a\n",
+        ),
+        (
+            r#"BEGIN { r = "echo a" | getline n[1] n[2]; print r, n[1] }"#,
+            "1 a\n",
+        ),
+        (
+            r#"BEGIN { r = "echo a" |& getline x + 1; print r, x }"#,
+            "2 a\n",
+        ),
+    ] {
+        check_getline(program, &[], expected);
+    }
+}
+
+#[test]
+fn plain_getline_reads_the_next_record() {
+    check_getline(
+        r"BEGIN { while ((getline) > 0) print NR, FNR, NF, $1, FILENAME; print $0, NR, FNR, NF; print getline }",
+        &["a", "b"],
+        "1 1 2 a1 a\n2 2 2 a2 a\n3 3 2 a3 a\n4 1 2 b1 b\n5 2 2 b2 b\nb2 q 5 2 2\n0\n",
+    );
+    check_getline(
+        r"{ r = getline; print r, $0, NR } END { r = getline; print r, $0, NR }",
+        &["a", "b"],
+        "1 a2 y 2\n1 b1 p 4\n0 b2 q 5\n0 b2 q 5\n",
+    );
+}
+
+#[test]
+fn plain_getline_var_leaves_the_record_alone() {
+    check_getline(
+        r#"BEGIN { $0 = "keep me now"; while ((getline l) > 0) print NR, FNR, NF, $1, l; print l }"#,
+        &["a", "b"],
+        "1 1 3 keep a1 x\n2 2 3 keep a2 y\n3 3 3 keep a3 z\n4 1 3 keep b1 p\n5 2 3 keep b2 q\nb2 q\n",
+    );
+    check_getline(
+        r#"END { x = "old"; r = (getline x); print r, x, $0, NR }"#,
+        &["a"],
+        "0 old a3 z 3\n",
+    );
+    check_getline(
+        r"{ r = getline $2; print r, $0, NF, NR }",
+        &["a"],
+        "1 a1 a2 y 2 2\n0 a3 z 2 3\n",
+    );
+}
+
+#[test]
+fn plain_getline_counts_the_record_before_storing_it() {
+    check_getline(
+        r"BEGIN { getline NR; print NR; getline; print NR }",
+        &["two", "a"],
+        "2\n3\n",
+    );
+    check_getline(
+        r"BEGIN { NR = 10; FNR = 20; getline; print NR, FNR; getline x; print NR, FNR }",
+        &["a"],
+        "11 1\n12 2\n",
+    );
+}
+
+#[test]
+fn plain_getline_shares_its_position_with_the_rules() {
+    check_getline(
+        r#"BEGIN { getline; print "B", $0 } { print "M", $0, NR, FNR }"#,
+        &["a", "b"],
+        "B a1 x\nM a2 y 2 2\nM a3 z 3 3\nM b1 p 4 1\nM b2 q 5 2\n",
+    );
+    getline_ucmd(
+        r"BEGIN { getline; print; getline x; print x; r = getline; print r } END { print $0, NR }",
+        &[],
+    )
+    .pipe_in("s1\ns2\n")
+    .succeeds()
+    .stdout_only("s1\ns2\n0\ns1 2\n");
+    check_getline(
+        r"NR == 1 { exit } END { r = getline; print r, $0, NR }",
+        &["a"],
+        "1 a2 y 2\n",
+    );
+    check_getline(
+        r"BEGIN { exit } END { r = getline; print r, $0, FILENAME }",
+        &["a"],
+        "1 a1 x a\n",
+    );
+}
+
+#[test]
+fn plain_getline_runs_beginfile_and_endfile() {
+    check_getline(
+        r#"BEGINFILE { print "BF", FILENAME, FNR, NR, "[" $0 "]" }
+           ENDFILE { print "EF", FILENAME, FNR, "[" $0 "]" }
+           { print "R", $0; r = (getline x); print "got", r, x, "[" $0 "]", FNR, NR, FILENAME }"#,
+        &["a", "b"],
+        "BF a 0 0 []\nR a1 x\ngot 1 a2 y [a1 x] 2 2 a\nR a3 z\nEF a 3 [a3 z]\nBF b 0 3 []\ngot 1 b1 p [] 1 4 b\nR b2 q\nEF b 2 [b2 q]\ngot 0 b1 p [b2 q] 2 5 b\n",
+    );
+    check_getline(
+        r#"BEGINFILE { if (FILENAME == "b") nextfile } { while ((r = getline) > 0) print r, $0 }"#,
+        &["a", "b", "a"],
+        "1 a2 y\n1 a3 z\n1 a1 x\n1 a2 y\n1 a3 z\n",
+    );
+}
+
+#[test]
+fn nextfile_skips_the_file_plain_getline_moved_to() {
+    check_getline(
+        r#"FNR == 3 { getline; print "x", $0, FILENAME; nextfile } { print }"#,
+        &["a", "b", "a"],
+        "a1 x\na2 y\nx b1 p b\na1 x\na2 y\nx a3 z a\n",
+    );
+}
+
+#[test]
+fn plain_getline_is_fatal_in_beginfile_and_endfile() {
+    for program in [
+        "function f() { getline } BEGINFILE { f() } { print }",
+        "function f() { getline x } ENDFILE { f() } 0",
+        "function f() { getline } ENDFILE { f() } { nextfile }",
+    ] {
+        getline_ucmd(program, &["a"])
+            .fails_with_code(2)
+            .stderr_does_not_contain("panicked");
+    }
+    check_getline(
+        r#"BEGINFILE { getline < "b"; print } ENDFILE { while ((getline l < FILENAME) > 0) print "again", l } 0"#,
+        &["b"],
+        "b1 p\nagain b2 q\n",
+    );
+}
+
+#[test]
+fn exit_in_a_file_rule_run_by_plain_getline() {
+    for (program, code, expected) in [
+        (
+            r#"{ while ((getline) > 0) {} print "no" } ENDFILE { exit 4 } END { print "END" }"#,
+            4,
+            "END\n",
+        ),
+        (
+            r#"BEGIN { exit } END { while ((getline) > 0) print; print "no" } ENDFILE { print "EF"; exit 3 }"#,
+            3,
+            "a1 x\na2 y\na3 z\nEF\n",
+        ),
+        (
+            r#"BEGIN { exit } END { print "E"; getline; print "no" } BEGINFILE { print "BF"; exit 3 }"#,
+            3,
+            "E\nBF\n",
+        ),
+        (
+            r#"{ exit 5 } ENDFILE { exit } END { while ((getline) > 0) {} print "no" }"#,
+            5,
+            "",
+        ),
+    ] {
+        getline_ucmd(program, &["a"])
+            .fails_with_code(code)
+            .stdout_only(expected);
+    }
+}
+
+#[test]
+fn plain_getline_in_end_resumes_after_an_exit_in_a_file_rule() {
+    for (program, expected) in [
+        (
+            r"{ while ((getline) > 0) {} } ENDFILE { exit 4 } END { getline; print $0, FILENAME }",
+            "b1 p b\n",
+        ),
+        (
+            r"BEGINFILE { exit 4 } END { getline; print $0, FILENAME, NR }",
+            "a1 x a 1\n",
+        ),
+        (
+            r"{ nextfile } ENDFILE { exit 4 } END { getline; print $0, FILENAME }",
+            "b1 p b\n",
+        ),
+    ] {
+        getline_ucmd(program, &["a", "b"])
+            .fails_with_code(4)
+            .stdout_only(expected);
+    }
+}
+
+#[test]
+fn plain_getline_from_a_missing_file_is_fatal() {
+    getline_ucmd(
+        r#"BEGIN { while ((getline) > 0) print; print "no" }"#,
+        &["a", "nofile", "b"],
+    )
+    .fails_with_code(2)
+    .stdout_is("a1 x\na2 y\na3 z\n")
+    .stderr_does_not_contain("panicked");
+}
+
+#[test]
+fn plain_getline_without_records_returns_zero() {
+    check_getline(
+        r"BEGIN { r = getline; print r, FILENAME, NR }",
+        &["empty", "empty"],
+        "0 empty 0\n",
+    );
+}
+
+#[test]
+fn plain_getline_follows_rs() {
+    check_getline(
+        r#"BEGIN { RS = "[0-9]" } { getline x; print $0 "|" x "|" RT }"#,
+        &["a"],
+        "a| x\na|2\n y\na| z\n|\n",
+    );
+}
+
+#[test]
+fn getline_target_is_only_the_variable() {
+    for (program, expected) in [
+        (r#"BEGIN { print getline x "b"; print x }"#, "1b\n2\n"),
+        ("BEGIN { print getline x + 1; print x }", "2\n2\n"),
+        ("BEGIN { print getline x ^ 2; print x }", "1\n2\n"),
+        ("BEGIN { print getline x y; print x }", "1\n2\n"),
+        ("BEGIN { print getline x ++y; print x, y }", "11\n2 1\n"),
+        ("BEGIN { print getline n[1] n[2]; print n[1] }", "1\n2\n"),
+        (
+            r#"BEGIN { print getline n[1][2] "b"; print n[1][2] }"#,
+            "1b\n2\n",
+        ),
+        (r#"BEGIN { print getline $1 "b"; print }"#, "1b\n2\n"),
+        ("BEGIN { i = 1; print getline $i - 1; print }", "0\n2\n"),
+        (r#"BEGIN { print getline $++i "b"; print }"#, "1b\n2\n"),
+    ] {
+        check_getline(program, &["two"], expected);
+    }
+}
+
+#[test]
+fn getline_before_a_call_is_a_concatenation() {
+    let program = r#"function f(a) { return a "f" } BEGIN { print getline f(1) "b"; print getline f(1) + 1 }"#;
+    check_getline(program, &["b"], "11fb\n12\n");
+}
+
+#[test]
+fn sandbox_allows_plain_getline() {
+    getline_ucmd("--sandbox", &["BEGIN { getline; print }", "two"])
+        .succeeds()
+        .stdout_only("2\n");
 }

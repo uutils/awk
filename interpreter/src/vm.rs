@@ -11,6 +11,7 @@
 
 #![allow(clippy::inline_always)]
 
+mod getline;
 pub mod io;
 mod printf;
 mod regex;
@@ -44,7 +45,7 @@ use crate::{
         lower::{Bytecode, CodeGen},
     },
     vm::{
-        io::{IoRequest, IoResponse, StreamId},
+        io::{InputBuf, IoRequest, IoResponse, Separator, StreamId, StreamKind},
         symbols::Record,
         types::Value,
     },
@@ -86,13 +87,13 @@ pub struct Interpreter<'a> {
     global_reg_hwm: RegWidth,
     pub(crate) symbols: SymbolTable<'a>,
     pub(crate) record: Record,
-    /// Unconsumed input left after a regexp `RS` match; cleared on each new file.
-    rs_leftover: StdVec<u8>,
-    /// Cached regexp `Value` for multi-character `RS`; invalidated when `RS` changes.
-    rs_regex_cache: Option<Value<'a>>,
+    /// Input from the current file not yet read as records; cleared on each new file.
+    input: InputBuf,
+    separator: Separator<'a>,
     consts: Consts<'a>,
     io: IoTable,
     mode: ExecMode,
+    sandbox: bool,
     metadata: MetadataStore<AriadneSpan>,
 }
 
@@ -113,6 +114,17 @@ pub struct Task<'a> {
 enum Pending {
     /// Any request that does not need further processing.
     Generic,
+    Open {
+        id: StreamId,
+        dest: Reg,
+    },
+    Read {
+        id: StreamId,
+        dest: Reg,
+    },
+    Input {
+        dest: Reg,
+    },
 }
 
 impl Task<'_> {
@@ -222,15 +234,20 @@ impl<'a> Interpreter<'a> {
         Self {
             ctx: Task::empty(),
             global_reg_hwm: code.regs.hwm,
+            separator: Separator::new(&code.symbols.rs, mode),
             symbols: code.symbols,
             record: Record::new(),
-            rs_leftover: StdVec::new(),
-            rs_regex_cache: None,
+            input: InputBuf::default(),
             consts: code.consts,
             io: IoTable::new(),
             mode,
+            sandbox: false,
             metadata,
         }
+    }
+
+    pub const fn set_sandbox(&mut self, sandbox: bool) {
+        self.sandbox = sandbox;
     }
 
     /// Sets `ARGC` and `ARGV` before the program runs. `ARGV[0]` is the program name.
@@ -303,7 +320,39 @@ impl<'a> Interpreter<'a> {
                 self.ctx.program_counter += 1;
                 Ok(())
             }
-            (Some(_), Some(Err(e))) => Err(InterpreterError::Io(self.get_span(metadata), e)),
+            (Some(Pending::Open { .. }), Some(Ok(_))) => Ok(()),
+            (Some(Pending::Input { dest }), Some(Ok(IoResponse::EndOfInput))) => {
+                self.write_reg(dest, Value::new_int(0));
+                self.ctx.program_counter += 1;
+                Ok(())
+            }
+            (Some(Pending::Input { .. }), Some(Ok(_))) => Ok(()),
+            (Some(Pending::Input { dest }), Some(Err(e))) => {
+                self.getline_failed(dest, &e);
+                Ok(())
+            }
+            (Some(Pending::Open { id, dest }), Some(Err(e)))
+                if self.io.kind(id) == StreamKind::File =>
+            {
+                self.io.remove(id);
+                self.getline_failed(dest, &e);
+                Ok(())
+            }
+            (Some(Pending::Read { id, .. }), Some(Ok(IoResponse::Read { buf, n }))) => {
+                self.io.get_mut(id).input.refill(buf, n);
+                Ok(())
+            }
+            (Some(Pending::Read { id, dest }), Some(Err(e))) => {
+                self.io.get_mut(id).input.clear();
+                self.getline_failed(dest, &e);
+                Ok(())
+            }
+            (Some(Pending::Read { .. }), Some(Ok(_))) => {
+                panic!("a read must be completed with its buffer")
+            }
+            (Some(Pending::Generic | Pending::Open { .. }), Some(Err(e))) => {
+                Err(InterpreterError::Io(self.get_span(metadata), e))
+            }
             (None, Some(_)) => panic!("completion delivered to a task that is not suspended"),
             (Some(_), None) => panic!("a suspended task must be polled with its completion"),
         }
@@ -634,10 +683,27 @@ impl<'a> Interpreter<'a> {
                 }
                 Instruction::Next => return Ok(Signal::Terminal(CtrlSig::Next)),
                 Instruction::NextFile => return Ok(Signal::Terminal(CtrlSig::NextFile)),
-                Instruction::GetlineInput { .. } => todo!(),
-                Instruction::GetlineFile { .. } => todo!(),
-                Instruction::GetlinePipe { .. } => todo!(),
-                Instruction::GetlineCoproc { .. } => todo!(),
+                Instruction::GetlineInput { dest, lhs, tyl } => {
+                    let place = tyl.map(|ty| Place::new(lhs, ty));
+                    if let Some(req) = self.getline_input(dest, place, metadata)? {
+                        return Ok(Signal::Suspend(req));
+                    }
+                }
+                Instruction::GetlineFile { dest, lhs, rhs, tyl, tyr }
+                | Instruction::GetlinePipe { dest, lhs, rhs, tyl, tyr }
+                | Instruction::GetlineCoproc { dest, lhs, rhs, tyl, tyr } => {
+                    let kind = match instr {
+                        Instruction::GetlineFile { .. } => StreamKind::File,
+                        Instruction::GetlinePipe { .. } => StreamKind::Command,
+                        _ => StreamKind::Coprocess,
+                    };
+                    let place = tyl.map(|ty| Place::new(lhs, ty));
+                    if let Some(req) =
+                        self.getline_redirected(dest, place, (rhs, tyr), kind, metadata)?
+                    {
+                        return Ok(Signal::Suspend(req));
+                    }
+                }
                 Instruction::PlacingCall { .. } => todo!(),
             }
             self.ctx.program_counter += 1;
@@ -754,7 +820,10 @@ impl<'a> Interpreter<'a> {
                 self.record
                     .enable_fs_splitting(&val, &self.symbols.rs, self.mode);
             }
-            BuiltInVar::Rs => self.record.sync_rs_splitting(&val),
+            BuiltInVar::Rs => {
+                self.record.sync_rs_splitting(&val);
+                self.separator = Separator::new(&val, self.mode);
+            }
             BuiltInVar::Fpat => self.record.enable_fpat_splitting(),
             BuiltInVar::Fieldwidths => self
                 .record

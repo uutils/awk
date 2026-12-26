@@ -6,17 +6,22 @@
 //! Tests for the VM: the suspend/resume contract with its driver, which
 //! strings are numeric strings, and `printf`.
 
-use std::{convert::Infallible, io, mem::take};
+use std::{
+    convert::Infallible,
+    io,
+    mem::take,
+    time::{Duration, Instant},
+};
 
 use bumpalo::Bump;
 use parser::{FileCache, Parser};
 
 use crate::{
     Bytecode, CodeGen, ExecMode, Interpreter, InterpreterError, Signal, Task,
-    io::{FlushBehavior, Stream},
+    io::{FlushBehavior, InputBuf, Scan, Separator, Stream, StreamKind},
     vm::{
         io::{IoRequest, IoResponse},
-        types::numeric_string_value,
+        types::{Value, numeric_string_value},
     },
 };
 
@@ -153,7 +158,7 @@ fn push(s: &mut Stream, bytes: &[u8]) -> Option<String> {
 
 #[test]
 fn line_flushes_through_the_last_newline_and_keeps_the_tail() {
-    let mut s = Stream::new(FlushBehavior::Line);
+    let mut s = Stream::new(StreamKind::File, FlushBehavior::Line);
     assert_eq!(push(&mut s, b"a"), None);
     assert_eq!(push(&mut s, b"b\nc"), Some("ab\n".into()));
     assert_eq!(push(&mut s, b"d\n"), Some("cd\n".into()));
@@ -162,7 +167,7 @@ fn line_flushes_through_the_last_newline_and_keeps_the_tail() {
 
 #[test]
 fn block_flushes_at_exactly_the_block_size() {
-    let mut s = Stream::new(FlushBehavior::Block(4));
+    let mut s = Stream::new(StreamKind::File, FlushBehavior::Block(4));
     assert_eq!(push(&mut s, b"abc"), None);
     assert_eq!(push(&mut s, b"d"), Some("abcd".into()));
     assert_eq!(s.take(), None);
@@ -170,13 +175,13 @@ fn block_flushes_at_exactly_the_block_size() {
 
 #[test]
 fn unbuffered_flushes_every_print() {
-    let mut s = Stream::new(FlushBehavior::Unbuffered);
+    let mut s = Stream::new(StreamKind::File, FlushBehavior::Unbuffered);
     assert_eq!(push(&mut s, b"x"), Some("x".into()));
 }
 
 #[test]
 fn failed_write_leaves_the_buffered_output() {
-    let mut s = Stream::new(FlushBehavior::Block(4));
+    let mut s = Stream::new(StreamKind::File, FlushBehavior::Block(4));
     assert_eq!(push(&mut s, b"ab"), None);
     let failed = s.fill_with(|buf| {
         buf.extend_from_slice(b"cdef");
@@ -992,4 +997,168 @@ mod printf {
             Err(FormatError::NotEnoughArgs)
         ));
     }
+}
+
+struct Chunks<'a>(&'a [u8], usize);
+
+impl io::Read for Chunks<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.1.min(self.0.len()).min(buf.len());
+        let (head, rest) = self.0.split_at(n);
+        buf[..n].copy_from_slice(head);
+        self.0 = rest;
+        Ok(n)
+    }
+}
+
+fn split_records(rs: &Value, input: &[u8], chunk: usize) -> Vec<(String, String)> {
+    let separator = Separator::new(rs, ExecMode::Uu);
+    let mut reader = Chunks(input, chunk);
+    let mut buf = InputBuf::default();
+    let mut records = Vec::new();
+    loop {
+        match buf.next_record(&separator, ExecMode::Uu).unwrap() {
+            Scan::Record { record, rt } => records.push((
+                String::from_utf8(record.to_vec()).unwrap(),
+                String::from_utf8(rt.to_bytes().into_owned()).unwrap(),
+            )),
+            Scan::NeedMore => buf.fill(&mut reader).unwrap(),
+            Scan::End { .. } => return records,
+        }
+    }
+}
+
+#[test]
+fn records_do_not_depend_on_read_sizes() {
+    let inputs = [
+        "",
+        "\n",
+        "\n\n\n",
+        "a",
+        "a\n",
+        "a\nb",
+        "a\n\nb\n\n\n\nc\nd\n",
+        "\n\na\nb\n\n",
+        "éaéébé",
+        "xéy\u{e8}zé",
+        "aXYbXYXYc",
+        "XY",
+        "a1b22c333",
+        "aXYabcbXYabdXYab",
+        "aXabbabbabbbXabaXabb",
+    ];
+    for rs in [
+        "\n", "é", "", "XY", "[0-9]+", "\n+", "XY(abc)?", "X(abb)*", "X|XYab",
+    ] {
+        let rs = Value::new_string(rs.as_bytes().into());
+        for input in inputs {
+            let whole = split_records(&rs, input.as_bytes(), usize::MAX);
+            for chunk in 1..=input.len() {
+                assert_eq!(
+                    split_records(&rs, input.as_bytes(), chunk),
+                    whole,
+                    "RS = {rs:?}, input = {input:?}, chunk = {chunk}"
+                );
+            }
+            let joined: String = whole.iter().flat_map(|(rec, rt)| [&**rec, &**rt]).collect();
+            if rs.to_bytes().is_empty() {
+                assert_eq!(joined, input.trim_start_matches('\n'));
+            } else {
+                assert_eq!(joined, input);
+            }
+        }
+    }
+}
+
+#[test]
+fn short_reads_do_not_clear_the_buffer_again() {
+    struct Dirty(usize);
+    impl io::Read for Dirty {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            assert!(self.0 == 0 || buf[buf.len() / 2] == b'x');
+            buf.fill(b'x');
+            self.0 += 1;
+            Ok(1)
+        }
+    }
+
+    let mut buf = InputBuf::default();
+    let mut reader = Dirty(0);
+    for _ in 0..3 {
+        buf.fill(&mut reader).unwrap();
+    }
+}
+
+#[test]
+fn long_newline_runs_are_scanned_once() {
+    let rs = Value::new_string(b"".as_slice().into());
+    let newlines = "\n".repeat(1 << 20);
+    let start = Instant::now();
+    let leading = split_records(&rs, format!("{newlines}a").as_bytes(), 64);
+    let inner = split_records(&rs, format!("a{newlines}b").as_bytes(), 64);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert_eq!(leading, [("a".into(), String::new())]);
+    assert_eq!(inner, [("a".into(), newlines), ("b".into(), String::new())]);
+}
+
+fn expect_request(res: crate::vm::Result<Signal>) -> IoRequest {
+    match res {
+        Ok(Signal::Suspend(req)) => req,
+        other => panic!("expected the task to suspend, got {other:?}"),
+    }
+}
+
+fn answer_read(req: IoRequest, input: &[u8]) -> io::Result<IoResponse> {
+    let IoRequest::Read { mut buf, .. } = req else {
+        panic!("expected a read, got {req:?}");
+    };
+    let n = buf.read_from(&mut &*input)?;
+    Ok(IoResponse::Read { buf, n })
+}
+
+#[test]
+fn getline_reads_only_when_no_record_is_buffered() {
+    let source = r#"BEGIN { while ((r = getline l < "f") > 0) print l; print r }"#;
+    with_vm(source, |intrp, bc| {
+        let mut t = intrp.spawn(bc.begin_code());
+        let req = expect_request(intrp.poll(&mut t, bc, None));
+        assert!(matches!(req, IoRequest::Open { .. }), "{req:?}");
+
+        let req = expect_request(intrp.poll(&mut t, bc, Some(Ok(IoResponse::Empty))));
+        let res = answer_read(req, b"one\ntwo\nthr");
+        let (req, text) = expect_write(intrp.poll(&mut t, bc, Some(res)));
+        assert_eq!(text, "one\n");
+        let (req, text) = expect_write(intrp.poll(&mut t, bc, Some(done(req))));
+        assert_eq!(text, "two\n");
+
+        let req = expect_request(intrp.poll(&mut t, bc, Some(done(req))));
+        let res = answer_read(req, b"ee");
+        let req = expect_request(intrp.poll(&mut t, bc, Some(res)));
+        let (req, text) = expect_write(intrp.poll(&mut t, bc, Some(answer_read(req, b""))));
+        assert_eq!(text, "three\n");
+        let (req, text) = expect_write(intrp.poll(&mut t, bc, Some(done(req))));
+        assert_eq!(text, "0\n");
+        expect_terminal(intrp.poll(&mut t, bc, Some(done(req))));
+    });
+}
+
+#[test]
+fn getline_returns_minus_one_when_its_requests_fail() {
+    let source = r#"BEGIN { l = "old"; print getline l < "f", l; print getline l < "f", l }"#;
+    with_vm(source, |intrp, bc| {
+        let failed = || Some(Err(io::Error::from(io::ErrorKind::PermissionDenied)));
+        let mut t = intrp.spawn(bc.begin_code());
+        let req = expect_request(intrp.poll(&mut t, bc, None));
+        assert!(matches!(req, IoRequest::Open { .. }), "{req:?}");
+        let (req, text) = expect_write(intrp.poll(&mut t, bc, failed()));
+        assert_eq!(text, "-1 old\n");
+
+        let req = expect_request(intrp.poll(&mut t, bc, Some(done(req))));
+        assert!(matches!(req, IoRequest::Open { .. }), "{req:?}");
+        let req = expect_request(intrp.poll(&mut t, bc, Some(Ok(IoResponse::Empty))));
+        assert!(matches!(req, IoRequest::Read { .. }), "{req:?}");
+        let (req, text) = expect_write(intrp.poll(&mut t, bc, failed()));
+        assert_eq!(text, "-1 old\n");
+        expect_terminal(intrp.poll(&mut t, bc, Some(done(req))));
+    });
 }
