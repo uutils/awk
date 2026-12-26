@@ -14,6 +14,7 @@ use itertools::Itertools;
 use memchr::{memchr_iter, memchr2_iter, memchr3_iter};
 use minrx::RegexError;
 use parser::{Identifier, Span, SpanExt, StaticInterner};
+use rc_vec::RcVec;
 use smallvec::SmallVec;
 
 use crate::{
@@ -286,6 +287,10 @@ impl<'a> SymbolTable<'a> {
         self.user.get_id(name)
     }
 
+    pub fn ignore_case(&self, mode: ExecMode) -> bool {
+        mode != ExecMode::Posix && self.ignorecase.to_bool()
+    }
+
     pub fn get_btin(&self, var: BuiltInVar) -> &Value<'a> {
         match var {
             BuiltInVar::Nr => &self.nr,
@@ -305,6 +310,7 @@ impl<'a> SymbolTable<'a> {
             BuiltInVar::Ofmt => &self.ofmt,
             BuiltInVar::Rstart => &self.rstart,
             BuiltInVar::Rlength => &self.rlength,
+            BuiltInVar::Ignorecase => &self.ignorecase,
             _ => todo!(),
         }
     }
@@ -328,6 +334,7 @@ impl<'a> SymbolTable<'a> {
             BuiltInVar::Ofmt => &mut self.ofmt,
             BuiltInVar::Rstart => &mut self.rstart,
             BuiltInVar::Rlength => &mut self.rlength,
+            BuiltInVar::Ignorecase => &mut self.ignorecase,
             _ => todo!(),
         }
     }
@@ -613,6 +620,20 @@ impl Record {
         })
     }
 
+    pub fn touch_field<'a>(
+        &mut self,
+        n: usize,
+        symbols: &mut SymbolTable<'a>,
+        mode: ExecMode,
+    ) -> Result<Value<'a>, RegexError> {
+        let end = self.raw.len();
+        let fields = self.split_fields_raw(symbols, mode)?;
+        if n >= fields.len() {
+            fields.resize(n + 1, Span::from(end..end));
+        }
+        self.get_val(n, symbols, mode)
+    }
+
     /// Overwrites the `n`th field with `val`, and reconstructs the record with
     /// `OFS` as the field separator. Also updates the inner field spans; this
     /// is load-bearing since field-splitting isn't necessarily idempotent.
@@ -636,6 +657,11 @@ impl Record {
         self.fields = None;
         self.raw.clear();
         val.write_string(&mut self.raw);
+    }
+
+    pub fn swap_raw(&mut self, buf: &mut Vec<u8>) {
+        self.write_record_raw(Value::new_string(RcVec::new()));
+        std::mem::swap(&mut self.raw, buf);
     }
 
     /// Writes to a field and reconstructs the record. Check the doc comment of
