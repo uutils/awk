@@ -29,7 +29,7 @@ use crate::{
         Arg, ConstNonLocal, Instruction, IxWidth, Label, PlaceTy, Reg, RegWidth, UserNonLocal,
         lower::utils::{
             CallConv, LinearRegRange, RegAlloc, ResolvedPlace, RtType, TypedArg, TypedPlace,
-            may_clobber_vars,
+            may_clobber_vars, may_yield_array,
         },
     },
     vm::{Consts, Function, SymbolTable, types::Value},
@@ -388,7 +388,13 @@ impl<'a> CodeGen<'a> {
     fn lower_simple_statement(&mut self, stmnt: &SimpleStatement) {
         match stmnt {
             SimpleStatement::Expression(expr, metadata) => {
-                self.with_metadata(*metadata).lower_expr(expr);
+                let this = &mut *self.with_metadata(*metadata);
+                let (mut this, val) = this.lower_expr(expr);
+                if may_yield_array(expr) {
+                    let (arg, ty) = val.into_arg();
+                    let (mut this, dest) = this.alloc_reg();
+                    this.emit(Instruction::CopyS { dest, arg, ty });
+                }
             }
             SimpleStatement::Command { name, args, redirection, metadata } => {
                 let this = &mut *self.with_metadata(*metadata);
@@ -405,10 +411,7 @@ impl<'a> CodeGen<'a> {
                 this.regs.free_many(range);
             }
             SimpleStatement::DeleteElement(place, metadata) => {
-                let this = &mut *self.with_metadata(*metadata);
-                this.load_array_place(place, |this, arg, ty, (start, end)| {
-                    this.emit(Instruction::DeleteP { arg, ty, start, end });
-                });
+                self.with_metadata(*metadata).lower_delete_element(place);
             }
             SimpleStatement::Delete(var, metadata) => {
                 let this = &mut *self.with_metadata(*metadata);
@@ -416,6 +419,45 @@ impl<'a> CodeGen<'a> {
                 this.emit(Instruction::DeleteA { arg, ty });
             }
         }
+    }
+
+    fn lower_delete_element(&mut self, ArrayPlace(var, indices): &ArrayPlace) {
+        let (arg, ty) = TypedPlace::new_var(self, var).into_place();
+        let ranges: SmallVec<[_; 2]> = indices
+            .iter()
+            .map(|index| self.gen_reg_range(RtType::Scalar, index))
+            .collect();
+        {
+            let (mut this, [cond, tmp]) = self.alloc_regs();
+            this.emit_delete(arg, ty, cond, tmp, &ranges);
+        }
+        for range in ranges.into_iter().rev() {
+            self.regs.free_many(range);
+        }
+    }
+
+    fn emit_delete(
+        &mut self,
+        arg: Arg,
+        ty: PlaceTy,
+        cond: Reg,
+        tmp: Reg,
+        ranges: &[LinearRegRange],
+    ) {
+        let Some((range, rest)) = ranges.split_first() else {
+            return;
+        };
+        let (start, end) = range.as_range();
+        if rest.is_empty() {
+            self.emit(Instruction::DeleteP { arg, ty, start, end });
+            return;
+        }
+        self.emit(Instruction::InA { dest: cond, arg, start, end, ty });
+        self.emit_branch_reg(cond, |this| {
+            this.emit(Instruction::IndexA { dest: tmp, arg, start, end, ty });
+            let (arg, ty) = TypedPlace::new_reg(tmp).into_place();
+            this.emit_delete(arg, ty, cond, tmp, rest);
+        });
     }
 
     fn lower_switch(
@@ -426,6 +468,10 @@ impl<'a> CodeGen<'a> {
     ) {
         let scr = self.regs.alloc();
         self.lower_expr_into(scrutinee, *scr);
+        if branches.is_empty() {
+            let (arg, ty) = TypedArg::new_reg(*scr).into_arg();
+            self.emit(Instruction::CopyS { dest: *scr, arg, ty });
+        }
         let cmp = self.regs.alloc();
 
         let default_pos = default.map_or(branches.len(), |(_, pos)| *pos);
@@ -843,25 +889,6 @@ impl<'a> CodeGen<'a> {
                 let (src, tys) = rec.into_arg();
                 this.emit(Instruction::StoreF { dest, src, tys, arg, ty });
             }
-            &Place::Variable(Variable::User(ident)) => {
-                let t_arg = TypedPlace::new_user(self, ident);
-                let (var, ty_place) = t_arg.into_place();
-
-                match ty_place {
-                    PlaceTy::Reg => {
-                        // SAFETY: `TypedPlace::new_user` pairs `PlaceTy::Reg` only with `reg`.
-                        let var_reg = unsafe { var.reg };
-                        self.emit(Instruction::CopyP { dest: var_reg, arg, ty });
-                        if var_reg != dest {
-                            let (arg, ty) = TypedArg::new_reg(var_reg).into_arg();
-                            self.emit(Instruction::CopyP { dest, arg, ty });
-                        }
-                    }
-                    PlaceTy::UserVal | PlaceTy::BtInVal => {
-                        self.emit(Instruction::StoreS { dest, ty_place, var, arg, ty });
-                    }
-                }
-            }
             Place::Variable(var) => {
                 let (var, ty_place) = TypedPlace::new_var(self, var).into_place();
                 self.emit(Instruction::StoreS { dest, ty_place, var, arg, ty });
@@ -1095,11 +1122,14 @@ impl<'a> CodeGen<'a> {
         typeck: impl CallConv,
         args: &[Expr],
     ) -> (impl DerefMut<Target = Self>, (Reg, Reg)) {
-        let range = self
-            .alloc_reg_range_patched::<false, _>(typeck, args, |_| {})
-            .0;
+        let range = self.gen_reg_range(typeck, args);
         let rg = range.as_range();
         (Scope::new(self, move |this| this.regs.free_many(range)), rg)
+    }
+
+    fn gen_reg_range(&mut self, typeck: impl CallConv, args: &[Expr]) -> LinearRegRange {
+        self.alloc_reg_range_patched::<false, _>(typeck, args, |_| {})
+            .0
     }
 
     fn gen_call_convention(&mut self, typeck: impl CallConv, args: &[Expr]) -> LinearRegRange {

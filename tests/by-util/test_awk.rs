@@ -2953,3 +2953,251 @@ fn printf_digits_after_a_star_in_posix_mode() {
             .stdout_only("   42|00042|%.*5d|");
     }
 }
+
+#[test]
+fn deleting_from_a_missing_subarray_does_not_create_it() {
+    for (program, expected) in [
+        ("BEGIN { delete a[1][1]; print length(a) }", "0\n"),
+        ("BEGIN { delete a[1][2][3]; print length(a) }", "0\n"),
+        (
+            "BEGIN { a[1][5]; delete a[1][2][3]; print length(a), length(a[1]) }",
+            "1 1\n",
+        ),
+        (
+            "BEGIN { a[1, 2][3]; delete a[1, 3][3]; print length(a) }",
+            "1\n",
+        ),
+        (
+            "BEGIN { delete a[1][1]; a[1] = 2; print a[1], length(a) }",
+            "2 1\n",
+        ),
+        (
+            "function f(x) { delete x[1][1]; print length(x) } BEGIN { f() }",
+            "0\n",
+        ),
+        (
+            "function g(n) { print n; return n }
+             BEGIN { delete a[g(1)][g(2)][g(3)]; print length(a) }",
+            "1\n2\n3\n0\n",
+        ),
+        (
+            "function g(n) { a[1][n]; print n; return n }
+             BEGIN { delete a[1][g(2)]; print length(a[1]) }",
+            "2\n0\n",
+        ),
+        (
+            "BEGIN { a[1][2][3]; a[1][2][4]; delete a[1][2][3]; print length(a[1][2]), 4 in a[1][2] }",
+            "1 1\n",
+        ),
+    ] {
+        ucmd().arg(program).succeeds().stdout_only(expected);
+    }
+}
+
+fn fails_on_array_as_scalar(program: &str, stdout: &str) {
+    ucmd()
+        .arg(program)
+        .fails_with_code(2)
+        .stdout_is(stdout)
+        .stderr_contains("Attempted to use an array as a scalar value!");
+}
+
+#[test]
+fn a_subarray_as_a_condition_is_fatal() {
+    for statement in [
+        "if (a[1]) print 1",
+        "if ((a[1])) print 1",
+        "while (a[1]) break",
+        "for (; a[1];) break",
+        "x = a[1] ? 1 : 2",
+        "x = a[1] && 1",
+        "x = a[1] || 1",
+        "x = 0 || a[1]",
+        "x = !a[1]",
+        "if (a[1] && g()) print 1",
+    ] {
+        fails_on_array_as_scalar(
+            &format!(
+                r#"function g() {{ print "g" }} BEGIN {{ a[1][1]; print "b"; {statement}; print "e" }}"#
+            ),
+            "b\n",
+        );
+    }
+    fails_on_array_as_scalar(r#"BEGIN { a[1][1]; do print "b"; while (a[1]) }"#, "b\n");
+    fails_on_array_as_scalar("BEGIN { a[1][2][3]; if (a[1][2]) print 1 }", "");
+}
+
+#[test]
+fn an_element_as_a_condition_keeps_its_truth_value() {
+    ucmd()
+        .arg(
+            r#"BEGIN {
+                a[1][1] = 1; a[1][2] = 0; a[1][3] = "0"; a[1][4] = ""
+                for (i = 1; i <= 5; i++) printf "%s", a[1][i] ? "t" : "f"
+                print length(a[1])
+            }"#,
+        )
+        .succeeds()
+        .stdout_only("tftff5\n");
+}
+
+#[test]
+fn assigning_a_scalar_to_a_subarray_is_fatal() {
+    for statement in [
+        "a[1] = 2",
+        "a[1] = a[1][1]",
+        "a[1] += 2",
+        "a[1]++",
+        "--a[1]",
+        "delete a[1][1]; a[1] = 2",
+        "if (1 in a[2]) print 1; a[2] = 2",
+        "for (k in a[2]) print k; a[2] = 2",
+    ] {
+        fails_on_array_as_scalar(
+            &format!(r#"BEGIN {{ a[1][1] = 1; print "b"; {statement}; print "e" }}"#),
+            "b\n",
+        );
+    }
+    fails_on_array_as_scalar("BEGIN { a[1][2][3]; a[1][2] = 2; print 1 }", "");
+    fails_on_array_as_scalar(
+        r#"function g() { print "g"; return 1 } BEGIN { a[1][1]; a[g()] = g(); print 1 }"#,
+        "g\ng\n",
+    );
+}
+
+#[test]
+fn a_deleted_or_untouched_subarray_can_become_a_scalar() {
+    for statement in [
+        "a[1][1]; delete a[1]; a[1] = 2",
+        "a[1][1]; delete a; a[1] = 2",
+        "n = length(a[1]); a[1] = 2",
+        "n = isarray(a[1]); a[1] = 2",
+        "a[1] = 1; a[1] = 2",
+    ] {
+        ucmd()
+            .arg(format!("BEGIN {{ {statement}; print a[1] }}"))
+            .succeeds()
+            .stdout_only("2\n");
+    }
+}
+
+#[test]
+fn assigning_to_a_parameter_that_holds_an_array_is_fatal() {
+    for (body, call) in [
+        ("x = 1", "f(a)"),
+        ("x = 1", "f(a[2])"),
+        ("x += 1", "f(a)"),
+        ("x++", "f(a)"),
+        ("x[1]; x = 1", "f()"),
+        ("x[1]; x = 1", "f(q)"),
+        ("delete x; x = 1", "f(a)"),
+        ("y = x = 1", "f(a)"),
+        ("for (x in a) print 1", "f(a)"),
+    ] {
+        fails_on_array_as_scalar(
+            &format!(
+                r#"function f(x, y) {{ print "b"; {body}; print "e" }}
+                   BEGIN {{ a[1]; a[2][1]; {call} }}"#
+            ),
+            "b\n",
+        );
+    }
+}
+
+#[test]
+fn assigning_an_array_to_a_parameter_is_fatal() {
+    for body in ["x = y", "x = y[1]", "z = x = y[1]"] {
+        fails_on_array_as_scalar(
+            &format!(
+                r#"function f(x, y, z) {{ y[1][1]; print "b"; {body}; print "e" }}
+                   BEGIN {{ f() }}"#
+            ),
+            "b\n",
+        );
+    }
+}
+
+#[test]
+fn assigning_to_a_scalar_parameter() {
+    for (program, expected) in [
+        (
+            "function f(x, y) { x = y; print typeof(x), typeof(y) } BEGIN { f() }",
+            "unassigned unassigned\n",
+        ),
+        (
+            "function f(x) { x = x; print typeof(x) } BEGIN { f() }",
+            "unassigned\n",
+        ),
+        (
+            r#"function f(x, y) { x = y = 3; print x, y; x = y = "s"; print x y } BEGIN { f() }"#,
+            "3 3\nss\n",
+        ),
+        (
+            "function f(x) { x = 5; return x } BEGIN { a[1] = 3; print f(a[1]), a[1] }",
+            "5 3\n",
+        ),
+        (
+            "function f(n, x) { if (n % 2) x[n]; else x = n; if (n) f(n - 1); return n }
+             BEGIN { print f(5), f(4) }",
+            "5 4\n",
+        ),
+        (
+            "function f(x) { n = length(x); x = 2; return x n } BEGIN { print f(), f(q) }",
+            "20 20\n",
+        ),
+        (
+            "function f(x, n) { for (n in x) s += x[n]; n = 7; return s n } BEGIN { a[2]; a[2] = 3; print f(a) }",
+            "37\n",
+        ),
+    ] {
+        ucmd().arg(program).succeeds().stdout_only(expected);
+    }
+}
+
+#[test]
+fn assigning_a_scalar_to_argv_is_fatal() {
+    for statement in [
+        "ARGV = 1",
+        "delete ARGV; ARGV = 1",
+        "b[1]; for (ARGV in b) print 1",
+    ] {
+        fails_on_array_as_scalar(
+            &format!(r#"BEGIN {{ print "b"; {statement}; print "e" }}"#),
+            "b\n",
+        );
+    }
+}
+
+#[test]
+fn an_array_as_a_statement_is_fatal() {
+    for statement in [
+        "a",
+        "(a)",
+        "a[2]",
+        "(a[2])",
+        "1 ? a[2] : 2",
+        "for (a[2]; n < 1; n++) print 1",
+        "f(a)",
+        "f(a[2])",
+        "switch (a[2]) { default: print 1 }",
+        "switch (a[2]) { case 1: print 1 }",
+        "switch (a[2]) { case /x/: print 1 }",
+        "switch (a[2]) { }",
+    ] {
+        fails_on_array_as_scalar(
+            &format!(
+                r#"function f(x) {{ x; print "f" }}
+                   BEGIN {{ a[1]; a[2][1]; print "b"; {statement}; print "e" }}"#
+            ),
+            "b\n",
+        );
+    }
+}
+
+#[test]
+fn a_scalar_as_a_statement() {
+    ucmd()
+        .arg("BEGIN { x; print typeof(x); a[1]; a[2][1]; (a[3]); a[2][2]; print length(a), length(a[2]) }")
+        .succeeds()
+        .stdout_only("unassigned\n3 2\n");
+}

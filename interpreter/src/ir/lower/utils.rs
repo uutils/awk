@@ -5,7 +5,7 @@
 
 use std::{iter::repeat, mem::forget, ops::Deref};
 
-use parser::{BuiltinFunction, Expr, ExprNode, Identifier, PlacingFunction, Variable};
+use parser::{Atom, BuiltinFunction, Expr, ExprNode, Identifier, PlacingFunction, Variable};
 use smallvec::SmallVec;
 
 use crate::{
@@ -411,6 +411,18 @@ impl CallConv for PlacingFunction {
 impl CallConv for RtType {
     fn convention(self, _argc: RegWidth) -> impl Iterator<Item = Self> {
         repeat(self)
+    }
+}
+
+pub fn may_yield_array(expr: &Expr) -> bool {
+    match expr {
+        Expr::Leaf(atom, _) => matches!(atom, Atom::Variable(_)),
+        Expr::Node(node, _) => match node.as_ref() {
+            ExprNode::ArrayIndex(_) => true,
+            ExprNode::Parenthesized(expr) => may_yield_array(expr),
+            ExprNode::Ternary(_, lhs, rhs) => may_yield_array(lhs) || may_yield_array(rhs),
+            _ => false,
+        },
     }
 }
 

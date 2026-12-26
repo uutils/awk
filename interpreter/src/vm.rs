@@ -493,10 +493,19 @@ impl<'a> Interpreter<'a> {
                     self.write_reg(dest, val);
                 }
                 Instruction::StoreS { dest, ty_place, var, arg, ty } => {
-                    debug_assert!(matches!(ty_place, PlaceTy::UserVal | PlaceTy::BtInVal));
                     let val = self.get_val(arg, ty, metadata, Value::clone)?;
 
-                    Place::new(var, ty_place).write(self, val.clone(), self.get_span(metadata))?;
+                    if matches!(ty_place, PlaceTy::Reg) {
+                        // SAFETY: tag is `Reg`, so `reg` is the initialized field.
+                        let param = unsafe { var.reg };
+                        if self.read_reg(param).is_array() {
+                            return Err(self.scalar_use_error(metadata));
+                        }
+                        self.write_reg(param, val.clone());
+                    } else {
+                        let span = self.get_span(metadata);
+                        Place::new(var, ty_place).write(self, val.clone(), span)?;
+                    }
                     self.write_reg(dest, val);
                 }
                 Instruction::StoreF { dest, src, arg, ty, tys } => {
@@ -517,7 +526,9 @@ impl<'a> Interpreter<'a> {
                     let val = self.get_val(rhs, tyr, metadata, Value::clone)?;
                     let place = Place::new(lhs, tyl);
 
-                    self.get_array(place, metadata, |arr| arr.array_insert(key, val.clone()))?;
+                    if self.get_array(place, metadata, |arr| arr.array_insert(key, val.clone()))? {
+                        return Err(self.scalar_use_error(metadata));
+                    }
                     self.write_reg(dest, val);
                 }
                 Instruction::DeleteA { arg, ty } => {
@@ -611,8 +622,11 @@ impl<'a> Interpreter<'a> {
                     continue;
                 }
                 Instruction::Branch { then_label, else_label, condition } => {
-                    if self.read_reg(condition).to_bool() {
+                    let condition = self.read_reg(condition);
+                    if condition.to_bool() {
                         self.ctx.program_counter = then_label.0;
+                    } else if condition.is_array() {
+                        return Err(self.scalar_use_error(metadata));
                     } else {
                         self.ctx.program_counter = else_label.0;
                     }
@@ -803,6 +817,12 @@ impl<'a> Interpreter<'a> {
     #[inline(always)]
     fn read_reg_range(&self, src: Range<Reg>) -> &[Value<'a>] {
         self.ctx.registers.get_range(src, self.ctx.reg_offset)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scalar_use_error(&self, metadata: &[MetaId]) -> InterpreterError {
+        InterpreterError::ScalarUseOfArrary(self.get_span(metadata))
     }
 
     fn ret(&mut self, val: Value<'a>) {
@@ -1151,8 +1171,14 @@ impl Place {
                 *var = val;
                 Ok(())
             }
-            // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
-            PlaceTy::BtInVal => intrp.sync_btin_write(unsafe { self.arg.sys }, val, span),
+            PlaceTy::BtInVal => {
+                // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
+                let sys = unsafe { self.arg.sys };
+                if !sys.is_always_scalar() && intrp.symbols.get_btin(sys).is_array() {
+                    return Err(InterpreterError::ScalarUseOfArrary(span));
+                }
+                intrp.sync_btin_write(sys, val, span)
+            }
         }
     }
 }
