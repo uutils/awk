@@ -493,10 +493,19 @@ impl<'a> Interpreter<'a> {
                     self.write_reg(dest, val);
                 }
                 Instruction::StoreS { dest, ty_place, var, arg, ty } => {
-                    debug_assert!(matches!(ty_place, PlaceTy::UserVal | PlaceTy::BtInVal));
                     let val = self.get_val(arg, ty, metadata, Value::clone)?;
 
-                    Place::new(var, ty_place).write(self, val.clone(), self.get_span(metadata))?;
+                    if matches!(ty_place, PlaceTy::Reg) {
+                        // SAFETY: tag is `Reg`, so `reg` is the initialized field.
+                        let param = unsafe { var.reg };
+                        if self.read_reg(param).is_array() {
+                            return Err(self.scalar_use_error(metadata));
+                        }
+                        self.write_reg(param, val.clone());
+                    } else {
+                        let span = self.get_span(metadata);
+                        Place::new(var, ty_place).write(self, val.clone(), span)?;
+                    }
                     self.write_reg(dest, val);
                 }
                 Instruction::StoreF { dest, src, arg, ty, tys } => {

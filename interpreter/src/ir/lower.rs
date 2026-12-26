@@ -879,25 +879,6 @@ impl<'a> CodeGen<'a> {
                 let (src, tys) = rec.into_arg();
                 this.emit(Instruction::StoreF { dest, src, tys, arg, ty });
             }
-            &Place::Variable(Variable::User(ident)) => {
-                let t_arg = TypedPlace::new_user(self, ident);
-                let (var, ty_place) = t_arg.into_place();
-
-                match ty_place {
-                    PlaceTy::Reg => {
-                        // SAFETY: `TypedPlace::new_user` pairs `PlaceTy::Reg` only with `reg`.
-                        let var_reg = unsafe { var.reg };
-                        self.emit(Instruction::CopyP { dest: var_reg, arg, ty });
-                        if var_reg != dest {
-                            let (arg, ty) = TypedArg::new_reg(var_reg).into_arg();
-                            self.emit(Instruction::CopyP { dest, arg, ty });
-                        }
-                    }
-                    PlaceTy::UserVal | PlaceTy::BtInVal => {
-                        self.emit(Instruction::StoreS { dest, ty_place, var, arg, ty });
-                    }
-                }
-            }
             Place::Variable(var) => {
                 let (var, ty_place) = TypedPlace::new_var(self, var).into_place();
                 self.emit(Instruction::StoreS { dest, ty_place, var, arg, ty });

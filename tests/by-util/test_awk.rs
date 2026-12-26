@@ -3080,3 +3080,76 @@ fn a_deleted_or_untouched_subarray_can_become_a_scalar() {
             .stdout_only("2\n");
     }
 }
+
+#[test]
+fn assigning_to_a_parameter_that_holds_an_array_is_fatal() {
+    for (body, call) in [
+        ("x = 1", "f(a)"),
+        ("x = 1", "f(a[2])"),
+        ("x += 1", "f(a)"),
+        ("x++", "f(a)"),
+        ("x[1]; x = 1", "f()"),
+        ("x[1]; x = 1", "f(q)"),
+        ("delete x; x = 1", "f(a)"),
+        ("y = x = 1", "f(a)"),
+        ("for (x in a) print 1", "f(a)"),
+    ] {
+        fails_on_array_as_scalar(
+            &format!(
+                r#"function f(x, y) {{ print "b"; {body}; print "e" }}
+                   BEGIN {{ a[1]; a[2][1]; {call} }}"#
+            ),
+            "b\n",
+        );
+    }
+}
+
+#[test]
+fn assigning_an_array_to_a_parameter_is_fatal() {
+    for body in ["x = y", "x = y[1]", "z = x = y[1]"] {
+        fails_on_array_as_scalar(
+            &format!(
+                r#"function f(x, y, z) {{ y[1][1]; print "b"; {body}; print "e" }}
+                   BEGIN {{ f() }}"#
+            ),
+            "b\n",
+        );
+    }
+}
+
+#[test]
+fn assigning_to_a_scalar_parameter() {
+    for (program, expected) in [
+        (
+            "function f(x, y) { x = y; print typeof(x), typeof(y) } BEGIN { f() }",
+            "unassigned unassigned\n",
+        ),
+        (
+            "function f(x) { x = x; print typeof(x) } BEGIN { f() }",
+            "unassigned\n",
+        ),
+        (
+            r#"function f(x, y) { x = y = 3; print x, y; x = y = "s"; print x y } BEGIN { f() }"#,
+            "3 3\nss\n",
+        ),
+        (
+            "function f(x) { x = 5; return x } BEGIN { a[1] = 3; print f(a[1]), a[1] }",
+            "5 3\n",
+        ),
+        (
+            "function f(n, x) { if (n % 2) x[n]; else x = n; if (n) f(n - 1); return n }
+             BEGIN { print f(5), f(4) }",
+            "5 4\n",
+        ),
+        (
+            "function f(x) { n = length(x); x = 2; return x n } BEGIN { print f(), f(q) }",
+            "20 20\n",
+        ),
+        (
+            "function f(x, n) { for (n in x) s += x[n]; n = 7; return s n } BEGIN { a[2]; a[2] = 3; print f(a) }",
+            "37\n",
+        ),
+    ] {
+        ucmd().arg(program).succeeds().stdout_only(expected);
+    }
+}
