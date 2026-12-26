@@ -2953,3 +2953,47 @@ fn printf_digits_after_a_star_in_posix_mode() {
             .stdout_only("   42|00042|%.*5d|");
     }
 }
+
+#[test]
+fn string_pattern_is_a_dynamic_regex() {
+    for (program, input, expected) in [
+        (r#"$0 ~ "a""#, "abc\n", "abc\n"),
+        (r#"{ if ($0 ~ "b+") print "y" }"#, "abc\n", "y\n"),
+        (r#"$0 ~ "a\\+b""#, "a+b\n", "a+b\n"),
+        (r#"$0 ~ "\\.""#, "a.b\naxb\n", "a.b\n"),
+        (r#"$0 ~ "a\\tb""#, "a\tb\natb\n", "a\tb\n"),
+        (r#"$0 !~ "z""#, "abc\n", "abc\n"),
+        (r#"$0 !~ "b""#, "abc\n", ""),
+        (r#"{ x = "^a"; if ($0 ~ x) print "m" }"#, "abc\n", "m\n"),
+        (
+            r#"$0 ~ "[0-9]$" { print "n:" $0 }"#,
+            "a1\nb2\nc\n",
+            "n:a1\nn:b2\n",
+        ),
+        (r"{ print ($0 ~ 1), ($0 !~ 1) }", "a1\n", "1 0\n"),
+    ] {
+        ucmd()
+            .arg(program)
+            .pipe_in(input)
+            .succeeds()
+            .stdout_is(expected);
+    }
+}
+
+#[test]
+fn dynamic_regex_cache_keeps_results_past_its_limit() {
+    ucmd()
+        .arg(r#"BEGIN { for (i = 0; i < 600; i++) if (("x" i) ~ ("^x" i "$")) n++; print n }"#)
+        .succeeds()
+        .stdout_is("600\n");
+}
+
+#[test]
+fn invalid_dynamic_regex_fails() {
+    ucmd()
+        .arg(r#"BEGIN { print ("a" ~ "(") }"#)
+        .fails_with_code(2)
+        .stdout_is("")
+        .stderr_contains("unbalanced (")
+        .stderr_does_not_contain("panicked");
+}
