@@ -308,7 +308,7 @@ impl BuiltInVar {
     pub const fn is_always_scalar(self) -> bool {
         !matches!(
             self,
-            Self::Environ | Self::Symtab | Self::Procinfo | Self::Argv
+            Self::Environ | Self::Symtab | Self::Functab | Self::Procinfo | Self::Argv
         )
     }
 }

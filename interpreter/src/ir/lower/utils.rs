@@ -87,7 +87,10 @@ impl TypedArg {
 impl TypedPlace {
     pub fn new_var(code: &mut CodeGen, var: &Variable) -> Self {
         match BuiltInVar::try_from(var) {
-            Ok(var) => Self::new_btin(var),
+            Ok(var) => {
+                code.symbols.mark_used(var);
+                Self::new_btin(var)
+            }
             Err(ident) => Self::new_user(code, ident),
         }
     }

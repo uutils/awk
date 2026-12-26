@@ -10,7 +10,7 @@ mod event;
 mod utils;
 
 use std::{
-    env::args_os,
+    env::{args_os, vars_os},
     error::Error,
     ffi::{OsStr, OsString},
     fs,
@@ -153,6 +153,7 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
             exit_err(Some(format!("awk: {kind}: {err}")), code);
         }
     }
+    intrp.set_environ(|| vars_os().map(|(k, v)| (k.into_encoded_bytes(), v.into_encoded_bytes())));
     let name = program_name();
     intrp.set_argv(
         once(name.as_os_str())

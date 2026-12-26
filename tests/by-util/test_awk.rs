@@ -2953,3 +2953,79 @@ fn printf_digits_after_a_star_in_posix_mode() {
             .stdout_only("   42|00042|%.*5d|");
     }
 }
+
+#[test]
+fn environ_holds_the_environment() {
+    ucmd()
+        .env("AWK_T", "a=b=c")
+        .env("AWK_E", "")
+        .arg(
+            r#"BEGIN { print ENVIRON["AWK_T"]; print ("AWK_E" in ENVIRON), ("AWK_X" in ENVIRON) }"#,
+        )
+        .succeeds()
+        .stdout_only("a=b=c\n1 0\n");
+}
+
+#[test]
+fn environ_values_are_numeric_strings_if_they_look_like_numbers() {
+    ucmd()
+        .env("AWK_N", " 12 ")
+        .env("AWK_H", "0x10")
+        .env("AWK_S", "abc")
+        .arg(
+            r#"BEGIN {
+                print typeof(ENVIRON["AWK_N"]), typeof(ENVIRON["AWK_H"]), typeof(ENVIRON["AWK_S"])
+                print (ENVIRON["AWK_N"] == 12.0), "[" ENVIRON["AWK_N"] "]"
+            }"#,
+        )
+        .succeeds()
+        .stdout_only("strnum string string\n1 [ 12 ]\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn environ_keeps_invalid_utf8() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    ucmd()
+        .env("AWK_B", OsStr::from_bytes(b"a\xffb"))
+        .arg(r#"BEGIN { printf "%s", ENVIRON["AWK_B"] }"#)
+        .succeeds()
+        .stdout_is_bytes(b"a\xffb");
+}
+
+#[test]
+fn environ_is_an_ordinary_array() {
+    ucmd()
+        .env("AWK_T", "1")
+        .arg(
+            r#"function f(e) { e["new"] = 5; delete e["AWK_T"] }
+            BEGIN {
+                f(ENVIRON)
+                print ENVIRON["new"], ("AWK_T" in ENVIRON), typeof(ENVIRON), isarray(ENVIRON)
+                ENVIRON["x"][1] = 2; print ENVIRON["x"][1]
+                delete ENVIRON; print length(ENVIRON)
+            }"#,
+        )
+        .succeeds()
+        .stdout_only("5 0 array 1\n2\n0\n");
+}
+
+#[test]
+fn assigning_to_a_built_in_array_is_fatal() {
+    for name in ["ENVIRON", "ARGV"] {
+        for program in [
+            format!("BEGIN {{ {name} = 1 }}"),
+            format!("BEGIN {{ {name}++ }}"),
+            format!("BEGIN {{ print {name} }}"),
+            format!("BEGIN {{ x[1]; for ({name} in x); }}"),
+        ] {
+            let result = ucmd().arg(&program).fails_with_code(2);
+            result.no_stdout();
+            assert!(!result.stderr_str().contains("panicked"), "{program}");
+        }
+    }
+    ucmd()
+        .args(&["-v", "ENVIRON=1", "BEGIN {}"])
+        .fails_with_code(2)
+        .stderr_contains("ENVIRON");
+}
