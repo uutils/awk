@@ -1130,7 +1130,7 @@ impl<'a> CodeGen<'a> {
                 // scalar context shenanigans in the VM.
                 if let Expr::Leaf(Atom::Variable(var), _) = arg {
                     let instr = match rt_ty {
-                        RtType::Scalar => {
+                        RtType::Scalar | RtType::Regex => {
                             let (arg, ty) = TypedPlace::new_var(this, var).into_arg();
                             Instruction::CopyS { dest, arg, ty }
                         }
@@ -1144,6 +1144,9 @@ impl<'a> CodeGen<'a> {
                         }
                     };
                     this.emit(instr);
+                } else if let (RtType::Regex, Expr::Leaf(Atom::Regex(r), _)) = (rt_ty, arg) {
+                    let (arg, ty) = TypedArg::new_cnt(this, Value::new_regex_ref(*r)).into_arg();
+                    this.emit(Instruction::CopyS { dest, arg, ty });
                 } else {
                     this.lower_expr_into(arg, dest);
                 }

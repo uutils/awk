@@ -2953,3 +2953,143 @@ fn printf_digits_after_a_star_in_posix_mode() {
             .stdout_only("   42|00042|%.*5d|");
     }
 }
+
+#[test]
+fn string_pattern_is_a_dynamic_regex() {
+    for (program, input, expected) in [
+        (r#"$0 ~ "a""#, "abc\n", "abc\n"),
+        (r#"{ if ($0 ~ "b+") print "y" }"#, "abc\n", "y\n"),
+        (r#"$0 ~ "a\\+b""#, "a+b\n", "a+b\n"),
+        (r#"$0 ~ "\\.""#, "a.b\naxb\n", "a.b\n"),
+        (r#"$0 ~ "a\\tb""#, "a\tb\natb\n", "a\tb\n"),
+        (r#"$0 !~ "z""#, "abc\n", "abc\n"),
+        (r#"$0 !~ "b""#, "abc\n", ""),
+        (r#"{ x = "^a"; if ($0 ~ x) print "m" }"#, "abc\n", "m\n"),
+        (
+            r#"$0 ~ "[0-9]$" { print "n:" $0 }"#,
+            "a1\nb2\nc\n",
+            "n:a1\nn:b2\n",
+        ),
+        (r"{ print ($0 ~ 1), ($0 !~ 1) }", "a1\n", "1 0\n"),
+    ] {
+        ucmd()
+            .arg(program)
+            .pipe_in(input)
+            .succeeds()
+            .stdout_is(expected);
+    }
+}
+
+#[test]
+fn dynamic_regex_cache_keeps_results_past_its_limit() {
+    ucmd()
+        .arg(r#"BEGIN { for (i = 0; i < 600; i++) if (("x" i) ~ ("^x" i "$")) n++; print n }"#)
+        .succeeds()
+        .stdout_is("600\n");
+    ucmd()
+        .arg(r#"BEGIN { for (i = 0; i < 1000; i++) if ("a" ~ "a") n++; print n }"#)
+        .succeeds()
+        .stdout_is("1000\n");
+}
+
+#[test]
+fn invalid_dynamic_regex_fails() {
+    ucmd()
+        .arg(r#"BEGIN { print ("a" ~ "(") }"#)
+        .fails_with_code(2);
+}
+
+fn check_begin(options: &[&str], cases: &[(&str, &str)]) {
+    for (body, expected) in cases {
+        ucmd()
+            .args(options)
+            .arg(format!("BEGIN {{ {body} }}"))
+            .succeeds()
+            .stdout_only(format!("{expected}\n"));
+    }
+}
+
+#[test]
+fn ignorecase_applies_to_regex_matching() {
+    check_begin(
+        &[],
+        &[
+            (
+                r#"IGNORECASE = 1; print "ABC" ~ /b/, "ABC" ~ "b", "ABC" !~ /b/"#,
+                "1 1 0",
+            ),
+            (
+                r#"for (i = 0; i < 4; i++) { IGNORECASE = i % 2; printf "%d", "A" ~ /a/ } print """#,
+                "0101",
+            ),
+            (
+                r#"IGNORECASE = "0"; print "A" ~ /a/; IGNORECASE = ""; print "A" ~ /a/"#,
+                "1\n0",
+            ),
+        ],
+    );
+    check_begin(
+        &["-v", "IGNORECASE=0"],
+        &[(r#"print "A" ~ /a/, IGNORECASE"#, "0 0")],
+    );
+    check_begin(
+        &["--traditional"],
+        &[(r#"IGNORECASE = 1; print "A" ~ /a/"#, "0")],
+    );
+}
+
+#[test]
+fn ignorecase_is_an_ordinary_variable_in_posix_and_traditional_modes() {
+    for mode in ["--posix", "--traditional"] {
+        for (program, expected) in [
+            (
+                r#"BEGIN { IGNORECASE["a"] = 1; for (k in IGNORECASE) print k, IGNORECASE[k] }"#,
+                "a 1\n",
+            ),
+            (
+                "function f(IGNORECASE) { return IGNORECASE + 1 } BEGIN { print f(4) }",
+                "5\n",
+            ),
+            (
+                "function IGNORECASE() { return 7 } BEGIN { print IGNORECASE() }",
+                "7\n",
+            ),
+            (
+                "BEGIN { print length(IGNORECASE), IGNORECASE + 0 }",
+                "0 0\n",
+            ),
+            (
+                r#"BEGIN { IGNORECASE = 1; print "A" ~ /a/, IGNORECASE }"#,
+                "0 1\n",
+            ),
+        ] {
+            ucmd()
+                .args(&[mode, program])
+                .succeeds()
+                .stdout_only(expected);
+        }
+        ucmd()
+            .args(&[
+                mode,
+                "-v",
+                "IGNORECASE=5",
+                r#"BEGIN { print IGNORECASE, "A" ~ /a/; IGNORECASE++; print IGNORECASE }"#,
+            ])
+            .succeeds()
+            .stdout_only("5 0\n6\n");
+    }
+}
+
+#[test]
+fn ignorecase_is_a_special_variable_by_default() {
+    for (program, code) in [
+        (r#"BEGIN { IGNORECASE["a"] = 1 }"#, 2),
+        (
+            "function f(IGNORECASE) { return 1 } BEGIN { print f(4) }",
+            1,
+        ),
+        ("function IGNORECASE() { return 7 } BEGIN { print 1 }", 1),
+    ] {
+        ucmd().arg(program).fails_with_code(code).no_stdout();
+    }
+}
