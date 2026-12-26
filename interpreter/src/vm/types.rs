@@ -5,7 +5,7 @@
 
 use std::{
     borrow::Cow,
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     cmp::Ordering,
     fmt::Display,
     hash::{Hash, Hasher},
@@ -152,7 +152,7 @@ struct AwkStrNum {
 #[derive(Debug)]
 struct AwkRegex {
     #[debug(skip)]
-    automaton: RefCell<Option<Regex>>,
+    automata: [OnceCell<Regex>; 2],
     src: Rc<AwkStr>,
 }
 
@@ -205,7 +205,7 @@ impl<'a> Value<'a> {
 
     pub fn new_regex(vec: RcVec<u8>) -> Self {
         Self(AwkValue::Regex(Rc::new(AwkRegex {
-            automaton: RefCell::new(None),
+            automata: Default::default(),
             src: AwkStr::new_rc(RcVec::into_uniq_slice(vec)).into(),
         })))
     }
@@ -312,8 +312,20 @@ impl<'a> Value<'a> {
         }
     }
 
-    pub fn matches_regex(&self, pattern: &Self, mode: ExecMode) -> Result<bool, RegexError> {
-        self.0.matches_regex(&pattern.0, mode)
+    pub fn matches_regex(
+        &self,
+        pattern: &Self,
+        mode: ExecMode,
+        icase: bool,
+    ) -> Result<bool, RegexError> {
+        self.0.matches_regex(&pattern.0, mode, icase)
+    }
+
+    pub fn regex(&self, mode: ExecMode, icase: bool) -> Result<Option<&Regex>, RegexError> {
+        match &self.0 {
+            AwkValue::Regex(pattern) => pattern.automaton(mode, icase).map(Some),
+            _ => Ok(None),
+        }
     }
 
     /// Find the first non-empty match of this regex `Value` in `haystack`.
@@ -325,14 +337,9 @@ impl<'a> Value<'a> {
         haystack: &[u8],
         mode: ExecMode,
     ) -> Result<Option<std::ops::Range<usize>>, RegexError> {
-        let AwkValue::Regex(pattern) = &self.0 else {
+        let Some(re) = self.regex(mode, false)? else {
             return Ok(None);
         };
-        let mut slot = pattern.automaton.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(regex::automaton(pattern, mode, false)?);
-        }
-        let re = slot.as_ref().expect("regex automaton just ensured");
         for m in re.find_iter(haystack) {
             let m = m?;
             let range: std::ops::Range<usize> = m.range().into();
@@ -462,19 +469,18 @@ impl<'a> AwkValue<'a> {
         }
     }
 
-    fn matches_regex(&self, pattern: &Self, mode: ExecMode) -> Result<bool, RegexError> {
+    fn matches_regex(
+        &self,
+        pattern: &Self,
+        mode: ExecMode,
+        icase: bool,
+    ) -> Result<bool, RegexError> {
         let mut subject = Vec::with_capacity(self.string_size_hint());
         self.write_string(&mut subject);
         let Self::Regex(pattern) = pattern else {
-            todo!("Conversion via lexer!")
+            unreachable!("the caller compiles dynamic patterns")
         };
-        // TODO: icase wiring
-        let mut r = pattern.automaton.borrow_mut();
-        let r = match &mut *r {
-            Some(r) => r,
-            None => r.insert(regex::automaton(pattern, mode, false)?),
-        };
-        Ok(r.is_match(&subject)?)
+        Ok(pattern.automaton(mode, icase)?.is_match(&subject)?)
     }
 
     fn as_array(&mut self) -> Option<Rc<RefCell<ArrayMap<'a>>>> {
@@ -842,6 +848,17 @@ impl Deref for AwkStr {
     }
 }
 
+impl AwkRegex {
+    fn automaton(&self, mode: ExecMode, icase: bool) -> Result<&Regex, RegexError> {
+        let slot = &self.automata[usize::from(icase)];
+        if let Some(re) = slot.get() {
+            return Ok(re);
+        }
+        let re = regex::automaton(self, mode, icase)?;
+        Ok(slot.get_or_init(|| re))
+    }
+}
+
 impl Deref for AwkRegex {
     type Target = [u8];
 
@@ -877,6 +894,7 @@ impl From<RcVec<u8>> for Value<'_> {
 pub trait VecAdaptor<T> {
     fn push(&mut self, e: T);
     fn extend_from_slice(&mut self, slice: &[T]);
+    fn reserve(&mut self, additional: usize);
 }
 
 impl VecAdaptor<u8> for Vec<u8> {
@@ -889,6 +907,11 @@ impl VecAdaptor<u8> for Vec<u8> {
     fn extend_from_slice(&mut self, slice: &[u8]) {
         self.extend_from_slice(slice);
     }
+
+    #[inline(always)]
+    fn reserve(&mut self, additional: usize) {
+        self.reserve(additional);
+    }
 }
 
 impl VecAdaptor<u8> for RcVec<u8> {
@@ -899,6 +922,11 @@ impl VecAdaptor<u8> for RcVec<u8> {
     #[inline(always)]
     fn extend_from_slice(&mut self, slice: &[u8]) {
         self.extend_from_slice(slice);
+    }
+
+    #[inline(always)]
+    fn reserve(&mut self, additional: usize) {
+        self.reserve(additional);
     }
 }
 
@@ -911,6 +939,11 @@ impl<const N: usize> VecAdaptor<u8> for SmallVec<[u8; N]> {
     #[inline(always)]
     fn extend_from_slice(&mut self, slice: &[u8]) {
         self.extend_from_slice(slice);
+    }
+
+    #[inline(always)]
+    fn reserve(&mut self, additional: usize) {
+        self.reserve(additional);
     }
 }
 

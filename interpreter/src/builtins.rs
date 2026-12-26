@@ -102,10 +102,11 @@ impl<'a> Interpreter<'a> {
                 let v = &require_args(args, 1, 1)?[0];
                 Ok(Value::new_int(v.is_array() as i32))
             }
+            BuiltinFunction::Sub | BuiltinFunction::Gsub => {
+                unreachable!("handled in the VM, since they write to their target")
+            }
             // Placeholders — call glue and dispatch exist; bodies come later.
             BuiltinFunction::Split
-            | BuiltinFunction::Sub
-            | BuiltinFunction::Gsub
             | BuiltinFunction::Match
             | BuiltinFunction::Sprintf
             | BuiltinFunction::Gensub
@@ -137,7 +138,7 @@ impl<'a> Interpreter<'a> {
     }
 }
 
-const fn require_args<'a, 'b>(
+pub(crate) const fn require_args<'a, 'b>(
     args: &'b [Value<'a>],
     min: u8,
     max: u8,

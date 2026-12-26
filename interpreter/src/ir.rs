@@ -65,6 +65,7 @@ pub struct Label(pub IxWidth);
 pub enum Instruction {
     // Unary operations
     LoadF { dest: Reg, arg: Arg, ty: ArgTy },
+    TouchF { dest: Reg, arg: Arg, ty: ArgTy },
     Negation { dest: Reg, arg: Arg, ty: ArgTy },
     ToInt { dest: Reg, arg: Arg, ty: ArgTy },
     Negative { dest: Reg, arg: Arg, ty: ArgTy },
@@ -216,6 +217,7 @@ pub enum BuiltInVar {
     Ofmt = var_n(Variable::Ofmt),
     Rstart = var_n(Variable::Rstart),
     Rlength = var_n(Variable::Rlength),
+    Ignorecase = var_n(Variable::Ignorecase),
     Environ = var_n(Variable::Environ),
     Symtab = var_n(Variable::Symtab),
     Functab = var_n(Variable::Functab),
@@ -336,6 +338,7 @@ impl TryFrom<&Variable> for BuiltInVar {
             Variable::Ofmt => Ok(Self::Ofmt),
             Variable::Rstart => Ok(Self::Rstart),
             Variable::Rlength => Ok(Self::Rlength),
+            Variable::Ignorecase => Ok(Self::Ignorecase),
             Variable::Environ => Ok(Self::Environ),
             Variable::Symtab => Ok(Self::Symtab),
             Variable::Functab => Ok(Self::Functab),
@@ -396,6 +399,7 @@ impl Display for Instruction {
         };
         match self {
             Self::LoadF { dest, arg, ty }
+            | Self::TouchF { dest, arg, ty }
             | Self::Negation { dest, arg, ty }
             | Self::ToInt { dest, arg, ty }
             | Self::Negative { dest, arg, ty }
@@ -535,6 +539,7 @@ impl Instruction {
     const fn display_name(self) -> &'static str {
         match self {
             Self::LoadF { .. } => "fload",
+            Self::TouchF { .. } => "ftouch",
             Self::Negation { .. } => "not",
             Self::ToInt { .. } => "int",
             Self::Negative { .. } => "neg",

@@ -14,6 +14,7 @@
 pub mod io;
 mod printf;
 mod regex;
+mod subst;
 mod symbols;
 #[cfg(test)]
 mod tests;
@@ -26,10 +27,11 @@ use std::{
 };
 
 use bumpalo::{Bump, collections::Vec};
+use hashbrown::HashMap;
 use minrx::RegexError;
 use parser::{
-    AriadneSpan, Command, FileCache, Identifier, MetaId, MetadataStore, Redirection, Span,
-    StaticInterner, Variable,
+    AriadneSpan, BuiltinFunction, Command, FileCache, Identifier, MetaId, MetadataStore,
+    Redirection, Span, StaticInterner, Variable,
 };
 pub use printf::FormatError;
 use rc_vec::RcVec;
@@ -38,6 +40,7 @@ pub use symbols::SymbolTable;
 
 use crate::{
     AssignError, InterpreterError,
+    builtins::require_args,
     io::IoTable,
     ir::{
         Arg, ArgTy, BuiltInVar, Instruction, IxWidth, Label, PlaceTy, Reg, RegWidth, UserNonLocal,
@@ -45,8 +48,9 @@ use crate::{
     },
     vm::{
         io::{IoRequest, IoResponse, StreamId},
+        subst::{Escapes, Replacement, Which},
         symbols::Record,
-        types::Value,
+        types::{Value, VecAdaptor},
     },
 };
 
@@ -90,11 +94,15 @@ pub struct Interpreter<'a> {
     rs_leftover: StdVec<u8>,
     /// Cached regexp `Value` for multi-character `RS`; invalidated when `RS` changes.
     rs_regex_cache: Option<Value<'a>>,
+    dynamic_regex_cache: HashMap<StdVec<u8>, Value<'a>>,
+    subst_buf: StdVec<u8>,
     consts: Consts<'a>,
     io: IoTable,
     mode: ExecMode,
     metadata: MetadataStore<AriadneSpan>,
 }
+
+const DYNAMIC_REGEX_CACHE_LIMIT: usize = 256;
 
 /// An independent flow of execution. These are created by the VM's
 /// [`Interpreter::spawn`] and can coexist.
@@ -226,6 +234,8 @@ impl<'a> Interpreter<'a> {
             record: Record::new(),
             rs_leftover: StdVec::new(),
             rs_regex_cache: None,
+            dynamic_regex_cache: HashMap::new(),
+            subst_buf: StdVec::new(),
             consts: code.consts,
             io: IoTable::new(),
             mode,
@@ -319,6 +329,17 @@ impl<'a> Interpreter<'a> {
             && self.ctx.program_counter < self.ctx.code_end
         {
             match instr {
+                Instruction::TouchF { dest, arg, ty } => {
+                    let place = self.get_val(arg, ty, metadata, Value::to_int)?;
+                    let place = usize::try_from(place).map_err(|_| {
+                        InterpreterError::NegativeField(self.get_span(metadata), place)
+                    })?;
+                    let val = self
+                        .record
+                        .touch_field(place, &mut self.symbols, self.mode)
+                        .map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))?;
+                    self.write_reg(dest, val);
+                }
                 Instruction::LoadF { dest, arg, ty } => {
                     let place = self.get_val(arg, ty, metadata, Value::to_int)?;
                     let place = usize::try_from(place).map_err(|_| {
@@ -408,24 +429,12 @@ impl<'a> Interpreter<'a> {
                     self.write_reg(dest, val);
                 }
                 Instruction::Matches { dest, lhs, rhs, tyl, tyr } => {
-                    let mode = self.mode;
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| {
-                        lhs.matches_regex(rhs, mode)
-                    })?;
-                    let val =
-                        val.map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))?;
-
+                    let val = self.match_regex(lhs, tyl, rhs, tyr, metadata)?;
                     self.write_reg(dest, val);
                 }
                 Instruction::MatchesNot { dest, lhs, rhs, tyl, tyr } => {
-                    let mode = self.mode;
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| {
-                        lhs.matches_regex(rhs, mode).map(|m| !m)
-                    })?;
-                    let val =
-                        val.map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))?;
-
-                    self.write_reg(dest, val);
+                    let val = self.match_regex(lhs, tyl, rhs, tyr, metadata)?;
+                    self.write_reg(dest, !val);
                 }
                 Instruction::Add { dest, lhs, rhs, tyl, tyr } => {
                     let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs + rhs)?;
@@ -568,6 +577,31 @@ impl<'a> Interpreter<'a> {
                     }
                     self.write_reg(dest, Value::new_string(buf));
                 }
+                Instruction::IntrinsicCall {
+                    dest,
+                    start,
+                    end,
+                    fun: fun @ (BuiltinFunction::Sub | BuiltinFunction::Gsub),
+                } => {
+                    let target = self
+                        .scalar_args(start..end, 2, 3, metadata)?
+                        .get(2)
+                        .cloned();
+                    let count = match target {
+                        Some(target) => self.substitute(fun, start, &target, metadata)?.0,
+                        None => self.substitute_record(fun, start, metadata)?,
+                    };
+                    self.write_reg(dest, count as f64);
+                }
+                Instruction::PlacingCall { dest, start, end, place, ty, fun } => {
+                    self.scalar_args(start..end, 2, 2, metadata)?;
+                    let target = self.get_val(place, *ty, metadata, Value::clone)?;
+                    let (count, new) = self.substitute(fun.into(), start, &target, metadata)?;
+                    if let Some(new) = new {
+                        Place::new(place, ty).write(self, new, self.get_span(metadata))?;
+                    }
+                    self.write_reg(dest, count as f64);
+                }
                 Instruction::IntrinsicCall { dest, start, end, fun } => {
                     let args = self.read_reg_range(start..end);
 
@@ -638,7 +672,6 @@ impl<'a> Interpreter<'a> {
                 Instruction::GetlineFile { .. } => todo!(),
                 Instruction::GetlinePipe { .. } => todo!(),
                 Instruction::GetlineCoproc { .. } => todo!(),
-                Instruction::PlacingCall { .. } => todo!(),
             }
             self.ctx.program_counter += 1;
         }
@@ -658,6 +691,124 @@ impl<'a> Interpreter<'a> {
             Ok(x) => Ok(f(x)),
             Err(e) => Err(self.read_error(e, metadata)),
         }
+    }
+
+    fn match_regex(
+        &mut self,
+        lhs: Arg,
+        tyl: ArgTy,
+        rhs: Arg,
+        tyr: ArgTy,
+        metadata: &[MetaId],
+    ) -> Result<bool> {
+        let pattern = self.get_val(rhs, tyr, metadata, Value::clone)?;
+        let pattern = self.regex_for(pattern);
+        let mode = self.mode;
+        let icase = self.symbols.ignore_case(mode);
+        self.get_val(lhs, tyl, metadata, |lhs| {
+            lhs.matches_regex(&pattern, mode, icase)
+        })?
+        .map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))
+    }
+
+    fn scalar_args(
+        &self,
+        args: Range<Reg>,
+        min: u8,
+        max: u8,
+        metadata: &[MetaId],
+    ) -> Result<&[Value<'a>]> {
+        let args = require_args(self.read_reg_range(args), min, max)
+            .map_err(|e| e.into_interpreter_error(self.get_span(metadata)))?;
+        if args.iter().any(Value::is_array) {
+            return Err(InterpreterError::ScalarUseOfArrary(self.get_span(metadata)));
+        }
+        Ok(args)
+    }
+
+    fn substitute(
+        &mut self,
+        fun: BuiltinFunction,
+        args: Reg,
+        target: &Value<'a>,
+        metadata: &[MetaId],
+    ) -> Result<(usize, Option<Value<'a>>)> {
+        let mut out = RcVec::new();
+        let count = self
+            .substitute_into(fun, args, &target.to_bytes(), &mut out)
+            .map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))?;
+        let new = (count > 0).then(|| {
+            if target.is_regex() {
+                Value::new_regex(out)
+            } else {
+                Value::new_string(out)
+            }
+        });
+        Ok((count, new))
+    }
+
+    fn substitute_record(
+        &mut self,
+        fun: BuiltinFunction,
+        args: Reg,
+        metadata: &[MetaId],
+    ) -> Result<usize> {
+        let mut out = mem::take(&mut self.subst_buf);
+        out.clear();
+        let record = mem::take(&mut self.record);
+        let count = self.substitute_into(fun, args, record.raw(), &mut out);
+        self.record = record;
+        if let Ok(1..) = count {
+            self.record.swap_raw(&mut out);
+        }
+        self.subst_buf = out;
+        count.map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))
+    }
+
+    fn substitute_into(
+        &mut self,
+        fun: BuiltinFunction,
+        args: Reg,
+        subject: &[u8],
+        out: &mut impl VecAdaptor<u8>,
+    ) -> Result<usize, RegexError> {
+        let pattern = self.read_reg(args).clone();
+        let pattern = self.regex_for(pattern);
+        let icase = self.symbols.ignore_case(self.mode);
+        let Some(regex) = pattern.regex(self.mode, icase)? else {
+            unreachable!("`regex_for` returns a regex")
+        };
+
+        let escapes = if self.mode == ExecMode::Posix {
+            Escapes::Posix
+        } else {
+            Escapes::Sub
+        };
+        let which = if matches!(fun, BuiltinFunction::Sub) {
+            Which::Nth(1)
+        } else {
+            Which::All
+        };
+        let replacement = self.read_reg(Reg(args.0 + 1)).to_bytes();
+        let replacement = Replacement::parse(&replacement, escapes);
+        Ok(subst::substitute(regex, &replacement, which, subject, out)?)
+    }
+
+    fn regex_for(&mut self, pattern: Value<'a>) -> Value<'a> {
+        if pattern.is_regex() {
+            return pattern;
+        }
+        let bytes = pattern.to_bytes();
+        if let Some(regex) = self.dynamic_regex_cache.get(bytes.as_ref()) {
+            return regex.clone();
+        }
+        if self.dynamic_regex_cache.len() >= DYNAMIC_REGEX_CACHE_LIMIT {
+            self.dynamic_regex_cache.clear();
+        }
+        let regex = Value::new_regex(pattern.regex_source(self.mode).as_ref().into());
+        self.dynamic_regex_cache
+            .insert(bytes.into_owned(), regex.clone());
+        regex
     }
 
     /// Convenience wrapper to add errors from context metadata.
@@ -699,6 +850,13 @@ impl<'a> Interpreter<'a> {
     /// variable gets the same side effects as when the program assigns it.
     pub fn assign_variable(&mut self, var: Variable, value: &[u8]) -> Result<(), AssignError> {
         let val = Value::new_input_string(value.into());
+        let var = match var {
+            Variable::Ignorecase if self.mode == ExecMode::Posix => Variable::User(Identifier {
+                namespace: StaticInterner::awk_ident(),
+                literal: StaticInterner::intern_ident("IGNORECASE"),
+            }),
+            var => var,
+        };
         match BuiltInVar::try_from(&var) {
             Ok(sys) if !sys.is_always_scalar() => Err(AssignError::Array(sys.to_string())),
             Ok(sys) => {
