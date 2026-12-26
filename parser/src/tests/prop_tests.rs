@@ -46,6 +46,9 @@ fn test_parser_roundtrip_smoke_cases() {
         "{ a = 1; b = a + 2 }",
         "/pat/ { print $1, $2 }",
         "BEGIN { print \"hi\" }",
+        "{ x = 1 + (y in a) }",
+        "{ x = -y in a }",
+        "{ x = -(y in a) }",
     ];
     for source in cases {
         roundtrip_source(source)
