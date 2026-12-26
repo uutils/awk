@@ -435,48 +435,48 @@ impl Interpreter<'_> {
         } else {
             FlushBehavior::Block(DEFAULT_BLOCK_SIZE)
         };
-        let stdout = self.io.stdout();
-        self.io.set_flush(stdout, flush);
+        let stdout = self.vm.io.stdout();
+        self.vm.io.set_flush(stdout, flush);
     }
 
     pub const fn stdin_stream(&self) -> Option<StreamId> {
-        self.io.stdin()
+        self.vm.io.stdin()
     }
 
     pub const fn stdout_stream(&self) -> StreamId {
-        self.io.stdout()
+        self.vm.io.stdout()
     }
 
     pub const fn stderr_stream(&self) -> StreamId {
-        self.io.stderr()
+        self.vm.io.stderr()
     }
 
     pub const fn current_input_stream(&self) -> Option<StreamId> {
-        self.io.current_input()
+        self.vm.io.current_input()
     }
 
     pub fn flush_one(&mut self) -> Option<IoRequest> {
-        self.io.flush_one()
+        self.vm.io.flush_one()
     }
 
     pub fn flush_all(&mut self) -> IoRequest {
-        self.io.flush_all()
+        self.vm.io.flush_all()
     }
 
     pub fn flush_iter(&mut self) -> impl Iterator<Item = IoRequest> {
-        self.io.flush_iter()
+        self.vm.io.flush_iter()
     }
 
     pub const fn select_stdin(&mut self) -> Option<StreamId> {
-        self.io.select_stdin()
+        self.vm.io.select_stdin()
     }
 
     pub fn open_input_stream(&mut self) -> StreamId {
-        self.io.open_input()
+        self.vm.io.open_input()
     }
 
     pub fn close_input_stream(&mut self, id: StreamId) {
-        self.io.close_input(id);
+        self.vm.io.close_input(id);
     }
 
     /// Pushes a completion result for a read operation of the given stream to
@@ -485,7 +485,7 @@ impl Interpreter<'_> {
     /// stream's buffer. Ignores closed streams and ingests abandoned stream's
     /// data, returning [`None`] in either case.
     pub fn complete_read(&mut self, id: StreamId, res: io::Result<Vec<u8>>) -> Option<TaskId> {
-        let stream = self.io.get_mut_opt(id)?;
+        let stream = self.vm.io.get_mut_opt(id)?;
         stream.input.ingest(res);
         let waiter = stream.input.waiter.take()?;
         let task = self.tasks.get_mut(waiter.0)?;
@@ -507,7 +507,7 @@ impl Interpreter<'_> {
     ) -> Option<TaskId> {
         let err = match res {
             Ok(buf) => {
-                self.io.recycle(id, buf);
+                self.vm.io.recycle(id, buf);
                 None
             }
             Err(err) => Some(err),
@@ -544,13 +544,13 @@ impl Interpreter<'_> {
             None => 0,
         };
 
-        self.symbols.filename = Value::new_string(name.into());
-        self.symbols.errno = Value::new_int(errno);
-        self.symbols.fnr = Value::new_int(0);
+        self.vm.symbols.filename = Value::new_string(name.into());
+        self.vm.symbols.errno = Value::new_int(errno);
+        self.vm.symbols.fnr = Value::new_int(0);
         // Like gawk, BEGINFILE never sees the previous file's last record.
         // Without BEGINFILE, $0 survives an empty last file for END.
         if has_begin_file {
-            self.record.clear();
+            self.vm.record.clear();
         }
 
         // TODO: an open error isn't fatal when `PROCINFO` marks input as non-fatal.
@@ -563,7 +563,7 @@ impl Interpreter<'_> {
         current: TaskId,
         metadata: &[Option<MetaId>],
     ) -> crate::vm::Result<Option<Signal>> {
-        let Some(id) = self.io.current_input() else {
+        let Some(id) = self.vm.io.current_input() else {
             return Ok(Some(self.finish(
                 current,
                 CtrlSig::NextFile,
@@ -571,27 +571,31 @@ impl Interpreter<'_> {
             )));
         };
 
-        let input = &mut self.io.get_mut(id).input;
+        let input = &mut self.vm.io.get_mut(id).input;
         if input.read_in_flight() {
             debug_assert!(input.waiter.is_none());
             input.waiter = Some(current);
-            self.ctx.pending = Some(Pending::Read(id));
+            self.tasks[current.0].pending = Some(Pending::Read(id));
             return Ok(Some(Signal::Wait));
         }
         if let Some(err) = input.err.take() {
-            return Err(InterpreterError::Io(self.get_span_opt(metadata), err));
+            let pc = self.tasks[current.0].program_counter;
+            return Err(InterpreterError::Io(
+                self.vm.span_opt_at(pc, metadata),
+                err,
+            ));
         }
 
-        let mode = Splitter::new(&self.symbols.rs, self.mode);
+        let mode = Splitter::new(&self.vm.symbols.rs, self.vm.mode);
         if mode == Splitter::Regex {
             ensure_rs_regex(
                 &mut self.rs_regex_cache,
-                &self.symbols.rs.regex_source(self.mode),
+                &self.vm.symbols.rs.regex_source(self.vm.mode),
             );
         }
 
         if mode == Splitter::Paragraph && input.scan_start(mode) == 0 && skip_newlines(input) {
-            self.symbols.rt = Value::new_str(b"");
+            self.vm.symbols.rt = Value::new_str(b"");
         }
         let (data, eof, start) = (input.data(), input.eof(), input.scan_start(mode));
 
@@ -622,11 +626,17 @@ impl Interpreter<'_> {
                     unreachable!("populated above");
                 };
                 // A match touching the end may still grow.
-                match re.find_nonempty_match(data, self.mode) {
+                match re.find_nonempty_match(data, self.vm.mode) {
                     Ok(m) => m
                         .filter(|m| eof || m.end < data.len())
                         .map(|m| (m.start, m.end)),
-                    Err(e) => return Err(InterpreterError::Regex(self.get_span_opt(metadata), e)),
+                    Err(e) => {
+                        let pc = self.tasks[current.0].program_counter;
+                        return Err(InterpreterError::Regex(
+                            self.vm.span_opt_at(pc, metadata),
+                            e,
+                        ));
+                    }
                 }
             }
         };
@@ -646,15 +656,15 @@ impl Interpreter<'_> {
             input.set_scanned(mode, resume);
             let buf = input.take_read_buf();
             input.waiter = Some(current);
-            self.ctx.pending = Some(Pending::Read(id));
+            self.tasks[current.0].pending = Some(Pending::Read(id));
             return Ok(Some(Signal::Suspend(IoRequest::Read { id, buf })));
         };
-        self.record.write_new().extend_from_slice(&data[..len]);
-        self.symbols.rt = rt_value(&data[len..end]);
+        self.vm.record.write_new().extend_from_slice(&data[..len]);
+        self.vm.symbols.rt = rt_value(&data[len..end]);
         input.consume(end);
         // TODO: optimize and make more ergonomic
-        self.symbols.nr = &self.symbols.nr + &Value::new_int(1);
-        self.symbols.fnr = &self.symbols.fnr + &Value::new_int(1);
+        self.vm.symbols.nr = &self.vm.symbols.nr + &Value::new_int(1);
+        self.vm.symbols.fnr = &self.vm.symbols.fnr + &Value::new_int(1);
         Ok(None)
     }
 }

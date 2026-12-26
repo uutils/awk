@@ -16,10 +16,12 @@
 use parser::{AriadneSpan, BuiltinFunction};
 use rc_vec::RcVec as Vec;
 
+#[cfg(test)]
+use crate::vm::Interpreter;
 use crate::{
     InterpreterError,
     vm::{
-        Interpreter,
+        Ctx, Record,
         types::{Value, str_to_num},
     },
 };
@@ -48,10 +50,21 @@ impl BuiltinError {
     }
 }
 
+#[cfg(test)]
 impl<'a> Interpreter<'a> {
+    pub(crate) fn call_builtin(
+        &self,
+        fun: BuiltinFunction,
+        args: &[Value<'a>],
+    ) -> Result<Value<'a>, BuiltinError> {
+        call_builtin(&self.vm.record, fun, args)
+    }
+}
+
+impl<'a> Ctx<'_, 'a> {
     /// Dispatch a built-in function over `args`.
     ///
-    /// Kept on [`Interpreter`] so future builtins can use `ExecMode`, I/O, and
+    /// Kept on [`Ctx`] so future builtins can use `ExecMode`, I/O, and
     /// other VM state without reshaping the call site. Currently `&self` is
     /// enough; switch to `&mut self` (and copy/own args at the call site) when
     /// a builtin needs to mutate the VM.
@@ -60,79 +73,83 @@ impl<'a> Interpreter<'a> {
         fun: BuiltinFunction,
         args: &[Value<'a>],
     ) -> Result<Value<'a>, BuiltinError> {
-        match fun {
-            BuiltinFunction::Int => Ok(Value::new_num(
-                require_args(args, 1, 1)?[0].to_num().trunc(),
-            )),
-            BuiltinFunction::Sqrt => {
-                Ok(Value::new_num(require_args(args, 1, 1)?[0].to_num().sqrt()))
-            }
-            BuiltinFunction::Exp => Ok(Value::new_num(require_args(args, 1, 1)?[0].to_num().exp())),
-            BuiltinFunction::Log => Ok(Value::new_num(require_args(args, 1, 1)?[0].to_num().ln())),
-            BuiltinFunction::Sin => Ok(Value::new_num(require_args(args, 1, 1)?[0].to_num().sin())),
-            BuiltinFunction::Cos => Ok(Value::new_num(require_args(args, 1, 1)?[0].to_num().cos())),
-            BuiltinFunction::Atan2 => {
-                let args = require_args(args, 2, 2)?;
-                Ok(Value::new_num(args[0].to_num().atan2(args[1].to_num())))
-            }
-            BuiltinFunction::Length => self.builtin_length(args),
-            BuiltinFunction::Index => index(args),
-            BuiltinFunction::Substr => substr(args),
-            BuiltinFunction::Toupper => Ok(map_string(require_args(args, 1, 1)?, |b| {
-                b.to_ascii_uppercase()
-            })),
-            BuiltinFunction::Tolower => Ok(map_string(require_args(args, 1, 1)?, |b| {
-                b.to_ascii_lowercase()
-            })),
-            BuiltinFunction::And => bitwise_variadic(args, |a, b| a & b),
-            BuiltinFunction::Or => bitwise_variadic(args, |a, b| a | b),
-            BuiltinFunction::Xor => bitwise_variadic(args, |a, b| a ^ b),
-            BuiltinFunction::Compl => {
-                let n = to_bits(&require_args(args, 1, 1)?[0])?;
-                Ok(Value::new_num((BIT_MASK ^ n) as f64))
-            }
-            BuiltinFunction::Lshift => shift(args, true),
-            BuiltinFunction::Rshift => shift(args, false),
-            BuiltinFunction::Strtonum => {
-                Ok(Value::new_num(strtonum(&require_args(args, 1, 1)?[0])))
-            }
-            BuiltinFunction::Typeof => Ok(require_args(args, 1, 1)?[0].type_of()),
-            BuiltinFunction::Isarray => {
-                let v = &require_args(args, 1, 1)?[0];
-                Ok(Value::new_int(v.is_array() as i32))
-            }
-            // Placeholders — call glue and dispatch exist; bodies come later.
-            BuiltinFunction::Split
-            | BuiltinFunction::Sub
-            | BuiltinFunction::Gsub
-            | BuiltinFunction::Match
-            | BuiltinFunction::Sprintf
-            | BuiltinFunction::Gensub
-            | BuiltinFunction::Patsplit
-            | BuiltinFunction::Close
-            | BuiltinFunction::Fflush
-            | BuiltinFunction::System
-            | BuiltinFunction::Rand
-            | BuiltinFunction::Srand
-            | BuiltinFunction::Systime
-            | BuiltinFunction::Mktime
-            | BuiltinFunction::Strftime
-            | BuiltinFunction::Asort
-            | BuiltinFunction::Asorti => todo!("built-in {fun}"),
-        }
+        call_builtin(&self.vm.record, fun, args)
     }
+}
 
-    fn builtin_length(&self, args: &[Value<'a>]) -> Result<Value<'a>, BuiltinError> {
-        match args {
-            [] => {
-                // `length()` — length of `$0`. Unassigned/`$0` before input → 0.
-                Ok(Value::new_num(
-                    value_length(&Value::new_str(self.record.raw())) as f64,
-                ))
-            }
-            [v] => Ok(Value::new_num(value_length(v) as f64)),
-            _ => Err(BuiltinError::Arity { expected: 1, given: args.len() as u8 }),
+fn call_builtin<'a>(
+    record: &Record,
+    fun: BuiltinFunction,
+    args: &[Value<'a>],
+) -> Result<Value<'a>, BuiltinError> {
+    match fun {
+        BuiltinFunction::Int => Ok(Value::new_num(
+            require_args(args, 1, 1)?[0].to_num().trunc(),
+        )),
+        BuiltinFunction::Sqrt => Ok(Value::new_num(require_args(args, 1, 1)?[0].to_num().sqrt())),
+        BuiltinFunction::Exp => Ok(Value::new_num(require_args(args, 1, 1)?[0].to_num().exp())),
+        BuiltinFunction::Log => Ok(Value::new_num(require_args(args, 1, 1)?[0].to_num().ln())),
+        BuiltinFunction::Sin => Ok(Value::new_num(require_args(args, 1, 1)?[0].to_num().sin())),
+        BuiltinFunction::Cos => Ok(Value::new_num(require_args(args, 1, 1)?[0].to_num().cos())),
+        BuiltinFunction::Atan2 => {
+            let args = require_args(args, 2, 2)?;
+            Ok(Value::new_num(args[0].to_num().atan2(args[1].to_num())))
         }
+        BuiltinFunction::Length => builtin_length(record, args),
+        BuiltinFunction::Index => index(args),
+        BuiltinFunction::Substr => substr(args),
+        BuiltinFunction::Toupper => Ok(map_string(require_args(args, 1, 1)?, |b| {
+            b.to_ascii_uppercase()
+        })),
+        BuiltinFunction::Tolower => Ok(map_string(require_args(args, 1, 1)?, |b| {
+            b.to_ascii_lowercase()
+        })),
+        BuiltinFunction::And => bitwise_variadic(args, |a, b| a & b),
+        BuiltinFunction::Or => bitwise_variadic(args, |a, b| a | b),
+        BuiltinFunction::Xor => bitwise_variadic(args, |a, b| a ^ b),
+        BuiltinFunction::Compl => {
+            let n = to_bits(&require_args(args, 1, 1)?[0])?;
+            Ok(Value::new_num((BIT_MASK ^ n) as f64))
+        }
+        BuiltinFunction::Lshift => shift(args, true),
+        BuiltinFunction::Rshift => shift(args, false),
+        BuiltinFunction::Strtonum => Ok(Value::new_num(strtonum(&require_args(args, 1, 1)?[0]))),
+        BuiltinFunction::Typeof => Ok(require_args(args, 1, 1)?[0].type_of()),
+        BuiltinFunction::Isarray => {
+            let v = &require_args(args, 1, 1)?[0];
+            Ok(Value::new_int(v.is_array() as i32))
+        }
+        // Placeholders — call glue and dispatch exist; bodies come later.
+        BuiltinFunction::Split
+        | BuiltinFunction::Sub
+        | BuiltinFunction::Gsub
+        | BuiltinFunction::Match
+        | BuiltinFunction::Sprintf
+        | BuiltinFunction::Gensub
+        | BuiltinFunction::Patsplit
+        | BuiltinFunction::Close
+        | BuiltinFunction::Fflush
+        | BuiltinFunction::System
+        | BuiltinFunction::Rand
+        | BuiltinFunction::Srand
+        | BuiltinFunction::Systime
+        | BuiltinFunction::Mktime
+        | BuiltinFunction::Strftime
+        | BuiltinFunction::Asort
+        | BuiltinFunction::Asorti => todo!("built-in {fun}"),
+    }
+}
+
+fn builtin_length<'a>(record: &Record, args: &[Value<'a>]) -> Result<Value<'a>, BuiltinError> {
+    match args {
+        [] => {
+            // `length()` — length of `$0`. Unassigned/`$0` before input → 0.
+            Ok(Value::new_num(
+                value_length(&Value::new_str(record.raw())) as f64
+            ))
+        }
+        [v] => Ok(Value::new_num(value_length(v) as f64)),
+        _ => Err(BuiltinError::Arity { expected: 1, given: args.len() as u8 }),
     }
 }
 
