@@ -158,6 +158,30 @@ fn jump_targets(cg: &CodeGen) -> Vec<IxWidth> {
 }
 
 #[test]
+fn bare_regex_argument_is_not_matched_against_the_record() {
+    for (source, matches) in [
+        ("{ sub(/a/, x) }", 0),
+        ("{ gsub(/a/, x, y) }", 0),
+        ("{ gensub(/a/, x, 1) }", 0),
+        ("{ match(x, /a/) }", 0),
+        ("{ match(/a/, x) }", 1),
+        ("{ sub((/a/), x) }", 1),
+        ("{ sub(/a/, /b/) }", 1),
+        ("{ tolower(/a/) }", 1),
+    ] {
+        with_lower(source, |cg| {
+            let is_match = |i: &&Instruction| matches!(i, Instruction::Matches { .. });
+            assert_eq!(
+                cg.bc.code.iter().filter(is_match).count(),
+                matches,
+                "{source}:\n{}",
+                cg.bc
+            );
+        });
+    }
+}
+
+#[test]
 fn break_in_while_jumps_past_loop() {
     with_lower("BEGIN { while (1) { break } }", |cg| {
         let targets = jump_targets(cg);

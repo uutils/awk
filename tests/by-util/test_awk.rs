@@ -2953,3 +2953,305 @@ fn printf_digits_after_a_star_in_posix_mode() {
             .stdout_only("   42|00042|%.*5d|");
     }
 }
+
+#[test]
+fn string_pattern_is_a_dynamic_regex() {
+    for (program, input, expected) in [
+        (r#"$0 ~ "a""#, "abc\n", "abc\n"),
+        (r#"{ if ($0 ~ "b+") print "y" }"#, "abc\n", "y\n"),
+        (r#"$0 ~ "a\\+b""#, "a+b\n", "a+b\n"),
+        (r#"$0 ~ "\\.""#, "a.b\naxb\n", "a.b\n"),
+        (r#"$0 ~ "a\\tb""#, "a\tb\natb\n", "a\tb\n"),
+        (r#"$0 !~ "z""#, "abc\n", "abc\n"),
+        (r#"$0 !~ "b""#, "abc\n", ""),
+        (r#"{ x = "^a"; if ($0 ~ x) print "m" }"#, "abc\n", "m\n"),
+        (
+            r#"$0 ~ "[0-9]$" { print "n:" $0 }"#,
+            "a1\nb2\nc\n",
+            "n:a1\nn:b2\n",
+        ),
+        (r"{ print ($0 ~ 1), ($0 !~ 1) }", "a1\n", "1 0\n"),
+    ] {
+        ucmd()
+            .arg(program)
+            .pipe_in(input)
+            .succeeds()
+            .stdout_is(expected);
+    }
+}
+
+#[test]
+fn dynamic_regex_cache_keeps_results_past_its_limit() {
+    ucmd()
+        .arg(r#"BEGIN { for (i = 0; i < 600; i++) if (("x" i) ~ ("^x" i "$")) n++; print n }"#)
+        .succeeds()
+        .stdout_is("600\n");
+    ucmd()
+        .arg(r#"BEGIN { for (i = 0; i < 1000; i++) if ("a" ~ "a") n++; print n }"#)
+        .succeeds()
+        .stdout_is("1000\n");
+}
+
+#[test]
+fn invalid_dynamic_regex_fails() {
+    ucmd()
+        .arg(r#"BEGIN { print ("a" ~ "(") }"#)
+        .fails_with_code(2);
+}
+
+fn check_begin(options: &[&str], cases: &[(&str, &str)]) {
+    for (body, expected) in cases {
+        ucmd()
+            .args(options)
+            .arg(format!("BEGIN {{ {body} }}"))
+            .succeeds()
+            .stdout_only(format!("{expected}\n"));
+    }
+}
+
+#[test]
+fn ignorecase_applies_to_regex_matching() {
+    check_begin(
+        &[],
+        &[
+            (
+                r#"IGNORECASE = 1; print "ABC" ~ /b/, "ABC" ~ "b", "ABC" !~ /b/"#,
+                "1 1 0",
+            ),
+            (
+                r#"for (i = 0; i < 4; i++) { IGNORECASE = i % 2; printf "%d", "A" ~ /a/ } print """#,
+                "0101",
+            ),
+            (
+                r#"IGNORECASE = "0"; print "A" ~ /a/; IGNORECASE = ""; print "A" ~ /a/"#,
+                "1\n0",
+            ),
+        ],
+    );
+    check_begin(
+        &["-v", "IGNORECASE=0"],
+        &[(r#"print "A" ~ /a/, IGNORECASE"#, "0 0")],
+    );
+    check_begin(
+        &["--traditional"],
+        &[(r#"IGNORECASE = 1; print "A" ~ /a/"#, "0")],
+    );
+}
+
+#[test]
+fn ignorecase_is_an_ordinary_variable_in_posix_and_traditional_modes() {
+    for mode in ["--posix", "--traditional"] {
+        for (program, expected) in [
+            (
+                r#"BEGIN { IGNORECASE["a"] = 1; for (k in IGNORECASE) print k, IGNORECASE[k] }"#,
+                "a 1\n",
+            ),
+            (
+                "function f(IGNORECASE) { return IGNORECASE + 1 } BEGIN { print f(4) }",
+                "5\n",
+            ),
+            (
+                "function IGNORECASE() { return 7 } BEGIN { print IGNORECASE() }",
+                "7\n",
+            ),
+            (
+                "BEGIN { print length(IGNORECASE), IGNORECASE + 0 }",
+                "0 0\n",
+            ),
+            (
+                r#"BEGIN { IGNORECASE = 1; print "A" ~ /a/, IGNORECASE }"#,
+                "0 1\n",
+            ),
+        ] {
+            ucmd()
+                .args(&[mode, program])
+                .succeeds()
+                .stdout_only(expected);
+        }
+        ucmd()
+            .args(&[
+                mode,
+                "-v",
+                "IGNORECASE=5",
+                r#"BEGIN { print IGNORECASE, "A" ~ /a/; IGNORECASE++; print IGNORECASE }"#,
+            ])
+            .succeeds()
+            .stdout_only("5 0\n6\n");
+    }
+}
+
+#[test]
+fn ignorecase_is_a_special_variable_by_default() {
+    for (program, code) in [
+        (r#"BEGIN { IGNORECASE["a"] = 1 }"#, 2),
+        (
+            "function f(IGNORECASE) { return 1 } BEGIN { print f(4) }",
+            1,
+        ),
+        ("function IGNORECASE() { return 7 } BEGIN { print 1 }", 1),
+    ] {
+        ucmd().arg(program).fails_with_code(code).no_stdout();
+    }
+}
+
+#[test]
+fn match_sets_rstart_and_rlength() {
+    check_begin(
+        &[],
+        &[
+            (r#"print match("foobar", "o+"), RSTART, RLENGTH"#, "2 2 2"),
+            (r#"print match("foobar", /o+/), RSTART, RLENGTH"#, "2 2 2"),
+            (r#"print match("foobar", /z/), RSTART, RLENGTH"#, "0 0 -1"),
+            (r#"print match("foobar", ""), RSTART, RLENGTH"#, "1 1 0"),
+            (r#"print match("", ""), RSTART, RLENGTH"#, "1 1 0"),
+            (r#"print match("", "a"), RSTART, RLENGTH"#, "0 0 -1"),
+            (r#"print match("abc", /$/), RSTART, RLENGTH"#, "4 4 0"),
+            (r#"print match("abc", /x*$/), RSTART, RLENGTH"#, "4 4 0"),
+            (
+                r#"print match("xabcab", /ab|abc/), RSTART, RLENGTH"#,
+                "2 2 3",
+            ),
+            (
+                r#"print match("a\nb", /^b/), match("a\nb", /a$/), match("a\nb", /a.b/)"#,
+                "0 0 1",
+            ),
+            (r#"print match("a\0b", "\0"), RSTART, RLENGTH"#, "2 2 1"),
+            (
+                r#"match("a", "a"); print typeof(RSTART), typeof(RLENGTH), typeof(match("a", "a"))"#,
+                "number number number",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn match_takes_the_value_of_its_arguments() {
+    check_begin(
+        &[],
+        &[
+            (r"print match(12345, 34), RSTART, RLENGTH", "3 3 2"),
+            (r"x = 1e6; print match(x, /0+/), RLENGTH", "2 6"),
+            (r#"print match("abc", u), RSTART, RLENGTH"#, "1 1 0"),
+            (r"print match(u, /^$/), RSTART, RLENGTH", "1 1 0"),
+            (r#"x = "aab"; print match(x, x = "b"), RSTART"#, "3 3"),
+            (r#"r = "b"; print match("abb", r r), RLENGTH"#, "2 2"),
+            (r#"NF = 3; print match(NF, 3), match("abc", NF)"#, "1 0"),
+            (r#"r = @/o+/; print match("foo", r), RLENGTH"#, "2 2"),
+            (r#"print match("foo", @/o/)"#, "2"),
+            (r#"print match("a.b", "\\."), match("a.b", /\./)"#, "2 2"),
+            (
+                r#"print match("ab\\cd", /\\/), match("ab\\cd", "\\\\")"#,
+                "3 3",
+            ),
+            (r#"print match("a/b", /\//), match("a/b", "/")"#, "2 2"),
+        ],
+    );
+}
+
+#[test]
+fn match_regex_literal_is_only_the_pattern_on_its_own() {
+    for (program, expected) in [
+        ("{ print match(\"abar\", /bar/) }", "2\n"),
+        ("{ print match(\"a1\", (/bar/)) }", "2\n"),
+        ("{ print match(\"a1\", 1 ? /bar/ : 0) }", "2\n"),
+        ("{ print match(\"a0\", !/bar/) }", "2\n"),
+    ] {
+        ucmd()
+            .arg(program)
+            .pipe_in("foo bar\n")
+            .succeeds()
+            .stdout_only(expected);
+    }
+}
+
+#[test]
+fn match_side_effects_follow_evaluation_order() {
+    check_begin(
+        &[],
+        &[
+            (
+                r#"RSTART = match("xxab", "ab"); print RSTART, RLENGTH"#,
+                "3 2",
+            ),
+            (r#"print match("ab", "b") RSTART"#, "22"),
+            (
+                r#"RSTART = 7; print RSTART match("ab", "a"); print RSTART, match("ab", "b"), RSTART"#,
+                "71\n1 2 2",
+            ),
+            (
+                r#"RLENGTH = 5; print RLENGTH - match("zz", "b"), RLENGTH"#,
+                "5 -1",
+            ),
+            (
+                r#"while (match(s = s "x", /^x{1,3}$/)) n++; print n, RSTART, RLENGTH"#,
+                "3 0 -1",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn match_works_with_the_record_and_substr() {
+    for (program, expected) in [
+        (
+            "match($0, /b.r/) { print substr($0, RSTART, RLENGTH) }",
+            "bar\n",
+        ),
+        ("{ $3 = \"abc\"; print match($0, $3), RSTART }", "9 9\n"),
+        ("END { print match($0, \"bar\"), RLENGTH }", "5 3\n"),
+    ] {
+        ucmd()
+            .arg(program)
+            .pipe_in("foo bar 10\n")
+            .succeeds()
+            .stdout_only(expected);
+    }
+}
+
+#[test]
+fn invalid_match_calls_fail() {
+    for body in [
+        r#"match("abc")"#,
+        r#"match("abc", "b", a, c)"#,
+        r#"a[1]; match(a, "b")"#,
+        r#"a[1]; match("b", a)"#,
+        r#"a[1][1]; match(a[1], "b")"#,
+        r#"a[1][1]; match("b", a[1])"#,
+        r#"match("b", "(")"#,
+        r#"match("b", "[")"#,
+    ] {
+        ucmd()
+            .arg(format!("BEGIN {{ {body}; print \"not reached\" }}"))
+            .fails_with_code(2)
+            .no_stdout()
+            .stderr_does_not_contain("panicked");
+    }
+}
+
+#[test]
+fn match_dynamic_regexes_past_the_cache_limit() {
+    check_begin(
+        &[],
+        &[(
+            r#"for (i = 0; i < 600; i++) if (match("x" i, i "$") == 2 && RLENGTH == length(i)) n++; print n"#,
+            "600",
+        )],
+    );
+}
+
+#[test]
+fn match_honors_ignorecase() {
+    check_begin(
+        &[],
+        &[
+            (
+                r#"IGNORECASE = 1; print match("fOO", /oo/), match("fOO", "oo"), RLENGTH"#,
+                "2 2 2",
+            ),
+            (
+                r#"for (i = 0; i < 4; i++) { IGNORECASE = i % 2; printf "%d", match("xA", "a") } print """#,
+                "0202",
+            ),
+        ],
+    );
+}

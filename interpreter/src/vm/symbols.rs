@@ -91,10 +91,10 @@ pub struct SymbolTable<'a> {
     pub(super) rt: Value<'a>,
     /// Start index (1-based) of the last `match()` hit; `0` if none. Set by
     /// `match()`.
-    pub(super) rstart: Value<'a>,
+    pub(crate) rstart: Value<'a>,
     /// Length of the last `match()` hit (`-1` after a failed match). Set by
     /// `match()`.
-    pub(super) rlength: Value<'a>,
+    pub(crate) rlength: Value<'a>,
     /// Subscript separator for multi-dimensional array keys. Default `"\034"`.
     /// Read when building compound array indices.
     pub(super) subsep: Value<'a>,
@@ -286,6 +286,10 @@ impl<'a> SymbolTable<'a> {
         self.user.get_id(name)
     }
 
+    pub fn ignore_case(&self, mode: ExecMode) -> bool {
+        mode != ExecMode::Posix && self.ignorecase.to_bool()
+    }
+
     pub fn get_btin(&self, var: BuiltInVar) -> &Value<'a> {
         match var {
             BuiltInVar::Nr => &self.nr,
@@ -305,6 +309,7 @@ impl<'a> SymbolTable<'a> {
             BuiltInVar::Ofmt => &self.ofmt,
             BuiltInVar::Rstart => &self.rstart,
             BuiltInVar::Rlength => &self.rlength,
+            BuiltInVar::Ignorecase => &self.ignorecase,
             _ => todo!(),
         }
     }
@@ -328,6 +333,7 @@ impl<'a> SymbolTable<'a> {
             BuiltInVar::Ofmt => &mut self.ofmt,
             BuiltInVar::Rstart => &mut self.rstart,
             BuiltInVar::Rlength => &mut self.rlength,
+            BuiltInVar::Ignorecase => &mut self.ignorecase,
             _ => todo!(),
         }
     }

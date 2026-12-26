@@ -702,6 +702,26 @@ fn test_parser_regex_matching() {
 }
 
 #[test]
+fn test_parser_sub_targets() {
+    let source = r#"
+        { sub(/a/, "b", x) }
+        { gsub(/a/, "b", $1) }
+        { gsub(/a/, y) }
+        { gensub(/a/, "b", x) }
+        { gensub(/a/, "b", "g", x) }
+    "#;
+    test_parser!(source => {
+        rules: [
+            s![(body (Sub /a/ "b", awk::x))],
+            s![(body (Gsub /a/ "b", (Record 1)))],
+            s![(body (Gsub /a/ awk::y))],
+            s![(body (Gensub /a/ "b" awk::x))],
+            s![(body (Gensub /a/ "b" "g" awk::x))],
+        ],
+    });
+}
+
+#[test]
 fn test_parser_function_calls() {
     let source = r#"
         { foo(1, 2) }
