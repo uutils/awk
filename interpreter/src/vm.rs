@@ -44,7 +44,7 @@ use crate::{
         lower::{Bytecode, CodeGen},
     },
     vm::{
-        io::{IoRequest, IoResponse, StreamId},
+        io::{InputBuf, IoRequest, IoResponse, Separator, StreamId},
         symbols::Record,
         types::Value,
     },
@@ -86,10 +86,9 @@ pub struct Interpreter<'a> {
     global_reg_hwm: RegWidth,
     pub(crate) symbols: SymbolTable<'a>,
     pub(crate) record: Record,
-    /// Unconsumed input left after a regexp `RS` match; cleared on each new file.
-    rs_leftover: StdVec<u8>,
-    /// Cached regexp `Value` for multi-character `RS`; invalidated when `RS` changes.
-    rs_regex_cache: Option<Value<'a>>,
+    /// Input from the current file not yet read as records; cleared on each new file.
+    input: InputBuf,
+    separator: Separator<'a>,
     consts: Consts<'a>,
     io: IoTable,
     mode: ExecMode,
@@ -222,10 +221,10 @@ impl<'a> Interpreter<'a> {
         Self {
             ctx: Task::empty(),
             global_reg_hwm: code.regs.hwm,
+            separator: Separator::new(&code.symbols.rs, mode),
             symbols: code.symbols,
             record: Record::new(),
-            rs_leftover: StdVec::new(),
-            rs_regex_cache: None,
+            input: InputBuf::default(),
             consts: code.consts,
             io: IoTable::new(),
             mode,
@@ -754,7 +753,10 @@ impl<'a> Interpreter<'a> {
                 self.record
                     .enable_fs_splitting(&val, &self.symbols.rs, self.mode);
             }
-            BuiltInVar::Rs => self.record.sync_rs_splitting(&val),
+            BuiltInVar::Rs => {
+                self.record.sync_rs_splitting(&val);
+                self.separator = Separator::new(&val, self.mode);
+            }
             BuiltInVar::Fpat => self.record.enable_fpat_splitting(),
             BuiltInVar::Fieldwidths => self
                 .record

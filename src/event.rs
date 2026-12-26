@@ -6,7 +6,7 @@
 use std::{
     convert::Infallible,
     fs::File,
-    io::{self, BufRead, BufReader, IsTerminal, Read, Result, StdinLock, Write, stderr, stdin},
+    io::{self, IsTerminal, Read, Result, Stdin, Write, stderr, stdin},
     mem::ManuallyDrop,
     path::Path,
     process::exit,
@@ -161,20 +161,18 @@ impl<'a, 'b> AwkRt<'a, 'b> {
             return Ok(());
         }
 
-        let mut reader = BufReader::new(ReadSource::None);
-
         while let Some(item) = self.queue.split_off_first() {
             let (path, res) = match item {
                 ArgQueueItem::File(path) => {
                     (Some(path.as_path()), File::open(path).map(ReadSource::File))
                 }
-                ArgQueueItem::Stdio => (None, Ok(ReadSource::Stdin(stdin().lock()))),
+                ArgQueueItem::Stdio => (None, Ok(ReadSource::Stdin(stdin()))),
                 ArgQueueItem::Assignment(KeyValue { .. }) => {
                     // TODO assign variable
                     continue;
                 }
             };
-            let src = match res {
+            let mut reader = match res {
                 Ok(src) => {
                     if self.begin_file_event_loop(path, None)? {
                         continue;
@@ -187,9 +185,6 @@ impl<'a, 'b> AwkRt<'a, 'b> {
                 }
             };
 
-            reader.consume(reader.buffer().len());
-            *reader.get_mut() = src;
-
             // File event loop: read record, wrap rule event loop, endfile.
             while self.intrp.read_record(&mut reader)? {
                 match self.drive(range.clone())? {
@@ -199,7 +194,7 @@ impl<'a, 'b> AwkRt<'a, 'b> {
                 }
             }
             self.end_file_event_loop()?;
-            *reader.get_mut() = ReadSource::None; // close file before opening next one
+            drop(reader); // close file before opening next one
         }
         Ok(())
     }
@@ -266,18 +261,16 @@ const fn misplaced_ctrl_sig(sig: &CtrlSig, rule: &'static str) -> EventError {
     EventError::MisplacedCtrlSig { stmt, rule }
 }
 
-enum ReadSource<'a> {
-    Stdin(StdinLock<'a>),
+enum ReadSource {
+    Stdin(Stdin),
     File(File),
-    None,
 }
 
-impl Read for ReadSource<'_> {
+impl Read for ReadSource {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         match self {
             Self::File(f) => f.read(buf),
             Self::Stdin(f) => f.read(buf),
-            Self::None => Ok(0),
         }
     }
 }

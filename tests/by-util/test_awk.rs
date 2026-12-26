@@ -1658,6 +1658,28 @@ fn fieldwidths_basic_split() {
 }
 
 #[test]
+fn paragraph_mode_input_of_only_newlines_has_no_records() {
+    ucmd()
+        .arg(r#"BEGIN { RS = "" } { print "R" $0 } END { print NR, FNR, "[" RT "]" }"#)
+        .pipe_in("\n\n\n")
+        .succeeds()
+        .stdout_only("0 0 []\n");
+}
+
+#[test]
+fn rt_keeps_the_last_separator_at_end_of_input() {
+    for rs in ["\\n", "[\\n]+"] {
+        ucmd()
+            .arg(format!(
+                r#"BEGIN {{ RS = "{rs}" }} END {{ print NR, "[" RT "]" }}"#
+            ))
+            .pipe_in("a\nb\n")
+            .succeeds()
+            .stdout_only("2 [\n]\n");
+    }
+}
+
+#[test]
 fn fieldwidths_partial_and_short_records() {
     ucmd()
         .arg(
