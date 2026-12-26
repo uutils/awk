@@ -109,11 +109,15 @@ impl<'a, 'b> Pratt<'a, 'b> {
                         let node_span = lex.span().since(expr_anchor);
                         Expr::node(op.expr(place), self.parser, node_span)
                     }
-                    Err(lhs) => {
+                    Err(expr) => {
+                        if BinaryOperator::Concat.binding_power().0 < min_bp {
+                            lhs = expr;
+                            break;
+                        }
                         let rhs = self.parse_prefix(lex)?;
                         let node_span = lex.span().since(expr_anchor);
                         Expr::node(
-                            BinaryOperator::Concat.expr(lhs, rhs),
+                            BinaryOperator::Concat.expr(expr, rhs),
                             self.parser,
                             node_span,
                         )
@@ -290,14 +294,7 @@ impl<'a, 'b> Pratt<'a, 'b> {
         let anchor = lex.span().start;
         let keyword_span = lex.span();
         self.typed_regex = false;
-        let place = if lex.peek_with(Token::is_place) {
-            Some(Place::try_lower_from(self.parse_redirection(lex)?))
-        } else {
-            None
-        }
-        .transpose(); // trick to simplify checks.
-
-        match place {
+        match self.parse_getline_target(lex)? {
             // Nonsensical expression; gawk just assumes concatenation.
             Err(expr) => {
                 let getline = Expr::node(
@@ -314,7 +311,8 @@ impl<'a, 'b> Pratt<'a, 'b> {
             }
             Ok(place) => {
                 if lex.consume(&Token::LesserThan) {
-                    let file = self.parse_expression(lex, BinaryOperator::Lt.binding_power().1)?;
+                    let file =
+                        self.parse_expression(lex, BinaryOperator::Concat.binding_power().1)?;
                     let node_span = lex.span().since(anchor);
                     Ok(Expr::node(
                         ExprNode::Getline(Getline::FromFile(place, file)),
@@ -581,38 +579,46 @@ impl<'a, 'b> Pratt<'a, 'b> {
         })?;
         let getline_span = lex.span();
 
-        if lex.peek_with(Token::is_place) {
-            let expr = self.parse_redirection(lex)?;
-            match Place::try_lower_from(expr) {
-                Ok(place) => {
-                    let node_span = lex.span().since(expr_anchor);
-                    Ok(Expr::node(
-                        op.expr_getline(Some(place), lhs),
-                        self.parser,
-                        node_span,
-                    ))
-                }
-                Err(expr) => {
-                    let pipe = Expr::node(
-                        op.expr_getline(None, lhs),
-                        self.parser,
-                        getline_span.since(expr_anchor),
-                    );
-                    let node_span = lex.span().since(expr_anchor);
-                    Ok(Expr::node(
-                        BinaryOperator::Concat.expr(pipe, expr),
-                        self.parser,
-                        node_span,
-                    ))
-                }
+        match self.parse_getline_target(lex)? {
+            Ok(place) => {
+                let node_span = lex.span().since(expr_anchor);
+                Ok(Expr::node(
+                    op.expr_getline(place, lhs),
+                    self.parser,
+                    node_span,
+                ))
             }
-        } else {
-            let node_span = getline_span.since(expr_anchor);
-            Ok(Expr::node(
-                op.expr_getline(None, lhs),
-                self.parser,
-                node_span,
-            ))
+            Err(expr) => {
+                let pipe = Expr::node(
+                    op.expr_getline(None, lhs),
+                    self.parser,
+                    getline_span.since(expr_anchor),
+                );
+                let node_span = lex.span().since(expr_anchor);
+                Ok(Expr::node(
+                    BinaryOperator::Concat.expr(pipe, expr),
+                    self.parser,
+                    node_span,
+                ))
+            }
+        }
+    }
+
+    fn parse_getline_target(
+        &mut self,
+        lex: &mut Lexer<'a>,
+    ) -> Result<std::result::Result<Option<Place<'a>>, Expr<'a>>> {
+        if !lex.peek_with(Token::is_place) {
+            return Ok(Ok(None));
+        }
+        let anchor = lex.peeked_span()?.start;
+        let expr = self.parse_expression(lex, ArrayOperator::Index.binding_power().0)?;
+        match Place::try_lower_from(expr) {
+            Ok(place) => Ok(Ok(Some(place))),
+            Err(expr) => {
+                let min_bp = BinaryOperator::Concat.binding_power().1;
+                self.fold_rhs(lex, expr, anchor, min_bp, |_| false).map(Err)
+            }
         }
     }
 
