@@ -361,10 +361,11 @@ impl<'a, 'b> Pratt<'a, 'b> {
                 lex.span().since(anchor),
             ))
         } else if let Some(placing) = next.maps_to_placing_call() {
-            // attempt to parse the last argument as a place, elsewhere fall
+            // attempt to parse the target argument as a place, elsewhere fall
             // back to regular built-in functions.
             self.parser.parse_function_call::<false>(lex, |mut args| {
-                let Some(target) = args.pop() else {
+                let has_target = args.len() == usize::from(placing.reg_arity()) + 1;
+                let Some(target) = has_target.then(|| args.pop()).flatten() else {
                     return ExprNode::BuiltinCall(placing.into(), args);
                 };
                 match Place::try_lower_from(target) {

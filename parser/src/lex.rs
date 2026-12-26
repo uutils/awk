@@ -349,7 +349,7 @@ impl TokenExt for Token {
     fn maps_to_placing_call(self) -> Option<PlacingFunction> {
         match self {
             Self::Sub => Some(PlacingFunction::Sub),
-            Self::Gensub => Some(PlacingFunction::Gsub),
+            Self::Gsub => Some(PlacingFunction::Gsub),
             _ => None,
         }
     }
