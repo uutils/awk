@@ -1005,6 +1005,9 @@ impl<'a> CodeGen<'a> {
     ) {
         let (mut this, (start, end)) = self.alloc_reg_range(fun, args);
         match place {
+            Place::Record(Expr::Leaf(Atom::Integer(0), _)) => {
+                this.emit(Instruction::IntrinsicCall { dest, start, end, fun: fun.into() });
+            }
             // Variable fast path.
             Place::Variable(var) => {
                 let (place, ty) = TypedPlace::new_var(&mut this, var).into_place();
@@ -1017,7 +1020,12 @@ impl<'a> CodeGen<'a> {
                 let src = TypedPlace::new_reg(tmp);
                 let (place_arg, ty) = src.into_place();
 
-                this.load_resolved(resolved, place, tmp);
+                if let ResolvedPlace::Record(reg) = resolved {
+                    let (arg, ty) = TypedArg::new_reg(reg).into_arg();
+                    this.emit(Instruction::TouchF { dest: tmp, arg, ty });
+                } else {
+                    this.load_resolved(resolved, place, tmp);
+                }
                 this.emit(Instruction::PlacingCall { dest, start, end, place: place_arg, ty, fun });
 
                 // Branch on `retval > 0`.

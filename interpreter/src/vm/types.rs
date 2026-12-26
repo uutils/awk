@@ -894,6 +894,7 @@ impl From<RcVec<u8>> for Value<'_> {
 pub trait VecAdaptor<T> {
     fn push(&mut self, e: T);
     fn extend_from_slice(&mut self, slice: &[T]);
+    fn reserve(&mut self, additional: usize);
 }
 
 impl VecAdaptor<u8> for Vec<u8> {
@@ -906,6 +907,11 @@ impl VecAdaptor<u8> for Vec<u8> {
     fn extend_from_slice(&mut self, slice: &[u8]) {
         self.extend_from_slice(slice);
     }
+
+    #[inline(always)]
+    fn reserve(&mut self, additional: usize) {
+        self.reserve(additional);
+    }
 }
 
 impl VecAdaptor<u8> for RcVec<u8> {
@@ -916,6 +922,11 @@ impl VecAdaptor<u8> for RcVec<u8> {
     #[inline(always)]
     fn extend_from_slice(&mut self, slice: &[u8]) {
         self.extend_from_slice(slice);
+    }
+
+    #[inline(always)]
+    fn reserve(&mut self, additional: usize) {
+        self.reserve(additional);
     }
 }
 
@@ -928,6 +939,11 @@ impl<const N: usize> VecAdaptor<u8> for SmallVec<[u8; N]> {
     #[inline(always)]
     fn extend_from_slice(&mut self, slice: &[u8]) {
         self.extend_from_slice(slice);
+    }
+
+    #[inline(always)]
+    fn reserve(&mut self, additional: usize) {
+        self.reserve(additional);
     }
 }
 
