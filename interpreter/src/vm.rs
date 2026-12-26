@@ -122,6 +122,9 @@ enum Pending {
         id: StreamId,
         dest: Reg,
     },
+    Input {
+        dest: Reg,
+    },
 }
 
 impl Task<'_> {
@@ -318,6 +321,16 @@ impl<'a> Interpreter<'a> {
                 Ok(())
             }
             (Some(Pending::Open { .. }), Some(Ok(_))) => Ok(()),
+            (Some(Pending::Input { dest }), Some(Ok(IoResponse::EndOfInput))) => {
+                self.write_reg(dest, Value::new_int(0));
+                self.ctx.program_counter += 1;
+                Ok(())
+            }
+            (Some(Pending::Input { .. }), Some(Ok(_))) => Ok(()),
+            (Some(Pending::Input { dest }), Some(Err(e))) => {
+                self.getline_failed(dest, &e);
+                Ok(())
+            }
             (Some(Pending::Open { id, dest }), Some(Err(e)))
                 if self.io.kind(id) == StreamKind::File =>
             {
@@ -334,7 +347,7 @@ impl<'a> Interpreter<'a> {
                 self.getline_failed(dest, &e);
                 Ok(())
             }
-            (Some(Pending::Read { .. }), Some(Ok(IoResponse::Empty))) => {
+            (Some(Pending::Read { .. }), Some(Ok(_))) => {
                 panic!("a read must be completed with its buffer")
             }
             (Some(Pending::Generic | Pending::Open { .. }), Some(Err(e))) => {
@@ -670,7 +683,12 @@ impl<'a> Interpreter<'a> {
                 }
                 Instruction::Next => return Ok(Signal::Terminal(CtrlSig::Next)),
                 Instruction::NextFile => return Ok(Signal::Terminal(CtrlSig::NextFile)),
-                Instruction::GetlineInput { .. } => todo!(),
+                Instruction::GetlineInput { dest, lhs, tyl } => {
+                    let place = tyl.map(|ty| Place::new(lhs, ty));
+                    if let Some(req) = self.getline_input(dest, place, metadata)? {
+                        return Ok(Signal::Suspend(req));
+                    }
+                }
                 Instruction::GetlineFile { dest, lhs, rhs, tyl, tyr }
                 | Instruction::GetlinePipe { dest, lhs, rhs, tyl, tyr }
                 | Instruction::GetlineCoproc { dest, lhs, rhs, tyl, tyr } => {

@@ -18,7 +18,7 @@ use crate::{
     },
 };
 
-impl Interpreter<'_> {
+impl<'a> Interpreter<'a> {
     pub(super) fn getline_redirected(
         &mut self,
         dest: Reg,
@@ -44,14 +44,13 @@ impl Interpreter<'_> {
             return Ok(Some(IoRequest::Open { id, source }));
         };
 
+        let mut val = place.map(|_| Value::new_untyped());
         let input = &mut self.io.get_mut(id).input;
-        let (var, rt) = match input.next_record(&self.separator, self.mode) {
+        match input.next_record(&self.separator, self.mode) {
             Ok(Scan::Record { record, rt }) => {
-                let var = place.map(|place| (place, Value::new_input_string(record.into())));
-                if var.is_none() {
-                    self.record.write_new().extend_from_slice(record);
-                }
-                (var, rt)
+                self.record.receive(record, val.as_mut());
+                self.symbols.rt = rt;
+                self.store_record(dest, place, val, metadata)?;
             }
             Ok(Scan::End { skipped }) => {
                 if skipped {
@@ -59,7 +58,6 @@ impl Interpreter<'_> {
                 }
                 // BUG(gawk): a field target raises NF here, even though nothing is stored.
                 self.write_reg(dest, Value::new_int(0));
-                return Ok(None);
             }
             Ok(Scan::NeedMore) => {
                 let buf = input.take();
@@ -67,13 +65,42 @@ impl Interpreter<'_> {
                 return Ok(Some(IoRequest::Read { id, buf }));
             }
             Err(e) => return Err(InterpreterError::Regex(self.get_span(metadata), e)),
-        };
-        self.symbols.rt = rt;
-        if let Some((place, val)) = var {
+        }
+        Ok(None)
+    }
+
+    pub(super) fn getline_input(
+        &mut self,
+        dest: Reg,
+        place: Option<Place>,
+        metadata: &[MetaId],
+    ) -> Result<Option<IoRequest>> {
+        let mut val = place.map(|_| Value::new_untyped());
+        match self.next_input_record(val.as_mut()) {
+            Ok(true) => {
+                self.store_record(dest, place, val, metadata)?;
+                Ok(None)
+            }
+            Ok(false) => {
+                self.ctx.pending = Some(Pending::Input { dest });
+                Ok(Some(IoRequest::NextInput))
+            }
+            Err(e) => Err(InterpreterError::Regex(self.get_span(metadata), e)),
+        }
+    }
+
+    fn store_record(
+        &mut self,
+        dest: Reg,
+        place: Option<Place>,
+        val: Option<Value<'a>>,
+        metadata: &[MetaId],
+    ) -> Result<()> {
+        if let Some((place, val)) = place.zip(val) {
             place.write(self, val, self.get_span(metadata))?;
         }
         self.write_reg(dest, Value::new_int(1));
-        Ok(None)
+        Ok(())
     }
 
     pub(super) fn getline_failed(&mut self, dest: Reg, err: &io::Error) {

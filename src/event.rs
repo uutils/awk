@@ -9,7 +9,7 @@ use std::{
     ffi::OsStr,
     fs::File,
     io::{self, ErrorKind, IsTerminal, Read, Result, Stdin, Write, stderr, stdin},
-    mem::ManuallyDrop,
+    mem::{ManuallyDrop, replace},
     path::Path,
     process::{Child, Command, Stdio, exit},
 };
@@ -27,14 +27,17 @@ use crate::{
 
 pub struct AwkRt<'a, 'b> {
     intrp: &'b mut Interpreter<'a>,
-    /// The task every rule chunk runs on. Today the driver is sequential, so a
-    /// single task is reused (see [`Task::recycle`]); a concurrent driver
-    /// would keep a set of these instead.
-    task: Task<'a>,
+    /// Finished tasks to reuse (see [`Task::recycle`]). There is more than one
+    /// only if a plain `getline` had to run `BEGINFILE` or `ENDFILE`.
+    tasks: Vec<Task<'a>>,
     // Owned (not `&'a Bytecode<'a>`) so arena-invariant values like
     // `Rc<RefCell<_>>` arrays do not force a self-borrow of a local.
     bc: Bytecode<'a>,
     queue: &'a [ArgQueueItem],
+    reader: Option<ReadSource>,
+    file_rule: Option<&'static str>,
+    exit_code: Option<i32>,
+    ending: bool,
     diagnostics: DiagnosticStore,
     sources: HashMap<StreamId, ReadSource>,
     interactive: bool,
@@ -47,14 +50,17 @@ impl<'a, 'b> AwkRt<'a, 'b> {
         queue: &'a [ArgQueueItem],
         diagnostics: DiagnosticStore,
     ) -> Self {
-        let task = intrp.spawn(CodeRange::default());
         let interactive = stdout().is_terminal();
         intrp.set_stdout_tty(interactive);
         Self {
             intrp,
-            task,
+            tasks: Vec::new(),
             bc,
             queue,
+            reader: None,
+            file_rule: None,
+            exit_code: None,
+            ending: false,
             diagnostics,
             sources: HashMap::new(),
             interactive,
@@ -101,10 +107,32 @@ impl<'a, 'b> AwkRt<'a, 'b> {
 
     /// Runs `code` to completion, dispatching I/O signals from the VM.
     fn drive(&mut self, code: CodeRange) -> Result<CtrlSig> {
-        self.task.recycle(code);
+        let mut task = match self.tasks.pop() {
+            Some(task) => task,
+            None => self.intrp.spawn(CodeRange::default()),
+        };
+        task.recycle(code);
+        let res = self.run_task(&mut task);
+        self.tasks.push(task);
+        res
+    }
+
+    fn run_task(&mut self, task: &mut Task<'a>) -> Result<CtrlSig> {
         let mut wake = None;
         loop {
-            match self.intrp.poll(&mut self.task, &self.bc, wake.take()) {
+            match self.intrp.poll(task, &self.bc, wake.take()) {
+                Ok(Signal::Suspend(IoRequest::NextInput)) => {
+                    if let Some(rule) = self.file_rule {
+                        return Err(EventError::MisplacedCtrlSig { stmt: "getline", rule }.into());
+                    }
+                    wake = Some(self.next_input()?.map(|more| {
+                        if more {
+                            IoResponse::Empty
+                        } else {
+                            IoResponse::EndOfInput
+                        }
+                    }));
+                }
                 Ok(Signal::Suspend(req)) => wake = Some(self.perform_io(req)),
                 Ok(Signal::Terminal(t)) => return Ok(t),
                 Err(err) => return self.report(&err),
@@ -146,7 +174,7 @@ impl<'a, 'b> AwkRt<'a, 'b> {
     ) -> Result<bool> {
         let code = self.bc.begin_file_code();
         let open_res = self.intrp.begin_file_prelude(path, res, !code.is_empty());
-        match self.drive(code)? {
+        match self.drive_file_rule("BEGINFILE", code)? {
             // Like gawk, BEGINFILE may skip a file that didn't open; if it doesn't, that's fatal.
             CtrlSig::NextFile => Ok(true),
             CtrlSig::End => open_res.map(|_| false),
@@ -155,8 +183,15 @@ impl<'a, 'b> AwkRt<'a, 'b> {
         }
     }
 
+    fn drive_file_rule(&mut self, name: &'static str, code: CodeRange) -> Result<CtrlSig> {
+        self.file_rule = Some(name);
+        let sig = self.drive(code);
+        self.file_rule = None;
+        sig
+    }
+
     pub fn end_file_event_loop(&mut self) -> Result<()> {
-        match self.drive(self.bc.end_file_code())? {
+        match self.drive_file_rule("ENDFILE", self.bc.end_file_code())? {
             CtrlSig::End => Ok(()),
             CtrlSig::Exit(code) => self.end_event_loop(code).map(|_| ()),
             sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
@@ -168,13 +203,17 @@ impl<'a, 'b> AwkRt<'a, 'b> {
     /// Runs the END rules and exits. `code` is the status of an earlier `exit`, if any; a bare
     /// `exit` in END keeps it, and with neither the status is 0.
     pub fn end_event_loop(&mut self, code: Option<i32>) -> Result<Infallible> {
-        match self.drive(self.bc.end_code())? {
-            CtrlSig::Exit(end_code) => self.finish(end_code.or(code).unwrap_or(0)),
-            CtrlSig::End => self.finish(code.unwrap_or(0)),
-            sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
-                Err(misplaced_ctrl_sig(&sig, "END").into())
+        self.exit_code = code.or(self.exit_code);
+        if !replace(&mut self.ending, true) {
+            match self.drive(self.bc.end_code())? {
+                CtrlSig::Exit(end_code) => self.exit_code = end_code.or(self.exit_code),
+                CtrlSig::End => {}
+                sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
+                    return Err(misplaced_ctrl_sig(&sig, "END").into());
+                }
             }
         }
+        self.finish(self.exit_code.unwrap_or(0))
     }
 
     /// Executes the user's regular rules. Will consume the arguments queue and dispatch as needed.
@@ -189,6 +228,45 @@ impl<'a, 'b> AwkRt<'a, 'b> {
             return Ok(());
         }
 
+        loop {
+            while !self.intrp.read_record()? {
+                if !self.next_input()?? {
+                    return Ok(());
+                }
+            }
+            match self.drive(range.clone())? {
+                CtrlSig::End | CtrlSig::Next => {} // read next record & run rules
+                CtrlSig::NextFile => {
+                    self.intrp.skip_input();
+                    self.close_input()?;
+                }
+                CtrlSig::Exit(code) => return self.end_event_loop(code).map(|_| ()),
+            }
+        }
+    }
+
+    fn next_input(&mut self) -> Result<Result<bool>> {
+        if !self.intrp.input_ended()
+            && let Some(mut reader) = self.reader.take()
+        {
+            let res = self
+                .prepare_to_block()
+                .and_then(|()| self.intrp.fill_input(&mut reader));
+            self.reader = Some(reader);
+            return Ok(res.map(|()| true));
+        }
+        self.close_input()?;
+        self.open_next_input().map(Ok)
+    }
+
+    fn close_input(&mut self) -> Result<()> {
+        if self.reader.take().is_some() {
+            self.end_file_event_loop()?;
+        }
+        Ok(())
+    }
+
+    fn open_next_input(&mut self) -> Result<bool> {
         while let Some(item) = self.queue.split_off_first() {
             let (path, res) = match item {
                 ArgQueueItem::File(path) => {
@@ -200,29 +278,24 @@ impl<'a, 'b> AwkRt<'a, 'b> {
                     continue;
                 }
             };
-            let mut reader = match res {
+            let err = match res {
                 Ok(src) => {
-                    if self.begin_file_event_loop(path, None)? {
-                        continue;
-                    }
-                    src
+                    self.reader = Some(src);
+                    None
                 }
-                Err(err) => {
-                    self.begin_file_event_loop(path, Some(err))?;
-                    continue; // it not returning an error here implies `Ok(true)`.
-                }
+                Err(err) => Some(err),
             };
-
-            // File event loop: read record, wrap rule event loop, endfile.
-            while self.intrp.read_record(&mut reader)? {
-                match self.drive(range.clone())? {
-                    CtrlSig::End | CtrlSig::Next => {} // read next record & run rules
-                    CtrlSig::NextFile => break,        // clean-up & read next file
-                    CtrlSig::Exit(code) => return self.end_event_loop(code).map(|_| ()),
-                }
+            if !self.begin_file_event_loop(path, err)? {
+                return Ok(true);
             }
-            self.end_file_event_loop()?;
-            drop(reader); // close file before opening next one
+            self.reader = None;
+        }
+        Ok(false)
+    }
+
+    fn prepare_to_block(&mut self) -> Result<()> {
+        if self.interactive {
+            self.flush_streams()?;
         }
         Ok(())
     }
@@ -238,8 +311,8 @@ impl<'a, 'b> AwkRt<'a, 'b> {
     }
 
     fn perform_io(&mut self, req: IoRequest) -> Result<IoResponse> {
-        if self.interactive && matches!(req, IoRequest::Open { .. } | IoRequest::Read { .. }) {
-            self.flush_streams()?;
+        if matches!(req, IoRequest::Open { .. } | IoRequest::Read { .. }) {
+            self.prepare_to_block()?;
         }
         match req {
             IoRequest::Open { id, source } => {

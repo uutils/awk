@@ -38,6 +38,7 @@ pub enum IoRequest {
     Open { id: StreamId, source: InputSource },
     Read { id: StreamId, buf: ReadBuf },
     Write { id: StreamId, buf: Vec<u8> },
+    NextInput,
     Dependent(Box<[Self]>),
     Batched(Box<[Self]>),
 }
@@ -45,6 +46,7 @@ pub enum IoRequest {
 #[derive(Debug)]
 pub enum IoResponse {
     Empty,
+    EndOfInput,
     Read { buf: ReadBuf, n: usize },
 }
 
@@ -269,7 +271,7 @@ fn os_string(bytes: &[u8]) -> OsString {
     }
 }
 
-impl Interpreter<'_> {
+impl<'a> Interpreter<'a> {
     /// A bit dirty, but does the trick.
     pub fn set_stdout_tty(&mut self, is_a_tty: bool) {
         let flush = if is_a_tty {
@@ -321,32 +323,42 @@ impl Interpreter<'_> {
         res.map_or(Ok(()), Err)
     }
 
+    pub fn read_record(&mut self) -> io::Result<bool> {
+        self.next_input_record(None)
+            .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))
+    }
+
     // TODO: on Windows, we must strip `\r` depending on BINMODE.
-    pub fn read_record(&mut self, reader: &mut impl Read) -> io::Result<bool> {
-        loop {
-            let scan = self
-                .input
-                .next_record(&self.separator, self.mode)
-                .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
-            match scan {
-                Scan::Record { record, rt } => {
-                    self.record.write_new().extend_from_slice(record);
-                    self.symbols.rt = rt;
-                    // TODO: optimize and make more ergonomic
-                    self.symbols.nr = &self.symbols.nr + &Value::new_int(1);
-                    self.symbols.fnr = &self.symbols.fnr + &Value::new_int(1);
-                    return Ok(true);
-                }
-                // At EOF, keep NR, FNR and $0 of the last record for END.
-                Scan::End { skipped } => {
-                    if skipped {
-                        self.symbols.rt = Value::new_str(b"");
-                    }
-                    return Ok(false);
-                }
-                Scan::NeedMore => self.input.fill(reader)?,
+    pub(super) fn next_input_record(
+        &mut self,
+        val: Option<&mut Value<'a>>,
+    ) -> Result<bool, RegexError> {
+        match self.input.next_record(&self.separator, self.mode)? {
+            Scan::Record { record, rt } => {
+                self.record.receive(record, val);
+                self.symbols.rt = rt;
+                // TODO: optimize and make more ergonomic
+                self.symbols.nr = &self.symbols.nr + &Value::new_int(1);
+                self.symbols.fnr = &self.symbols.fnr + &Value::new_int(1);
+                return Ok(true);
             }
+            // At EOF, keep NR, FNR and $0 of the last record for END.
+            Scan::End { skipped: true } => self.symbols.rt = Value::new_str(b""),
+            Scan::End { skipped: false } | Scan::NeedMore => {}
         }
+        Ok(false)
+    }
+
+    pub const fn input_ended(&self) -> bool {
+        self.input.eof
+    }
+
+    pub fn fill_input(&mut self, reader: &mut impl Read) -> io::Result<()> {
+        self.input.fill(reader)
+    }
+
+    pub const fn skip_input(&mut self) {
+        self.input.clear();
     }
 }
 
@@ -531,8 +543,14 @@ impl InputBuf {
     pub(crate) fn fill(&mut self, reader: &mut impl Read) -> io::Result<()> {
         self.buf.consume(self.pos);
         self.pos = 0;
-        self.eof = self.buf.read_from(reader)? == 0;
-        Ok(())
+        let res = self.buf.read_from(reader);
+        if let Ok(n) = res {
+            self.eof = n == 0;
+        } else {
+            self.scanned = 0;
+            self.blank = 0;
+        }
+        res.map(drop)
     }
 
     pub(crate) fn take(&mut self) -> ReadBuf {
