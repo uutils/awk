@@ -6,7 +6,7 @@
 use std::num::NonZeroU64;
 
 use memchr::memchr2;
-use minrx::{MatchError, Regex};
+use minrx::{Match, MatchError, Regex};
 use parser::PlacingFunction;
 use smallvec::SmallVec;
 
@@ -16,12 +16,13 @@ use crate::vm::types::VecAdaptor;
 pub(crate) enum Escapes {
     Sub,
     Posix,
+    Gensub,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Piece<'r> {
     Text(&'r [u8]),
-    Match,
+    Group(u8),
 }
 
 #[derive(Debug)]
@@ -57,7 +58,7 @@ impl<'r> Replacement<'r> {
             let at = pos + found;
             if repl[at] == b'&' {
                 push(Piece::Text(&repl[text..at]));
-                push(Piece::Match);
+                push(Piece::Group(0));
                 pos = at + 1;
                 text = pos;
                 continue;
@@ -76,8 +77,14 @@ impl<'r> Replacement<'r> {
                         text = pos;
                     }
                 }
-                Escapes::Posix => match repl.get(at + 1) {
-                    Some(b'\\' | b'&') => {
+                Escapes::Posix | Escapes::Gensub => match (repl.get(at + 1), escapes) {
+                    (Some(digit @ b'0'..=b'9'), Escapes::Gensub) => {
+                        push(Piece::Text(&repl[text..at]));
+                        push(Piece::Group(digit - b'0'));
+                        pos = at + 2;
+                        text = pos;
+                    }
+                    (Some(b'\\' | b'&'), _) | (Some(_), Escapes::Gensub) => {
                         push(Piece::Text(&repl[text..at]));
                         text = at + 1;
                         pos = at + 2;
@@ -90,11 +97,19 @@ impl<'r> Replacement<'r> {
         Self(pieces)
     }
 
-    fn write(&self, matched: &[u8], out: &mut impl VecAdaptor<u8>) {
+    fn has_groups(&self) -> bool {
+        self.0.iter().any(|p| matches!(p, Piece::Group(1..)))
+    }
+
+    fn write(&self, subject: &[u8], groups: &[Option<Match>], out: &mut impl VecAdaptor<u8>) {
         for piece in &self.0 {
-            match piece {
+            match *piece {
                 Piece::Text(text) => out.extend_from_slice(text),
-                Piece::Match => out.extend_from_slice(matched),
+                Piece::Group(n) => {
+                    if let Some(Some(group)) = groups.get(usize::from(n)) {
+                        out.extend_from_slice(&subject[group.start..group.end]);
+                    }
+                }
             }
         }
     }
@@ -107,18 +122,36 @@ pub(crate) fn substitute(
     subject: &[u8],
     out: &mut impl VecAdaptor<u8>,
 ) -> Result<usize, MatchError> {
+    if replacement.has_groups() {
+        let matches = regex.captures_iter(subject);
+        splice(matches, replacement, which, subject, out)
+    } else {
+        let matches = regex.find_iter(subject).map(|m| Ok([Some(m?)]));
+        splice(matches, replacement, which, subject, out)
+    }
+}
+
+fn splice(
+    matches: impl Iterator<Item = Result<impl AsRef<[Option<Match>]>, MatchError>>,
+    replacement: &Replacement,
+    which: Which,
+    subject: &[u8],
+    out: &mut impl VecAdaptor<u8>,
+) -> Result<usize, MatchError> {
     let mut seen = 0;
     let mut replaced = 0;
     let mut copied = 0;
-    let mut prev_end = None;
 
-    for found in regex.find_iter(subject) {
-        let found = found?;
+    for groups in matches {
+        let groups = groups?;
+        let groups = groups.as_ref();
+        let Some(Some(found)) = groups.first() else {
+            continue;
+        };
         let is_empty = found.start == found.end;
-        if is_empty && prev_end == Some(found.start) {
+        if is_empty && replaced > 0 && found.start == copied {
             continue;
         }
-        prev_end = Some(found.end);
         seen += 1;
         if let Which::Nth(n) = which
             && seen < n.get()
@@ -130,7 +163,7 @@ pub(crate) fn substitute(
             out.reserve(subject.len());
         }
         out.extend_from_slice(&subject[copied..found.start]);
-        replacement.write(&subject[found.start..found.end], out);
+        replacement.write(subject, groups, out);
         copied = found.end;
         replaced += 1;
         if matches!(which, Which::Nth(_)) || copied == subject.len() {
