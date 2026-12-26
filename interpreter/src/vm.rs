@@ -94,7 +94,7 @@ pub struct Interpreter<'a> {
     dynamic_regex_cache: HashMap<StdVec<u8>, Value<'a>>,
     consts: Consts<'a>,
     io: IoTable,
-    mode: ExecMode,
+    pub(crate) mode: ExecMode,
     metadata: MetadataStore<AriadneSpan>,
 }
 
@@ -674,7 +674,7 @@ impl<'a> Interpreter<'a> {
         .map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))
     }
 
-    fn regex_for(&mut self, pattern: Value<'a>) -> Value<'a> {
+    pub(crate) fn regex_for(&mut self, pattern: Value<'a>) -> Value<'a> {
         if pattern.is_regex() {
             return pattern;
         }

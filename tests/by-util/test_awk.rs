@@ -3093,3 +3093,165 @@ fn ignorecase_is_a_special_variable_by_default() {
         ucmd().arg(program).fails_with_code(code).no_stdout();
     }
 }
+
+#[test]
+fn match_sets_rstart_and_rlength() {
+    check_begin(
+        &[],
+        &[
+            (r#"print match("foobar", "o+"), RSTART, RLENGTH"#, "2 2 2"),
+            (r#"print match("foobar", /o+/), RSTART, RLENGTH"#, "2 2 2"),
+            (r#"print match("foobar", /z/), RSTART, RLENGTH"#, "0 0 -1"),
+            (r#"print match("foobar", ""), RSTART, RLENGTH"#, "1 1 0"),
+            (r#"print match("", ""), RSTART, RLENGTH"#, "1 1 0"),
+            (r#"print match("", "a"), RSTART, RLENGTH"#, "0 0 -1"),
+            (r#"print match("abc", /$/), RSTART, RLENGTH"#, "4 4 0"),
+            (r#"print match("abc", /x*$/), RSTART, RLENGTH"#, "4 4 0"),
+            (
+                r#"print match("xabcab", /ab|abc/), RSTART, RLENGTH"#,
+                "2 2 3",
+            ),
+            (
+                r#"print match("a\nb", /^b/), match("a\nb", /a$/), match("a\nb", /a.b/)"#,
+                "0 0 1",
+            ),
+            (r#"print match("a\0b", "\0"), RSTART, RLENGTH"#, "2 2 1"),
+            (
+                r#"match("a", "a"); print typeof(RSTART), typeof(RLENGTH), typeof(match("a", "a"))"#,
+                "number number number",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn match_takes_the_value_of_its_arguments() {
+    check_begin(
+        &[],
+        &[
+            (r"print match(12345, 34), RSTART, RLENGTH", "3 3 2"),
+            (r"x = 1e6; print match(x, /0+/), RLENGTH", "2 6"),
+            (r#"print match("abc", u), RSTART, RLENGTH"#, "1 1 0"),
+            (r"print match(u, /^$/), RSTART, RLENGTH", "1 1 0"),
+            (r#"x = "aab"; print match(x, x = "b"), RSTART"#, "3 3"),
+            (r#"r = "b"; print match("abb", r r), RLENGTH"#, "2 2"),
+            (r#"NF = 3; print match(NF, 3), match("abc", NF)"#, "1 0"),
+            (r#"r = @/o+/; print match("foo", r), RLENGTH"#, "2 2"),
+            (r#"print match("foo", @/o/)"#, "2"),
+            (r#"print match("a.b", "\\."), match("a.b", /\./)"#, "2 2"),
+            (
+                r#"print match("ab\\cd", /\\/), match("ab\\cd", "\\\\")"#,
+                "3 3",
+            ),
+            (r#"print match("a/b", /\//), match("a/b", "/")"#, "2 2"),
+        ],
+    );
+}
+
+#[test]
+fn match_regex_literal_is_only_the_pattern_on_its_own() {
+    for (program, expected) in [
+        ("{ print match(\"abar\", /bar/) }", "2\n"),
+        ("{ print match(\"a1\", (/bar/)) }", "2\n"),
+        ("{ print match(\"a1\", 1 ? /bar/ : 0) }", "2\n"),
+        ("{ print match(\"a0\", !/bar/) }", "2\n"),
+    ] {
+        ucmd()
+            .arg(program)
+            .pipe_in("foo bar\n")
+            .succeeds()
+            .stdout_only(expected);
+    }
+}
+
+#[test]
+fn match_side_effects_follow_evaluation_order() {
+    check_begin(
+        &[],
+        &[
+            (
+                r#"RSTART = match("xxab", "ab"); print RSTART, RLENGTH"#,
+                "3 2",
+            ),
+            (r#"print match("ab", "b") RSTART"#, "22"),
+            (
+                r#"RSTART = 7; print RSTART match("ab", "a"); print RSTART, match("ab", "b"), RSTART"#,
+                "71\n1 2 2",
+            ),
+            (
+                r#"RLENGTH = 5; print RLENGTH - match("zz", "b"), RLENGTH"#,
+                "5 -1",
+            ),
+            (
+                r#"while (match(s = s "x", /^x{1,3}$/)) n++; print n, RSTART, RLENGTH"#,
+                "3 0 -1",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn match_works_with_the_record_and_substr() {
+    for (program, expected) in [
+        (
+            "match($0, /b.r/) { print substr($0, RSTART, RLENGTH) }",
+            "bar\n",
+        ),
+        ("{ $3 = \"abc\"; print match($0, $3), RSTART }", "9 9\n"),
+        ("END { print match($0, \"bar\"), RLENGTH }", "5 3\n"),
+    ] {
+        ucmd()
+            .arg(program)
+            .pipe_in("foo bar 10\n")
+            .succeeds()
+            .stdout_only(expected);
+    }
+}
+
+#[test]
+fn invalid_match_calls_fail() {
+    for body in [
+        r#"match("abc")"#,
+        r#"match("abc", "b", a, c)"#,
+        r#"a[1]; match(a, "b")"#,
+        r#"a[1]; match("b", a)"#,
+        r#"a[1][1]; match(a[1], "b")"#,
+        r#"a[1][1]; match("b", a[1])"#,
+        r#"match("b", "(")"#,
+        r#"match("b", "[")"#,
+    ] {
+        ucmd()
+            .arg(format!("BEGIN {{ {body}; print \"not reached\" }}"))
+            .fails_with_code(2)
+            .no_stdout()
+            .stderr_does_not_contain("panicked");
+    }
+}
+
+#[test]
+fn match_dynamic_regexes_past_the_cache_limit() {
+    check_begin(
+        &[],
+        &[(
+            r#"for (i = 0; i < 600; i++) if (match("x" i, i "$") == 2 && RLENGTH == length(i)) n++; print n"#,
+            "600",
+        )],
+    );
+}
+
+#[test]
+fn match_honors_ignorecase() {
+    check_begin(
+        &[],
+        &[
+            (
+                r#"IGNORECASE = 1; print match("fOO", /oo/), match("fOO", "oo"), RLENGTH"#,
+                "2 2 2",
+            ),
+            (
+                r#"for (i = 0; i < 4; i++) { IGNORECASE = i % 2; printf "%d", match("xA", "a") } print """#,
+                "0202",
+            ),
+        ],
+    );
+}

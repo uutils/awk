@@ -163,6 +163,8 @@ fn bare_regex_argument_is_not_matched_against_the_record() {
         ("{ sub(/a/, x) }", 0),
         ("{ gsub(/a/, x, y) }", 0),
         ("{ gensub(/a/, x, 1) }", 0),
+        ("{ match(x, /a/) }", 0),
+        ("{ match(/a/, x) }", 1),
         ("{ sub((/a/), x) }", 1),
         ("{ sub(/a/, /b/) }", 1),
         ("{ tolower(/a/) }", 1),

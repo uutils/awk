@@ -13,6 +13,7 @@
 //! Behavior follows the [gawk built-in function](https://www.gnu.org/software/gawk/manual/html_node/Built_002din.html)
 //! documentation. Non-trivial builtins are stubbed with `todo!` until implemented.
 
+use minrx::{MatchError, RegexError};
 use parser::{AriadneSpan, BuiltinFunction};
 
 use crate::{
@@ -31,9 +32,26 @@ const BIT_MASK: u64 = (1u64 << 53) - 1;
 #[derive(Debug)]
 pub(crate) enum BuiltinError {
     /// Wrong number of arguments; `expected` is the arity bound shown to the user.
-    Arity { expected: u8, given: u8 },
+    Arity {
+        expected: u8,
+        given: u8,
+    },
     /// A negative number was passed to a bitwise function.
     NegativeOperand(f64),
+    ArrayAsScalar,
+    Regex(RegexError),
+}
+
+impl From<RegexError> for BuiltinError {
+    fn from(err: RegexError) -> Self {
+        Self::Regex(err)
+    }
+}
+
+impl From<MatchError> for BuiltinError {
+    fn from(err: MatchError) -> Self {
+        Self::Regex(err.into())
+    }
 }
 
 impl BuiltinError {
@@ -45,6 +63,8 @@ impl BuiltinError {
             Self::NegativeOperand(n) => {
                 InterpreterError::NegativeBitwiseOperand(span, n.to_string())
             }
+            Self::ArrayAsScalar => InterpreterError::ScalarUseOfArrary(span),
+            Self::Regex(err) => InterpreterError::Regex(span, err),
         }
     }
 }
@@ -77,6 +97,7 @@ impl<'a> Interpreter<'a> {
             BuiltinFunction::Length => self.builtin_length(args),
             BuiltinFunction::Index => index(args),
             BuiltinFunction::Substr => substr(args),
+            BuiltinFunction::Match => self.builtin_match(args),
             BuiltinFunction::Toupper => Ok(map_string(require_args(args, 1, 1)?, |b| {
                 b.to_ascii_uppercase()
             })),
@@ -104,7 +125,6 @@ impl<'a> Interpreter<'a> {
             BuiltinFunction::Split
             | BuiltinFunction::Sub
             | BuiltinFunction::Gsub
-            | BuiltinFunction::Match
             | BuiltinFunction::Sprintf
             | BuiltinFunction::Gensub
             | BuiltinFunction::Patsplit
@@ -133,6 +153,34 @@ impl<'a> Interpreter<'a> {
             _ => Err(BuiltinError::Arity { expected: 1, given: args.len() as u8 }),
         }
     }
+
+    fn builtin_match(&mut self, args: &[Value<'a>]) -> Result<Value<'a>, BuiltinError> {
+        let [subject, pattern] = require_args(args, 2, 3)? else {
+            todo!("the array argument of `match`")
+        };
+        if subject.is_array() || pattern.is_array() {
+            return Err(BuiltinError::ArrayAsScalar);
+        }
+
+        let subject = subject.to_bytes();
+        let pattern = self.regex_for(pattern.clone());
+        let icase = self.symbols.ignore_case(self.mode);
+        let Some(regex) = pattern.regex(self.mode, icase)? else {
+            unreachable!("`regex_for` always returns a regex")
+        };
+
+        let (start, length) = match regex.find(&subject)? {
+            Some(m) => (index_value(m.start + 1), index_value(m.end - m.start)),
+            None => (Value::new_int(0), Value::new_int(-1)),
+        };
+        self.symbols.rstart = start.clone();
+        self.symbols.rlength = length;
+        Ok(start)
+    }
+}
+
+fn index_value<'a>(n: usize) -> Value<'a> {
+    i32::try_from(n).map_or_else(|_| Value::new_num(n as f64), Value::new_int)
 }
 
 const fn require_args<'a, 'b>(
