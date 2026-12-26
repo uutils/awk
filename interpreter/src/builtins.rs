@@ -13,6 +13,7 @@
 //! Behavior follows the [gawk built-in function](https://www.gnu.org/software/gawk/manual/html_node/Built_002din.html)
 //! documentation. Non-trivial builtins are stubbed with `todo!` until implemented.
 
+use minrx::RegexError;
 use parser::{AriadneSpan, BuiltinFunction};
 
 use crate::{
@@ -31,9 +32,21 @@ const BIT_MASK: u64 = (1u64 << 53) - 1;
 #[derive(Debug)]
 pub(crate) enum BuiltinError {
     /// Wrong number of arguments; `expected` is the arity bound shown to the user.
-    Arity { expected: u8, given: u8 },
+    Arity {
+        expected: u8,
+        given: u8,
+    },
     /// A negative number was passed to a bitwise function.
     NegativeOperand(f64),
+    ArrayAsScalar,
+    ScalarAsArray,
+    Regex(RegexError),
+}
+
+impl From<RegexError> for BuiltinError {
+    fn from(err: RegexError) -> Self {
+        Self::Regex(err)
+    }
 }
 
 impl BuiltinError {
@@ -45,6 +58,9 @@ impl BuiltinError {
             Self::NegativeOperand(n) => {
                 InterpreterError::NegativeBitwiseOperand(span, n.to_string())
             }
+            Self::ArrayAsScalar => InterpreterError::ScalarUseOfArrary(span),
+            Self::ScalarAsArray => InterpreterError::ArrayUseOfScalar(span),
+            Self::Regex(err) => InterpreterError::Regex(span, err),
         }
     }
 }
@@ -100,6 +116,7 @@ impl<'a> Interpreter<'a> {
                 let v = &require_args(args, 1, 1)?[0];
                 Ok(Value::new_int(v.is_array() as i32))
             }
+            BuiltinFunction::Split if args.len() <= 3 => self.split(args),
             // Placeholders — call glue and dispatch exist; bodies come later.
             BuiltinFunction::Split
             | BuiltinFunction::Sub
@@ -135,7 +152,7 @@ impl<'a> Interpreter<'a> {
     }
 }
 
-const fn require_args<'a, 'b>(
+pub(crate) const fn require_args<'a, 'b>(
     args: &'b [Value<'a>],
     min: u8,
     max: u8,

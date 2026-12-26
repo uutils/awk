@@ -332,7 +332,7 @@ impl CallConvGen {
             BuiltinFunction::Split => Self(SmallVec::from_slice(&[
                 RtType::Scalar,
                 RtType::Array,
-                RtType::Scalar,
+                RtType::Regex,
                 RtType::Array,
             ])),
             BuiltinFunction::Sub | BuiltinFunction::Gsub => Self(SmallVec::from_slice(&[

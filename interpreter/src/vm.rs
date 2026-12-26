@@ -14,6 +14,7 @@
 pub mod io;
 mod printf;
 mod regex;
+mod split;
 mod symbols;
 #[cfg(test)]
 mod tests;

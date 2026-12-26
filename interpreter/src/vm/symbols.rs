@@ -482,7 +482,7 @@ impl Record {
     /// For `FS = " "`, splitting is magic and splits by one or more neighboring
     /// ASCII whitespace values (including newlines and tabs). Naïve byte
     /// searching and iterator magic is also more efficient than regex.
-    fn fs_whitespace_split(raw: &[u8], buf: &mut Vec<Span>) {
+    pub(super) fn fs_whitespace_split(raw: &[u8], buf: &mut Vec<Span>) {
         buf.extend(
             memchr3_iter(b' ', b'\t', b'\n', raw)
                 .map(to_span)
@@ -524,7 +524,7 @@ impl Record {
     }
 
     /// Splits with a naïve byte search. Faster than running a regex engine.
-    fn fs_char_split(raw: &[u8], buf: &mut Vec<Span>, c: char) {
+    pub(super) fn fs_char_split(raw: &[u8], buf: &mut Vec<Span>, c: char) {
         let mut bytes = [0; 4];
         let bytes = c.encode_utf8(&mut bytes).as_bytes();
         let last_i = bytes.len() - 1;
@@ -546,7 +546,11 @@ impl Record {
     ///   * `$0 = "abc def"` is split as `$1 = ""`, `$2 = "c def"`.
     ///   * `$0 = "12 34"` is split as `$1 = "12 34"`.
     ///   * `$0 = "xxab12"` is split as `$1 = "xx"`, `$2 = "12"`.
-    fn fs_regex_split(raw: &[u8], buf: &mut Vec<Span>, fs: &Regex) -> Result<(), RegexError> {
+    pub(super) fn fs_regex_split(
+        raw: &[u8],
+        buf: &mut Vec<Span>,
+        fs: &Regex,
+    ) -> Result<(), RegexError> {
         // BUG(gawk): after a separator, `\<` also matches in the middle of a word.
         // BUG(gawk): `^x*` loses the first character of a text that it doesn't split.
         fs.find_iter(raw)
@@ -560,7 +564,7 @@ impl Record {
 
     /// In non-POSIX mode, GNU gives each UTF-8 code point its own field.
     /// Invalid UTF-8 parts are encoded as raw bytes.
-    fn fs_all_split(raw: &[u8], buf: &mut Vec<Span>) {
+    pub(super) fn fs_all_split(raw: &[u8], buf: &mut Vec<Span>) {
         let mut offset = 0;
 
         for chunk in raw.utf8_chunks() {
