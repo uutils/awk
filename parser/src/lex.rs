@@ -22,10 +22,12 @@ pub struct Lexer<'a> {
 type LexItem<'a> = <Lexer<'a> as Iterator>::Item;
 
 impl<'a> Lexer<'a> {
-    pub fn new(source: &'a [u8]) -> Self {
+    pub fn new(source: &'a [u8], gnu_variables: bool) -> Self {
+        // TODO: wire in POSIX & GNU strict conformance.
+        let mut inner = Token::lex(source, false, false);
+        inner.extras.gnu_variables = gnu_variables;
         Self {
-            // TODO: wire in POSIX & GNU strict conformance.
-            inner: Token::lex(source, false, false).spanned().peekable(),
+            inner: inner.spanned().peekable(),
             span: Span::default(),
             source,
         }
@@ -283,6 +285,7 @@ impl TokenExt for Token {
                 | Self::OfmtVariable
                 | Self::RstartVariable
                 | Self::RlengthVariable
+                | Self::IgnorecaseVariable
                 | Self::EnvironVariable
                 | Self::ProcinfoVariable
                 | Self::SymtabVariable
@@ -349,7 +352,7 @@ impl TokenExt for Token {
     fn maps_to_placing_call(self) -> Option<PlacingFunction> {
         match self {
             Self::Sub => Some(PlacingFunction::Sub),
-            Self::Gensub => Some(PlacingFunction::Gsub),
+            Self::Gsub => Some(PlacingFunction::Gsub),
             _ => None,
         }
     }

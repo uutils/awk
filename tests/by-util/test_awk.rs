@@ -2953,3 +2953,367 @@ fn printf_digits_after_a_star_in_posix_mode() {
             .stdout_only("   42|00042|%.*5d|");
     }
 }
+
+#[test]
+fn string_pattern_is_a_dynamic_regex() {
+    for (program, input, expected) in [
+        (r#"$0 ~ "a""#, "abc\n", "abc\n"),
+        (r#"{ if ($0 ~ "b+") print "y" }"#, "abc\n", "y\n"),
+        (r#"$0 ~ "a\\+b""#, "a+b\n", "a+b\n"),
+        (r#"$0 ~ "\\.""#, "a.b\naxb\n", "a.b\n"),
+        (r#"$0 ~ "a\\tb""#, "a\tb\natb\n", "a\tb\n"),
+        (r#"$0 !~ "z""#, "abc\n", "abc\n"),
+        (r#"$0 !~ "b""#, "abc\n", ""),
+        (r#"{ x = "^a"; if ($0 ~ x) print "m" }"#, "abc\n", "m\n"),
+        (
+            r#"$0 ~ "[0-9]$" { print "n:" $0 }"#,
+            "a1\nb2\nc\n",
+            "n:a1\nn:b2\n",
+        ),
+        (r"{ print ($0 ~ 1), ($0 !~ 1) }", "a1\n", "1 0\n"),
+    ] {
+        ucmd()
+            .arg(program)
+            .pipe_in(input)
+            .succeeds()
+            .stdout_is(expected);
+    }
+}
+
+#[test]
+fn dynamic_regex_cache_keeps_results_past_its_limit() {
+    ucmd()
+        .arg(r#"BEGIN { for (i = 0; i < 600; i++) if (("x" i) ~ ("^x" i "$")) n++; print n }"#)
+        .succeeds()
+        .stdout_is("600\n");
+    ucmd()
+        .arg(r#"BEGIN { for (i = 0; i < 1000; i++) if ("a" ~ "a") n++; print n }"#)
+        .succeeds()
+        .stdout_is("1000\n");
+}
+
+#[test]
+fn invalid_dynamic_regex_fails() {
+    ucmd()
+        .arg(r#"BEGIN { print ("a" ~ "(") }"#)
+        .fails_with_code(2);
+}
+
+fn check_begin(options: &[&str], cases: &[(&str, &str)]) {
+    for (body, expected) in cases {
+        ucmd()
+            .args(options)
+            .arg(format!("BEGIN {{ {body} }}"))
+            .succeeds()
+            .stdout_only(format!("{expected}\n"));
+    }
+}
+
+#[test]
+fn ignorecase_applies_to_regex_matching() {
+    check_begin(
+        &[],
+        &[
+            (
+                r#"IGNORECASE = 1; print "ABC" ~ /b/, "ABC" ~ "b", "ABC" !~ /b/"#,
+                "1 1 0",
+            ),
+            (
+                r#"for (i = 0; i < 4; i++) { IGNORECASE = i % 2; printf "%d", "A" ~ /a/ } print """#,
+                "0101",
+            ),
+            (
+                r#"IGNORECASE = "0"; print "A" ~ /a/; IGNORECASE = ""; print "A" ~ /a/"#,
+                "1\n0",
+            ),
+        ],
+    );
+    check_begin(
+        &["-v", "IGNORECASE=0"],
+        &[(r#"print "A" ~ /a/, IGNORECASE"#, "0 0")],
+    );
+    check_begin(
+        &["--traditional"],
+        &[(r#"IGNORECASE = 1; print "A" ~ /a/"#, "0")],
+    );
+}
+
+#[test]
+fn ignorecase_is_an_ordinary_variable_in_posix_and_traditional_modes() {
+    for mode in ["--posix", "--traditional"] {
+        for (program, expected) in [
+            (
+                r#"BEGIN { IGNORECASE["a"] = 1; for (k in IGNORECASE) print k, IGNORECASE[k] }"#,
+                "a 1\n",
+            ),
+            (
+                "function f(IGNORECASE) { return IGNORECASE + 1 } BEGIN { print f(4) }",
+                "5\n",
+            ),
+            (
+                "function IGNORECASE() { return 7 } BEGIN { print IGNORECASE() }",
+                "7\n",
+            ),
+            (
+                "BEGIN { print length(IGNORECASE), IGNORECASE + 0 }",
+                "0 0\n",
+            ),
+            (
+                r#"BEGIN { IGNORECASE = 1; print "A" ~ /a/, IGNORECASE }"#,
+                "0 1\n",
+            ),
+        ] {
+            ucmd()
+                .args(&[mode, program])
+                .succeeds()
+                .stdout_only(expected);
+        }
+        ucmd()
+            .args(&[
+                mode,
+                "-v",
+                "IGNORECASE=5",
+                r#"BEGIN { print IGNORECASE, "A" ~ /a/; IGNORECASE++; print IGNORECASE }"#,
+            ])
+            .succeeds()
+            .stdout_only("5 0\n6\n");
+    }
+}
+
+#[test]
+fn ignorecase_is_a_special_variable_by_default() {
+    for (program, code) in [
+        (r#"BEGIN { IGNORECASE["a"] = 1 }"#, 2),
+        (
+            "function f(IGNORECASE) { return 1 } BEGIN { print f(4) }",
+            1,
+        ),
+        ("function IGNORECASE() { return 7 } BEGIN { print 1 }", 1),
+    ] {
+        ucmd().arg(program).fails_with_code(code).no_stdout();
+    }
+}
+
+fn check_split(options: &[&str], setup: &str, cases: &[(&str, &str)]) {
+    for (args, expected) in cases {
+        ucmd()
+            .args(options)
+            .arg(format!(
+                r#"BEGIN {{ {setup}; a[9] = 1; n = split({args})
+                           printf "%d", n; for (i = 0; i < 10; i++) if (i in a) printf " %d[%s]", i, a[i] }}"#
+            ))
+            .succeeds()
+            .stdout_only(expected);
+    }
+}
+
+#[test]
+fn split_on_whitespace() {
+    check_split(
+        &[],
+        "",
+        &[
+            (r#""a b", a, " ""#, "2 1[a] 2[b]"),
+            (r#""  a b\t\nc ", a, " ""#, "3 1[a] 2[b] 3[c]"),
+            (r#""a\vb\fc\rd e", a, " ""#, "2 1[a\x0bb\x0cc\rd] 2[e]"),
+            (r#""   ", a, " ""#, "0"),
+            (r#""", a, " ""#, "0"),
+        ],
+    );
+}
+
+#[test]
+fn split_on_a_single_character() {
+    check_split(
+        &[],
+        "",
+        &[
+            (r#"",a,,b,", a, ",""#, "5 1[] 2[a] 3[] 4[b] 5[]"),
+            (r#"",", a, ",""#, "2 1[] 2[]"),
+            (r#""", a, ",""#, "0"),
+            (r#""a|b", a, "|""#, "2 1[a] 2[b]"),
+            (r#""a.b", a, ".""#, "2 1[a] 2[b]"),
+            (r#""a^b", a, "^""#, "2 1[a] 2[b]"),
+            (r#""a\\b", a, "\\""#, "2 1[a] 2[b]"),
+            (r#""a(b", a, "(""#, "2 1[a] 2[b]"),
+            (r#""a1b1c", a, 1"#, "3 1[a] 2[b] 3[c]"),
+            (r#""aébéc", a, "é""#, "3 1[a] 2[b] 3[c]"),
+        ],
+    );
+}
+
+#[test]
+fn split_on_a_regex() {
+    check_split(
+        &[],
+        "",
+        &[
+            (r#""a,,b,c", a, ",+""#, "3 1[a] 2[b] 3[c]"),
+            (r#""a,,b,c", a, /,+/"#, "3 1[a] 2[b] 3[c]"),
+            (r#""a,,b,c", a, @/,+/"#, "3 1[a] 2[b] 3[c]"),
+            (r#""a,b", a, /,/"#, "2 1[a] 2[b]"),
+            (r#""a.b", a, /./"#, "4 1[] 2[] 3[] 4[]"),
+            (r#""a^b", a, /^/"#, "1 1[a^b]"),
+            (r#""a$b", a, /$/"#, "1 1[a$b]"),
+            (r#""a|b", a, /|/"#, "1 1[a|b]"),
+            (r#""a.b", a, "\\.""#, "2 1[a] 2[b]"),
+            (r#""a12b", a, 12"#, "2 1[a] 2[b]"),
+            (r#"" a b", a, / /"#, "3 1[] 2[a] 3[b]"),
+            (r#""a  b c", a, "  ""#, "2 1[a] 2[b c]"),
+            (r#""aaba", a, "^a""#, "2 1[] 2[aba]"),
+            (r#""ababa", a, "a$""#, "2 1[abab] 2[]"),
+            (r#""abc", a, "x*""#, "1 1[abc]"),
+            (r#""abab", a, /b|$/"#, "3 1[a] 2[a] 3[]"),
+            (r#""a0b", a, (/,/)"#, "2 1[a] 2[b]"),
+            (r#""", a, "((""#, "0"),
+        ],
+    );
+}
+
+#[test]
+fn split_into_characters() {
+    let utf8 = "4 1[a] 2[é] 3[€] 4[x]";
+    check_split(
+        &[],
+        "",
+        &[
+            (r#""aé€x", a, """#, utf8),
+            (r#""aé€x", a, //"#, utf8),
+            (r#""aé€x", a, unset"#, utf8),
+            (r#""", a, """#, "0"),
+        ],
+    );
+    ucmd()
+        .arg(r#"BEGIN { n = split("a\xffb", a, ""); printf "%d%s", n, a[2] }"#)
+        .succeeds()
+        .stdout_is_bytes(b"3\xff");
+}
+
+#[test]
+fn split_without_a_separator_uses_fs() {
+    for (setup, string, expected) in [
+        ("", " a b ", "2 1[a] 2[b]"),
+        (r#"FS = ":""#, "a:b c", "2 1[a] 2[b c]"),
+        (r#"FS = "[0-9]+""#, "a12b3c", "3 1[a] 2[b] 3[c]"),
+        (r#"FS = """#, "ab", "2 1[a] 2[b]"),
+        ("FS = @/ /", " a b", "2 1[a] 2[b]"),
+        (r#"FPAT = "[a-z]""#, "ab cd", "2 1[ab] 2[cd]"),
+        (r#"FIELDWIDTHS = "1 1""#, "ab cd", "2 1[ab] 2[cd]"),
+        (r#"FS = ","; RS = """#, r"a,b\nc", "2 1[a] 2[b\nc]"),
+    ] {
+        check_split(&[], setup, &[(&format!(r#""{string}", a"#), expected)]);
+    }
+    ucmd()
+        .arg(r#"{ FS = ":"; n = split($0, a); print n, a[1], NF }"#)
+        .pipe_in("a b:c d\n")
+        .succeeds()
+        .stdout_only("2 a b 3\n");
+}
+
+#[test]
+fn split_elements_are_numeric_strings() {
+    ucmd()
+        .arg(
+            r#"BEGIN {
+                split("10 9 1e2 +5 0x1f 3x", a)
+                print (a[1] > a[2]), (a[3] == 100), a[3]
+                for (i = 1; i <= 6; i++) printf "%s ", typeof(a[i])
+            }"#,
+        )
+        .succeeds()
+        .stdout_only("1 1 1e2\nstrnum strnum strnum strnum string string ");
+}
+
+#[test]
+fn split_arguments_are_read_before_the_array_is_cleared() {
+    for (program, expected) in [
+        (
+            r#"BEGIN { a[1] = "x y"; n = split(a[1], a); print n, a[1], a[2] }"#,
+            "2 x y\n",
+        ),
+        (
+            r#"BEGIN { a[1] = ","; n = split("x,y", a, a[1]); print n, a[1], a[2] }"#,
+            "2 x y\n",
+        ),
+        (
+            r#"BEGIN { a["k"] = 1; print split("", a), length(a) }"#,
+            "0 0\n",
+        ),
+        (
+            r#"BEGIN { split("a b c", a); split("d", a); print length(a), a[1] }"#,
+            "1 d\n",
+        ),
+        (
+            r#"function f(p) { split("q r", p); return p[2] }
+               BEGIN { x[1]; print f(x), length(x), f() }"#,
+            "r 2 r\n",
+        ),
+        (
+            r#"BEGIN { split("a b", a[1]); split("c d e", a[1]["x"])
+                       print length(a), a[1]["x"][3] }"#,
+            "1 e\n",
+        ),
+        (
+            r#"BEGIN { print split("a:b", a, ":") split("c", b), a[1] b[1] }"#,
+            "21 ac\n",
+        ),
+    ] {
+        ucmd().arg(program).succeeds().stdout_only(expected);
+    }
+}
+
+#[test]
+fn split_ignores_case_in_a_regex_separator_only() {
+    check_split(
+        &[],
+        "IGNORECASE = 1",
+        &[
+            (r#""aXbxc", a, "x""#, "2 1[aXb] 2[c]"),
+            (r#""aXbxc", a, /x/"#, "3 1[a] 2[b] 3[c]"),
+            (r#""aXbxxc", a, "x+""#, "3 1[a] 2[b] 3[c]"),
+        ],
+    );
+    ucmd()
+        .arg(
+            r#"BEGIN { for (i = 0; i < 4; i++) { IGNORECASE = i % 2; printf "%d", split("aXbxc", a, /x/) } }"#,
+        )
+        .succeeds()
+        .stdout_only("2323");
+}
+
+#[test]
+fn split_in_posix_mode() {
+    for (body, expected) in [
+        (r#"print split("abc", a, "")"#, "3\n"),
+        (r#"print split("abc", a, //)"#, "3\n"),
+        (r#"FS = ""; print split("abc", a), a[1]"#, "1 abc\n"),
+        (r#"print split("a, b", a, ", ")"#, "2\n"),
+    ] {
+        ucmd()
+            .args(&["--posix", &format!("BEGIN {{ {body} }}")])
+            .succeeds()
+            .stdout_only(expected);
+    }
+}
+
+#[test]
+fn invalid_split_calls_are_fatal() {
+    for body in [
+        r#"x = 1; split("a b", x)"#,
+        r#"split("a b", 1)"#,
+        r#"split("a b", $1)"#,
+        r#"a[1] = 5; split("a b", a[1])"#,
+        r#"split("a b", a, "((")"#,
+        r"b[1]; split(b, a)",
+        r#"b[1]; split("a b", a, b)"#,
+        r"a[1]; split(a, a)",
+        r"a[1][1]; split(a[1], b)",
+        r#"a[1][1]; split("a b", b, a[1])"#,
+    ] {
+        ucmd()
+            .arg(format!("BEGIN {{ {body} }}"))
+            .fails_with_code(2)
+            .no_stdout()
+            .stderr_does_not_contain("panicked");
+    }
+}
