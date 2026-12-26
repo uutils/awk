@@ -461,46 +461,32 @@ impl ExprNode<'_> {
                     )
                 )
             }
-            Self::Getline(getline) => match getline {
-                Getline::FromInput(Some(var)) => {
-                    fmt_seq!(f, "getline ", var.fmt(f, namespace))
-                }
-                Getline::FromInput(None) => write!(f, "getline"),
-                Getline::FromFile(Some(var), file) => {
-                    fmt_seq!(
-                        f,
-                        "getline ",
-                        var.fmt(f, namespace),
-                        " < ",
-                        file.fmt(f, indent, 0, namespace)
+            Self::Getline(getline) => {
+                let concat_bp = BinaryOperator::Concat.binding_power();
+                let is_operand = parent_bp > BinaryPlaceOperator::Assignment.binding_power().0;
+                let (command, pipe, place, file) = match getline {
+                    Getline::FromInput(place) => (None, "", place, None),
+                    Getline::FromFile(place, file) => (None, "", place, Some(file)),
+                    Getline::PipeOut(place, command) => (Some(command), " | ", place, None),
+                    Getline::CoprocessOut(place, command) => (Some(command), " |& ", place, None),
+                };
+                fmt_seq!(
+                    f,
+                    maybe(
+                        is_operand,
+                        p(
+                            opt(command, |f, e| e.fmt(f, indent, concat_bp.0, namespace)),
+                            "{pipe}getline",
+                            opt(place, |f, place| fmt_seq!(f, " ", place.fmt(f, namespace))),
+                            opt(file, |f, e| fmt_seq!(
+                                f,
+                                " < ",
+                                e.fmt(f, indent, concat_bp.1, namespace)
+                            ))
+                        )
                     )
-                }
-                Getline::FromFile(None, file) => {
-                    fmt_seq!(f, "getline < ", file.fmt(f, indent, 0, namespace))
-                }
-                Getline::PipeOut(Some(place), e) => {
-                    fmt_seq!(
-                        f,
-                        e.fmt(f, indent, 0, namespace),
-                        " | getline ",
-                        place.fmt(f, namespace)
-                    )
-                }
-                Getline::PipeOut(None, e) => {
-                    fmt_seq!(f, e.fmt(f, indent, 0, namespace), " | getline")
-                }
-                Getline::CoprocessOut(Some(place), e) => {
-                    fmt_seq!(
-                        f,
-                        e.fmt(f, indent, 0, namespace),
-                        " |& getline ",
-                        place.fmt(f, namespace)
-                    )
-                }
-                Getline::CoprocessOut(None, e) => {
-                    fmt_seq!(f, e.fmt(f, indent, 0, namespace), " |& getline")
-                }
-            },
+                )
+            }
         }
     }
 }
