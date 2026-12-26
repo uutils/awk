@@ -3167,3 +3167,37 @@ fn assigning_a_scalar_to_argv_is_fatal() {
         );
     }
 }
+
+#[test]
+fn an_array_as_a_statement_is_fatal() {
+    for statement in [
+        "a",
+        "(a)",
+        "a[2]",
+        "(a[2])",
+        "1 ? a[2] : 2",
+        "for (a[2]; n < 1; n++) print 1",
+        "f(a)",
+        "f(a[2])",
+        "switch (a[2]) { default: print 1 }",
+        "switch (a[2]) { case 1: print 1 }",
+        "switch (a[2]) { case /x/: print 1 }",
+        "switch (a[2]) { }",
+    ] {
+        fails_on_array_as_scalar(
+            &format!(
+                r#"function f(x) {{ x; print "f" }}
+                   BEGIN {{ a[1]; a[2][1]; print "b"; {statement}; print "e" }}"#
+            ),
+            "b\n",
+        );
+    }
+}
+
+#[test]
+fn a_scalar_as_a_statement() {
+    ucmd()
+        .arg("BEGIN { x; print typeof(x); a[1]; a[2][1]; (a[3]); a[2][2]; print length(a), length(a[2]) }")
+        .succeeds()
+        .stdout_only("unassigned\n3 2\n");
+}

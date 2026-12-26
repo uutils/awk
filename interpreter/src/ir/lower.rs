@@ -29,7 +29,7 @@ use crate::{
         Arg, ConstNonLocal, Instruction, IxWidth, Label, PlaceTy, Reg, RegWidth, UserNonLocal,
         lower::utils::{
             CallConv, LinearRegRange, RegAlloc, ResolvedPlace, RtType, TypedArg, TypedPlace,
-            may_clobber_vars,
+            may_clobber_vars, may_yield_array,
         },
     },
     vm::{Consts, Function, SymbolTable, types::Value},
@@ -388,7 +388,13 @@ impl<'a> CodeGen<'a> {
     fn lower_simple_statement(&mut self, stmnt: &SimpleStatement) {
         match stmnt {
             SimpleStatement::Expression(expr, metadata) => {
-                self.with_metadata(*metadata).lower_expr(expr);
+                let this = &mut *self.with_metadata(*metadata);
+                let (mut this, val) = this.lower_expr(expr);
+                if may_yield_array(expr) {
+                    let (arg, ty) = val.into_arg();
+                    let (mut this, dest) = this.alloc_reg();
+                    this.emit(Instruction::CopyS { dest, arg, ty });
+                }
             }
             SimpleStatement::Command { name, args, redirection, metadata } => {
                 let this = &mut *self.with_metadata(*metadata);
@@ -462,6 +468,10 @@ impl<'a> CodeGen<'a> {
     ) {
         let scr = self.regs.alloc();
         self.lower_expr_into(scrutinee, *scr);
+        if branches.is_empty() {
+            let (arg, ty) = TypedArg::new_reg(*scr).into_arg();
+            self.emit(Instruction::CopyS { dest: *scr, arg, ty });
+        }
         let cmp = self.regs.alloc();
 
         let default_pos = default.map_or(branches.len(), |(_, pos)| *pos);
