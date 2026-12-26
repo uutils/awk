@@ -54,7 +54,8 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
     let rt_arena = Bump::with_capacity(4000); // 4KB minus metadata-ish
     let (mut cg, metadata, diagnostics) = {
         let ast_arena = Bump::with_capacity(4000);
-        let mut parser = Parser::new(&ast_arena, args.pretty_print.is_some());
+        let mut parser = Parser::new(&ast_arena, args.pretty_print.is_some())
+            .with_gnu_variables(!(args.posix || args.traditional));
         let ast = if args.program.0.is_empty() {
             let code = args.code.as_ref().unwrap();
             parser.parse(FileCache::Cli(0), code.as_encoded_bytes())

@@ -213,7 +213,7 @@ pub enum Token {
     RstartVariable,
     #[regex("(awk::)?RLENGTH", accept_operator)]
     RlengthVariable,
-    #[regex("(awk::)?ERRNO", accept_operator)]
+    #[regex("(awk::)?ERRNO", |lex| parse_gnu_variable(lex, "ERRNO", Token::ErrnoVariable))]
     ErrnoVariable,
     #[regex("(awk::)?ENVIRON", accept_operator)]
     EnvironVariable,
@@ -324,6 +324,7 @@ pub struct Extra {
     ctx: Context,
     posix_strict: bool,
     gnu_strict: bool,
+    pub gnu_variables: bool,
     encoding: LocaleEncoding,
 }
 
@@ -371,6 +372,7 @@ impl Token {
                 ctx: Context::AcceptExpression,
                 posix_strict,
                 gnu_strict,
+                gnu_variables: !posix_strict,
                 encoding,
             },
         )
@@ -727,6 +729,15 @@ fn parse_non_posix_keyword(lex: &mut Lexer, other: Token) -> Token {
     } else {
         accept_expression(lex);
         other
+    }
+}
+
+fn parse_gnu_variable(lex: &mut Lexer, name: &str, variable: Token) -> Token {
+    accept_operator(lex);
+    if lex.extras.gnu_variables {
+        variable
+    } else {
+        Token::Identifier(StaticInterner::intern_ident(name))
     }
 }
 

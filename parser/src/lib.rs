@@ -54,6 +54,7 @@ pub struct Parser<'a> {
     concurrent: bool,
     // Disables file include materialization and enables metadata recording.
     dry: bool,
+    gnu_variables: bool,
     /// Whether `break` is allowed (inside a loop or `switch`).
     break_allowed: bool,
     /// Whether `continue` is allowed (inside a loop only).
@@ -76,12 +77,19 @@ impl<'a> Parser<'a> {
             namespace: StaticInterner::awk_ident(),
             concurrent: false,
             dry,
+            gnu_variables: true,
             break_allowed: false,
             continue_allowed: false,
             return_allowed: false,
             next_allowed: true,
             nextfile_allowed: true,
         }
+    }
+
+    #[must_use]
+    pub const fn with_gnu_variables(mut self, enabled: bool) -> Self {
+        self.gnu_variables = enabled;
+        self
     }
 
     pub fn parse(
@@ -91,7 +99,7 @@ impl<'a> Parser<'a> {
     ) -> Result<&mut Ast<'a>, DiagnosticStore> {
         self.file.clone_from(&file);
         self.ast.diagnostics.cache(self.file.clone(), source);
-        let mut lex = Lexer::new(source);
+        let mut lex = Lexer::new(source, self.gnu_variables);
         match self.parse_top(&mut lex, true) {
             Ok(_) => Ok(&mut self.ast),
             Err(error) => {
@@ -963,7 +971,7 @@ impl<'a> Parser<'a> {
     ) -> (T, FileCache) {
         let old = replace(&mut self.file, file);
         self.ast.diagnostics.cache(self.file.clone(), source);
-        let mut lex = Lexer::new(source);
+        let mut lex = Lexer::new(source, self.gnu_variables);
 
         let ret = f(self, &mut lex);
         (ret, replace(&mut self.file, old))

@@ -3677,3 +3677,41 @@ fn errno_describes_why_a_file_did_not_open_in_beginfile() {
 fn errno_can_be_assigned() {
     check_getline(r#"BEGIN { ERRNO = "x"; print ERRNO }"#, &[], "x\n");
 }
+
+#[test]
+fn errno_is_an_ordinary_variable_in_posix_and_traditional_modes() {
+    for mode in ["--posix", "--traditional"] {
+        for (program, expected) in [
+            (
+                r#"BEGIN { ERRNO["a"] = 1; for (k in ERRNO) print k, ERRNO[k] }"#,
+                "a 1\n",
+            ),
+            (
+                "function f(ERRNO) { return ERRNO + 1 } BEGIN { print f(4) }",
+                "5\n",
+            ),
+            (
+                "function ERRNO() { return 7 } BEGIN { print ERRNO() }",
+                "7\n",
+            ),
+            (
+                r#"BEGIN { ERRNO = "x"; r = (getline l < "nofile"); print r, ERRNO }"#,
+                "-1 x\n",
+            ),
+        ] {
+            ucmd()
+                .args(&[mode, program])
+                .succeeds()
+                .stdout_only(expected);
+        }
+        ucmd()
+            .args(&[
+                mode,
+                "-v",
+                "ERRNO=5",
+                "BEGIN { print ERRNO; ERRNO++; print ERRNO }",
+            ])
+            .succeeds()
+            .stdout_only("5\n6\n");
+    }
+}
