@@ -589,6 +589,16 @@ fn lexer_test_control_flow_keywords() {
 }
 
 #[test]
+fn lexer_test_ignorecase_is_an_identifier_in_posix_mode() {
+    let src = b"IGNORECASE awk::IGNORECASE";
+    assert_eq!(lex(src, false, false), [Token::IgnorecaseVariable; 2]);
+    assert_eq!(
+        lex(src, true, false),
+        [ident("IGNORECASE"), ident("IGNORECASE")]
+    );
+}
+
+#[test]
 fn lexer_test_builtin_variables() {
     let str = b"NR FNR NF FS FPAT FIELDWIDTHS RS RT OFS ORS FILENAME ARGC ARGV SUBSEP ARGIND OFMT \
                 RSTART RLENGTH IGNORECASE ENVIRON PROCINFO SYMTAB FUNCTAB";

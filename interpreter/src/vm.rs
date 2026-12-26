@@ -727,6 +727,13 @@ impl<'a> Interpreter<'a> {
     /// variable gets the same side effects as when the program assigns it.
     pub fn assign_variable(&mut self, var: Variable, value: &[u8]) -> Result<(), AssignError> {
         let val = Value::new_input_string(value.into());
+        let var = match var {
+            Variable::Ignorecase if self.mode == ExecMode::Posix => Variable::User(Identifier {
+                namespace: StaticInterner::awk_ident(),
+                literal: StaticInterner::intern_ident("IGNORECASE"),
+            }),
+            var => var,
+        };
         match BuiltInVar::try_from(&var) {
             Ok(sys) if !sys.is_always_scalar() => Err(AssignError::Array(sys.to_string())),
             Ok(sys) => {

@@ -3037,3 +3037,59 @@ fn ignorecase_applies_to_regex_matching() {
         &[(r#"IGNORECASE = 1; print "A" ~ /a/"#, "0")],
     );
 }
+
+#[test]
+fn ignorecase_is_an_ordinary_variable_in_posix_and_traditional_modes() {
+    for mode in ["--posix", "--traditional"] {
+        for (program, expected) in [
+            (
+                r#"BEGIN { IGNORECASE["a"] = 1; for (k in IGNORECASE) print k, IGNORECASE[k] }"#,
+                "a 1\n",
+            ),
+            (
+                "function f(IGNORECASE) { return IGNORECASE + 1 } BEGIN { print f(4) }",
+                "5\n",
+            ),
+            (
+                "function IGNORECASE() { return 7 } BEGIN { print IGNORECASE() }",
+                "7\n",
+            ),
+            (
+                "BEGIN { print length(IGNORECASE), IGNORECASE + 0 }",
+                "0 0\n",
+            ),
+            (
+                r#"BEGIN { IGNORECASE = 1; print "A" ~ /a/, IGNORECASE }"#,
+                "0 1\n",
+            ),
+        ] {
+            ucmd()
+                .args(&[mode, program])
+                .succeeds()
+                .stdout_only(expected);
+        }
+        ucmd()
+            .args(&[
+                mode,
+                "-v",
+                "IGNORECASE=5",
+                r#"BEGIN { print IGNORECASE, "A" ~ /a/; IGNORECASE++; print IGNORECASE }"#,
+            ])
+            .succeeds()
+            .stdout_only("5 0\n6\n");
+    }
+}
+
+#[test]
+fn ignorecase_is_a_special_variable_by_default() {
+    for (program, code) in [
+        (r#"BEGIN { IGNORECASE["a"] = 1 }"#, 2),
+        (
+            "function f(IGNORECASE) { return 1 } BEGIN { print f(4) }",
+            1,
+        ),
+        ("function IGNORECASE() { return 7 } BEGIN { print 1 }", 1),
+    ] {
+        ucmd().arg(program).fails_with_code(code).no_stdout();
+    }
+}

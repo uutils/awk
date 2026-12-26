@@ -22,10 +22,12 @@ pub struct Lexer<'a> {
 type LexItem<'a> = <Lexer<'a> as Iterator>::Item;
 
 impl<'a> Lexer<'a> {
-    pub fn new(source: &'a [u8]) -> Self {
+    pub fn new(source: &'a [u8], gnu_variables: bool) -> Self {
+        // TODO: wire in POSIX & GNU strict conformance.
+        let mut inner = Token::lex(source, false, false);
+        inner.extras.gnu_variables = gnu_variables;
         Self {
-            // TODO: wire in POSIX & GNU strict conformance.
-            inner: Token::lex(source, false, false).spanned().peekable(),
+            inner: inner.spanned().peekable(),
             span: Span::default(),
             source,
         }
