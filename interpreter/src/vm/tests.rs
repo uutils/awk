@@ -1044,8 +1044,12 @@ fn records_do_not_depend_on_read_sizes() {
         "aXYbXYXYc",
         "XY",
         "a1b22c333",
+        "aXYabcbXYabdXYab",
+        "aXabbabbabbbXabaXabb",
     ];
-    for rs in ["\n", "é", "", "XY", "[0-9]+", "\n+"] {
+    for rs in [
+        "\n", "é", "", "XY", "[0-9]+", "\n+", "XY(abc)?", "X(abb)*", "X|XYab",
+    ] {
         let rs = Value::new_string(rs.as_bytes().into());
         for input in inputs {
             let whole = split_records(&rs, input.as_bytes(), usize::MAX);

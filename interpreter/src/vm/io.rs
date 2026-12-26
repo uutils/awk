@@ -293,7 +293,7 @@ pub(crate) enum Separator<'a> {
     Byte(u8, Value<'a>),
     Str(Finder<'static>, Value<'a>),
     BlankLines,
-    Regex(Value<'a>),
+    Regex(Value<'a>, usize),
 }
 
 impl<'a> Separator<'a> {
@@ -304,7 +304,7 @@ impl<'a> Separator<'a> {
         }
         // `@/./` is a regexp even though it is a single character.
         if rs.is_regex() {
-            return Self::Regex(rs.clone());
+            return Self::regex(rs.clone());
         }
         let posix = mode == ExecMode::Posix;
         let char = if posix {
@@ -319,8 +319,16 @@ impl<'a> Separator<'a> {
             // Multi-character (or non-UTF-8) `RS` is a regexp (gawk extension).
             // gawk keeps `typeof(RS)` as `"string"` after regexp splitting, so we do
             // not type-taint `symbols.rs`.
-            None => Self::Regex(Value::new_regex(rs.regex_source(mode).as_ref().into())),
+            None => Self::regex(Value::new_regex(rs.regex_source(mode).as_ref().into())),
         }
+    }
+
+    fn regex(regex: Value<'a>) -> Self {
+        let lookahead = match &*regex.to_bytes() {
+            source if source.iter().any(|b| b"*+?{|".contains(b)) => source.len(),
+            _ => 1,
+        };
+        Self::Regex(regex, lookahead)
     }
 
     fn literal(bytes: &[u8]) -> Self {
@@ -413,15 +421,19 @@ impl InputBuf {
                 .find(|&i| unseen.get(i + 1) == Some(&b'\n'))
                 .map(|i| i..i + count_newlines(&unseen[i..])),
             // Empty matches are ignored: `RS = "()"` must not split between chars.
-            Separator::Regex(regex) => regex.find_nonempty_match(unseen, mode)?,
+            Separator::Regex(regex, _) => regex.find_nonempty_match(unseen, mode)?,
         }
         .map(|found| self.scanned + found.start..self.scanned + found.end);
 
         // A match that ends at the buffer end may still grow (e.g. `RS = "\n+"`),
         // so keep reading unless we have reached EOF.
-        let can_grow = matches!(separator, Separator::BlankLines | Separator::Regex(_));
+        let lookahead = match separator {
+            Separator::Byte(..) | Separator::Str(..) => 0,
+            Separator::BlankLines => 1,
+            Separator::Regex(_, lookahead) => *lookahead,
+        };
         let found = match found {
-            Some(found) if self.eof || !can_grow || found.end < tail.len() => found,
+            Some(found) if self.eof || found.end + lookahead <= tail.len() => found,
             _ if !self.eof => {
                 (self.scanned, self.blank) = match separator {
                     Separator::Byte(..) => (tail.len(), 0),
@@ -431,7 +443,7 @@ impl InputBuf {
                     Separator::BlankLines => {
                         found.map_or((tail.len() - 1, 0), |found| (found.start, found.len()))
                     }
-                    Separator::Regex(_) => (0, 0),
+                    Separator::Regex(..) => (0, 0),
                 };
                 return Ok(Scan::NeedMore);
             }
