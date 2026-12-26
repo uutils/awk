@@ -696,6 +696,7 @@ impl Record {
         }
         let kind = new.map_or(FieldKind::Input, FieldKind::of);
         if !self.field_kinds.is_empty() || kind != FieldKind::Input || at >= old_len {
+            // Existing fields count as input but newly added ones count as missing.
             self.field_kinds.resize(old_len, FieldKind::Input);
             self.field_kinds.resize(fields.len(), FieldKind::Missing);
             if new.is_some() {
