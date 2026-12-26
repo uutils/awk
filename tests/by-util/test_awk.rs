@@ -1460,6 +1460,17 @@ fn null_match_regex_field_split() {
 }
 
 #[test]
+fn regex_field_split_without_gawk_bugs() {
+    for (fs, record, expected) in [(r"a|\<b", "xaby", "2 x|by\n"), ("^x*", "ab", "1 ab|\n")] {
+        ucmd()
+            .args(&["-F", fs, r#"{ print NF, $1 "|" $2 }"#])
+            .pipe_in(format!("{record}\n"))
+            .succeeds()
+            .stdout_only(expected);
+    }
+}
+
+#[test]
 fn empty_fs_field_split() {
     ucmd()
         .arg(r#"BEGIN { FS = ""; $0 = "foo bar baz"; print $1 $2 $3, NF }"#)
