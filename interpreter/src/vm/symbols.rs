@@ -97,7 +97,7 @@ pub struct SymbolTable<'a> {
     pub(crate) rlength: Value<'a>,
     /// Subscript separator for multi-dimensional array keys. Default `"\034"`.
     /// Read when building compound array indices.
-    pub(super) subsep: Value<'a>,
+    pub(crate) subsep: Value<'a>,
     /// GNU extension: gettext text domain for localized strings. Default
     /// `"messages"`.
     pub(super) textdomain: Value<'a>,

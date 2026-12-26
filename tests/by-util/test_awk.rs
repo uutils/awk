@@ -3255,3 +3255,177 @@ fn match_honors_ignorecase() {
         ],
     );
 }
+
+const DUMP_GROUPS: &str = r#"
+    function dump(a,  i, s) {
+        s = length(a)
+        for (i = 0; i < 20; i++)
+            if (i in a) s = s " " i "=" a[i] "@" a[i, "start"] "+" a[i, "length"]
+        print s
+    }
+"#;
+
+fn check_groups(cases: &[(&str, &str)]) {
+    for (body, expected) in cases {
+        ucmd()
+            .arg(format!("{DUMP_GROUPS} BEGIN {{ {body}; dump(a) }}"))
+            .succeeds()
+            .stdout_only(format!("{expected}\n"));
+    }
+}
+
+#[test]
+fn match_array_holds_the_groups_that_took_part() {
+    check_groups(&[
+        (
+            r#"match("foobar", /(o+)(b)(z)?/, a)"#,
+            "9 0=oob@2+3 1=oo@2+2 2=b@4+1",
+        ),
+        (r#"match("ab", /b/, a)"#, "3 0=b@2+1"),
+        (r#"match("abc", /(x*)(b)?/, a)"#, "6 0=@1+0 1=@1+0"),
+        (
+            r#"match("aXbXc", /(a)(b)?X(b)|(q)/, a)"#,
+            "9 0=aXb@1+3 1=a@1+1 3=b@3+1",
+        ),
+        (
+            r#"match("abac", /((a)|(b))*c/, a)"#,
+            "9 0=abac@1+4 1=a@3+1 2=a@3+1",
+        ),
+        (
+            r#"match("foobar", "(((((((((((o)))))))))))", a)"#,
+            "36 0=o@2+1 1=o@2+1 2=o@2+1 3=o@2+1 4=o@2+1 5=o@2+1 6=o@2+1 7=o@2+1 \
+             8=o@2+1 9=o@2+1 10=o@2+1 11=o@2+1",
+        ),
+    ]);
+}
+
+#[test]
+fn match_array_is_cleared_first() {
+    check_groups(&[
+        (r#"a["x"] = 1; match("foo", /z/, a)"#, "0"),
+        (r#"a["x"] = 1; match("foo", /f/, a)"#, "3 0=f@1+1"),
+        (
+            r#"for (i = 0; i < 5000; i++) a[i]; match("foo", /f/, a)"#,
+            "3 0=f@1+1",
+        ),
+        // BUG(gawk): MinRX reports invalid bounds for the first group, and gawk
+        // prints garbage or aborts.
+        (
+            r#"match("", "()(((b|)|)|)|", a)"#,
+            "12 0=@1+0 2=@1+0 3=@1+0 4=@1+0",
+        ),
+        (
+            r#"match("b", "()b((()|)|)|", a)"#,
+            "12 0=b@1+1 2=@2+0 3=@2+0 4=@2+0",
+        ),
+        (
+            r#"match("ab", /(a)(b)/, a); match("ab", /(b)/, a)"#,
+            "6 0=b@2+1 1=b@2+1",
+        ),
+        (
+            r#"a["s"] = "abc"; a["r"] = "(b)"; match(a["s"], a["r"], a)"#,
+            "6 0=b@2+1 1=b@2+1",
+        ),
+    ]);
+    check_begin(
+        &[],
+        &[(r#"match("x", /y/, a); print isarray(a), length(a)"#, "1 0")],
+    );
+}
+
+#[test]
+fn match_array_elements_are_input_text() {
+    check_begin(
+        &[],
+        &[
+            (
+                r#"match("10 x 0x1A", /([^ ]+) ([^ ]+) ([^ ]+)/, a); print typeof(a[1]), typeof(a[2]), typeof(a[3])"#,
+                "strnum string string",
+            ),
+            (r#"match("a10b", /[0-9]+/, a); print (a[0] < 9)"#, "0"),
+            (
+                r#"match("ab", /b/, a); print typeof(a[0, "start"]), typeof(a[0, "length"])"#,
+                "number number",
+            ),
+            (
+                r#"SUBSEP = ":"; match("ab", /b/, a); print a["0:start"], a["0:length"], length(a)"#,
+                "2 1 3",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn match_fills_parameters_and_subarrays() {
+    check_begin(
+        &[],
+        &[
+            (
+                r#"match("abc", /(b)/, m[1]); print isarray(m[1]), m[1][1], m[1][1, "start"]"#,
+                "1 b 2",
+            ),
+            (
+                r#"m[1][5]; match("abc", /(b)/, m[1]); print m[1][1], length(m[1]), length(m)"#,
+                "b 6 1",
+            ),
+            (r#"match("abc", /b/, m[1][2]); print m[1][2][0]"#, "b"),
+            (r#"match("abc", /b/, m[1, 2]); print m[1, 2][0]"#, "b"),
+            (r#"match("abc", /b/, m[i++]); print i, m[0][0]"#, "1 b"),
+            (
+                r#"m[1][1][7]; match("abc", /(b)/, m[1]); print m[1][1], length(m[1])"#,
+                "b 6",
+            ),
+        ],
+    );
+    ucmd()
+        .arg(
+            r#"function next_num(s,  m) {
+                   if (!match(s, /[a-z]([0-9]+)/, m)) return "."
+                   return m[1] "/" next_num(substr(s, RSTART + RLENGTH))
+               }
+               function fill(x) { return match("abc", /(b)/, x) }
+               BEGIN { print next_num("a1b22c333"); q[9]; print fill(q), q[1], length(q) }"#,
+        )
+        .succeeds()
+        .stdout_only("1/22/333/.\n2 b 6\n");
+}
+
+#[test]
+fn match_array_agrees_with_the_other_results() {
+    check_begin(
+        &[],
+        &[
+            (
+                r#"print match("ab", "b", a) + match("abb", "b+", a), RLENGTH, a[0]"#,
+                "4 2 bb",
+            ),
+            (
+                r#"IGNORECASE = 1; print match("xAb", /(a)(B)/, a), a[0], a[1], a[2]"#,
+                "2 Ab A b",
+            ),
+            (
+                r#"$0 = "foo bar 10"; match($0, /b.r/, m); $2 = "zz"; print m[0], $0"#,
+                "bar foo zz 10",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn invalid_match_array_calls_fail() {
+    for body in [
+        r#"a = 1; match("abc", "b", a)"#,
+        r#"match("abc", "b", 1)"#,
+        r#"match("abc", "b", $1)"#,
+        r#"match("abc", "b", RSTART)"#,
+        r#"match("abc", "b", (a))"#,
+        r#"m[1] = 3; match("abc", "b", m[1])"#,
+        r#"match("b", "[", a)"#,
+    ] {
+        ucmd()
+            .arg(format!("BEGIN {{ {body}; print \"not reached\" }}"))
+            .fails_with_code(2)
+            .no_stdout()
+            .stderr_does_not_contain("panicked");
+    }
+}

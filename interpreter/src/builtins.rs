@@ -13,14 +13,15 @@
 //! Behavior follows the [gawk built-in function](https://www.gnu.org/software/gawk/manual/html_node/Built_002din.html)
 //! documentation. Non-trivial builtins are stubbed with `todo!` until implemented.
 
-use minrx::{MatchError, RegexError};
+use minrx::{Match, MatchError, RegexError};
 use parser::{AriadneSpan, BuiltinFunction};
+use smallvec::SmallVec;
 
 use crate::{
     InterpreterError,
     vm::{
         Interpreter,
-        types::{Value, str_to_num},
+        types::{ArrayMap, Value, str_to_num},
     },
 };
 
@@ -28,6 +29,8 @@ use rc_vec::RcVec as Vec;
 
 /// Bit width used by gawk bitwise ops on ordinary (non-MPFR) numbers.
 const BIT_MASK: u64 = (1u64 << 53) - 1;
+
+const MAX_REUSED_CAPACITY: usize = 1024;
 
 #[derive(Debug)]
 pub(crate) enum BuiltinError {
@@ -39,6 +42,7 @@ pub(crate) enum BuiltinError {
     /// A negative number was passed to a bitwise function.
     NegativeOperand(f64),
     ArrayAsScalar,
+    ScalarAsArray,
     Regex(RegexError),
 }
 
@@ -64,6 +68,7 @@ impl BuiltinError {
                 InterpreterError::NegativeBitwiseOperand(span, n.to_string())
             }
             Self::ArrayAsScalar => InterpreterError::ScalarUseOfArrary(span),
+            Self::ScalarAsArray => InterpreterError::ArrayUseOfScalar(span),
             Self::Regex(err) => InterpreterError::Regex(span, err),
         }
     }
@@ -155,9 +160,8 @@ impl<'a> Interpreter<'a> {
     }
 
     fn builtin_match(&mut self, args: &[Value<'a>]) -> Result<Value<'a>, BuiltinError> {
-        let [subject, pattern] = require_args(args, 2, 3)? else {
-            todo!("the array argument of `match`")
-        };
+        let args = require_args(args, 2, 3)?;
+        let (subject, pattern) = (&args[0], &args[1]);
         if subject.is_array() || pattern.is_array() {
             return Err(BuiltinError::ArrayAsScalar);
         }
@@ -169,13 +173,46 @@ impl<'a> Interpreter<'a> {
             unreachable!("`regex_for` always returns a regex")
         };
 
-        let (start, length) = match regex.find(&subject)? {
+        let found = if let Some(array) = args.get(2) {
+            let mut array = array.array_mut().ok_or(BuiltinError::ScalarAsArray)?;
+            let groups = regex.captures(&subject)?.unwrap_or_default();
+            if array.capacity() > MAX_REUSED_CAPACITY {
+                *array = ArrayMap::default();
+            } else {
+                array.clear();
+            }
+            self.store_groups(&mut array, &subject, &groups);
+            groups.first().copied().flatten()
+        } else {
+            regex.find(&subject)?
+        };
+
+        let (start, length) = match found {
             Some(m) => (index_value(m.start + 1), index_value(m.end - m.start)),
             None => (Value::new_int(0), Value::new_int(-1)),
         };
         self.symbols.rstart = start.clone();
         self.symbols.rlength = length;
         Ok(start)
+    }
+
+    fn store_groups(&self, array: &mut ArrayMap<'a>, subject: &[u8], groups: &[Option<Match>]) {
+        let mut subsep = SmallVec::<[u8; 16]>::new_const();
+        self.symbols.subsep.write_string(&mut subsep);
+
+        for (i, group) in groups.iter().enumerate() {
+            let Some((start, text)) =
+                group.and_then(|g| Some((g.start, subject.get(g.start..g.end)?)))
+            else {
+                continue;
+            };
+            let mut buf = itoa::Buffer::new();
+            let n = buf.format(i).as_bytes();
+
+            array.insert(n.to_vec(), Value::new_input_string(text.into()));
+            array.insert([n, &subsep, b"start"].concat(), index_value(start + 1));
+            array.insert([n, &subsep, b"length"].concat(), index_value(text.len()));
+        }
     }
 }
 

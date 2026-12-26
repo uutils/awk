@@ -5,7 +5,7 @@
 
 use std::{
     borrow::Cow,
-    cell::{OnceCell, RefCell},
+    cell::{OnceCell, RefCell, RefMut},
     cmp::Ordering,
     fmt::Display,
     hash::{Hash, Hasher},
@@ -356,6 +356,13 @@ impl<'a> Value<'a> {
 
     pub const fn is_array(&self) -> bool {
         matches!(self, Self(AwkValue::Array(_)))
+    }
+
+    pub fn array_mut(&self) -> Option<RefMut<'_, ArrayMap<'a>>> {
+        match &self.0 {
+            AwkValue::Array(array) => Some(array.borrow_mut()),
+            _ => None,
+        }
     }
 
     pub fn array_insert(&mut self, key: Vec<u8>, val: Self) -> Option<()> {
