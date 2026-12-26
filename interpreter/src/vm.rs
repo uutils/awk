@@ -1566,7 +1566,11 @@ impl Place {
             PlaceTy::BtInVal => {
                 let span = intrp.get_span(metadata);
                 // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
-                intrp.vm.sync_btin_write(unsafe { self.arg.sys }, val, span)
+                let sys = unsafe { self.arg.sys };
+                if !sys.is_always_scalar() && intrp.vm.symbols.get_btin(sys).is_array() {
+                    return Err(InterpreterError::ScalarUseOfArrary(span));
+                }
+                intrp.vm.sync_btin_write(sys, val, span)
             }
         }
     }
