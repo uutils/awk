@@ -196,6 +196,37 @@ fn escapes_in_brackets_of_a_separator_string() {
 }
 
 #[test]
+fn regex_word_boundary() {
+    ucmd()
+        .arg(r"{ print ($0 ~ /\yfoo/), ($0 ~ /foo\y/), ($0 ~ /\yfoo\y/), ($0 ~ /o\yo/), ($0 ~ /\\y/) }")
+        .pipe_in("a foo b\nfoobar\nafoo\n\\y\n\n")
+        .succeeds()
+        .stdout_only("1 1 1 0 0\n1 0 0 0 0\n0 1 0 0 0\n0 0 0 0 1\n0 0 0 0 0\n");
+    ucmd()
+        .arg(r#"BEGIN { FPAT = "\\y[a-z]+\\y" } { print NF, $2 }"#)
+        .pipe_in("ab, 1cd ef\n")
+        .succeeds()
+        .stdout_only("2 ef\n");
+    ucmd()
+        .arg(r"BEGIN { x = @/\yfoo/; print x }")
+        .succeeds()
+        .stdout_only("\\yfoo\n");
+    ucmd()
+        .arg(r#"BEGIN { print ("b" ~ /[\y]/), ("y" ~ /[\y]/), ("\\" ~ /[\y]/) }"#)
+        .succeeds()
+        .stdout_only("1 0 0\n");
+    for mode in ["--posix", "--traditional"] {
+        ucmd()
+            .args(&[
+                mode,
+                r#"BEGIN { print ("ay" ~ /a\y/), ("a" ~ /a\y/), ("y" ~ /[\y]/), ("b" ~ /[\y]/) }"#,
+            ])
+            .succeeds()
+            .stdout_only("1 0 1 0\n");
+    }
+}
+
+#[test]
 fn range_pattern_runs_from_start_through_end() {
     // The range covers each record from one matching `start` through the next
     // matching `end`, both included. `end` also ends a range opened on the same
