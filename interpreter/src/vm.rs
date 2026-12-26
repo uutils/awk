@@ -19,12 +19,7 @@ mod symbols;
 mod tests;
 pub mod types;
 
-use std::{
-    mem::{self, MaybeUninit},
-    ops::Range,
-    rc::Rc,
-    vec::Vec as StdVec,
-};
+use std::{mem::MaybeUninit, ops::Range, rc::Rc, vec::Vec as StdVec};
 
 use bumpalo::{Bump, collections::Vec};
 use hashbrown::HashMap;
@@ -36,6 +31,7 @@ use parser::{
 pub use printf::FormatError;
 use rc_vec::RcVec;
 use smallvec::SmallVec;
+pub(crate) use symbols::Record;
 pub use symbols::SymbolTable;
 use thunderdome::Arena as Thunderdome;
 
@@ -48,7 +44,6 @@ use crate::{
     },
     vm::{
         io::{IoRequest, StreamId},
-        symbols::Record,
         types::{AwkRegex, Value},
     },
 };
@@ -91,17 +86,24 @@ pub enum ExecMode {
 /// is not really the path to fast context switches, so we own the task arena
 /// here and give the driver [`u64`]-sized [`TaskId`] handles.
 pub struct Interpreter<'a> {
-    ctx: Task<'a>,
     global_reg_hwm: RegWidth,
-    pub(crate) symbols: SymbolTable<'a>,
-    pub(crate) record: Record,
+    pub(crate) vm: VmState<'a>,
     /// Cached regexp `Value` for multi-character `RS`; invalidated when `RS` changes.
     rs_regex_cache: Option<Value<'a>>,
+    tasks: Thunderdome<Task<'a>>,
+}
+
+/// Shared VM state accessed inside [`Interpreter::eval_loop`]. Grouped into a
+/// single struct so [`Ctx`] only needs two pointers (`&mut Task` and
+/// `&mut VmState`), keeping single-base-pointer addressing and low register
+/// pressure in the dispatch loop.
+pub(crate) struct VmState<'a> {
+    pub(crate) symbols: SymbolTable<'a>,
+    pub(crate) record: Record,
     dynamic_regex_cache: HashMap<StdVec<u8>, Rc<AwkRegex>>,
     consts: Consts<'a>,
-    io: IoTable,
-    tasks: Thunderdome<Task<'a>>,
-    mode: ExecMode,
+    pub(crate) io: IoTable,
+    pub(crate) mode: ExecMode,
     metadata: MetadataStore<AriadneSpan>,
 }
 
@@ -159,7 +161,7 @@ impl TaskId {
                 let task = intrp.tasks.remove(self.0).unwrap();
                 *self = Self(intrp.tasks.insert(task));
             }
-            Some(Pending::Read(stream)) => intrp.io.clear_read_waiter(stream, *self),
+            Some(Pending::Read(stream)) => intrp.vm.io.clear_read_waiter(stream, *self),
             Some(Pending::Join { target, .. }) => intrp.tasks[target.0].state = TaskState::Running,
             Some(Pending::WriteErr(_)) | None => {}
         }
@@ -176,23 +178,17 @@ pub(crate) enum Pending {
 
 impl Task<'_> {
     #[inline]
-    const fn empty() -> Self {
-        Task {
-            frames: StdVec::new(),
-            program_counter: 0,
-            code_end: 0,
-            registers: Registers(StdVec::new()),
-            reg_offset: 0,
-            pending: None,
-            state: TaskState::Root,
-        }
-    }
-
-    #[inline]
     fn unwind(&mut self) {
         self.reg_offset = 0;
         self.frames.clear();
     }
+}
+
+/// Disjoint borrow view of the active task and shared VM state used inside
+/// [`Interpreter::eval_loop`] so `self.tasks` is not borrowed on hot paths.
+pub(crate) struct Ctx<'vm, 'a> {
+    ctx: &'vm mut Task<'a>,
+    pub(crate) vm: &'vm mut VmState<'a>,
 }
 
 /// We use a virtual stack because this way we never overflow the stack,
@@ -286,17 +282,18 @@ struct Place {
 impl<'a> Interpreter<'a> {
     pub fn new(mode: ExecMode, code: CodeGen<'a>, metadata: MetadataStore<AriadneSpan>) -> Self {
         Self {
-            ctx: Task::empty(),
             global_reg_hwm: code.regs.hwm,
-            symbols: code.symbols,
-            record: Record::new(),
+            vm: VmState {
+                symbols: code.symbols,
+                record: Record::new(),
+                dynamic_regex_cache: HashMap::new(),
+                consts: code.consts,
+                io: IoTable::new(),
+                mode,
+                metadata,
+            },
             rs_regex_cache: None,
-            dynamic_regex_cache: HashMap::new(),
-            consts: code.consts,
-            io: IoTable::new(),
             tasks: Thunderdome::new(),
-            mode,
-            metadata,
         }
     }
 
@@ -306,7 +303,41 @@ impl<'a> Interpreter<'a> {
         I: IntoIterator<Item = S>,
         S: AsRef<[u8]>,
     {
-        self.symbols.set_argc_argv(args);
+        self.vm.symbols.set_argc_argv(args);
+    }
+
+    /// Reads and triggers side-effects of built-in variables on read.
+    ///
+    /// Splitting the record to count its fields fails if `FS` or `FPAT` is
+    /// not a valid regex.
+    pub fn sync_nf_read(&mut self) -> std::result::Result<Value<'a>, RegexError> {
+        self.vm.sync_nf_read()
+    }
+
+    /// Assigns `value` to `var` as `-v var=value` does, before any rule runs.
+    /// The value is a numeric string if it looks like a number, and a built-in
+    /// variable gets the same side effects as when the program assigns it.
+    pub fn assign_variable(&mut self, var: Variable, value: &[u8]) -> Result<(), AssignError> {
+        let val = Value::new_input_string(value.into());
+        match BuiltInVar::try_from(&var) {
+            Ok(sys) if !sys.is_always_scalar() => Err(AssignError::Array(sys.to_string())),
+            Ok(sys) => {
+                // Only an invalid value fails here, and the error says so
+                // without pointing into the program.
+                let span = AriadneSpan(FileCache::Cli(0), Span::default());
+                self.vm
+                    .sync_btin_write(sys, val, span)
+                    .map_err(AssignError::Invalid)
+            }
+            Err(ident) if self.vm.symbols.is_user_fun(ident) => Err(AssignError::Function(
+                StaticInterner::resolve_ident(ident.literal, str::to_string),
+            )),
+            Err(ident) => {
+                let var = self.vm.symbols.register_user_var(ident);
+                *self.vm.symbols.user_mut(var) = val;
+                Ok(())
+            }
+        }
     }
 }
 
@@ -353,17 +384,22 @@ impl<'a> Interpreter<'a> {
         self.tasks.retain(|idx, task| {
             let live = matches!(task.state, TaskState::Running | TaskState::Awaited(_));
             if live && let Some(Pending::Read(stream)) = &task.pending {
-                self.io.clear_read_waiter(*stream, TaskId(idx));
+                self.vm.io.clear_read_waiter(*stream, TaskId(idx));
             }
             !live
         });
     }
 
     /// Creates a valid [`Task`] from a user routine.
-    fn spawn_fun(&mut self, code: CodeRange, args: Range<Reg>, hwm_regs: u8) -> TaskId {
-        let args = self.read_reg_range(args);
+    fn build_fun_task(
+        caller: &Task<'a>,
+        code: CodeRange,
+        args: Range<Reg>,
+        hwm_regs: u8,
+    ) -> Task<'a> {
+        let args = caller.registers.get_range(args, caller.reg_offset);
         let n_regs = hwm_regs as usize + 1;
-        let task = Task {
+        Task {
             frames: StdVec::new(),
             program_counter: code.0.start,
             code_end: code.0.end,
@@ -377,8 +413,7 @@ impl<'a> Interpreter<'a> {
             reg_offset: 0,
             pending: None,
             state: TaskState::Running,
-        };
-        TaskId(self.tasks.insert(task))
+        }
     }
 
     /// This is the entry point the VM offers to the runtime for execution. It
@@ -394,20 +429,15 @@ impl<'a> Interpreter<'a> {
     /// If `task` is invalid, completed (zombie), already removed, or parked
     /// on some pending completion.
     pub fn poll(&mut self, task: TaskId, bc: &Bytecode) -> Result<Signal> {
-        mem::swap(&mut self.ctx, &mut self.tasks[task.0]);
         assert!(
-            !matches!(self.ctx.state, TaskState::Done(_)),
+            !matches!(self.tasks[task.0].state, TaskState::Done(_)),
             "cannot poll a finished task",
         );
         let res = self
-            .complete_pending(&bc.metadata)
+            .complete_pending(task, &bc.metadata)
             .and_then(|()| self.eval_loop(task, &bc.code, &bc.metadata));
-        match res {
-            Ok(Signal::Terminal(..)) => {}
-            Ok(_) => mem::swap(&mut self.tasks[task.0], &mut self.ctx),
-            Err(_) => {
-                self.finish_task(task, Value::new_unassigned());
-            }
+        if res.is_err() {
+            self.finish_task(task, Value::new_unassigned());
         }
         res
     }
@@ -417,25 +447,26 @@ impl<'a> Interpreter<'a> {
         Signal::Terminal(ctrl, self.finish_task(task, val))
     }
 
-    /// Finalizes `self.ctx` after termination, delivering `val` straight into
-    /// any parked joiner's destination register and removing awaited tasks
+    /// Finalizes `task` after termination, delivering `val` straight into any
+    /// parked joiner's destination register and removing awaited tasks
     /// immediately.
     fn finish_task(&mut self, task: TaskId, val: Value<'a>) -> Option<TaskId> {
-        match self.ctx.state {
+        let ctx = &mut self.tasks[task.0];
+        match ctx.state {
             TaskState::Root => {
-                self.ctx.pending = None;
-                self.ctx.registers.0.fill(Value::new_untyped());
-                self.ctx.unwind();
-                mem::swap(&mut self.tasks[task.0], &mut self.ctx);
+                ctx.pending = None;
+                ctx.registers.0.fill(Value::new_untyped());
+                ctx.unwind();
                 None
             }
             TaskState::Running => {
-                self.ctx = Task::empty();
-                self.tasks[task.0].state = TaskState::Done(val);
+                ctx.frames = StdVec::new();
+                ctx.registers = Registers(StdVec::new());
+                ctx.pending = None;
+                ctx.state = TaskState::Done(val);
                 None
             }
             TaskState::Awaited(waiter) => {
-                self.ctx = Task::empty();
                 self.tasks.remove(task.0);
                 let w = &mut self.tasks[waiter.0];
                 let Some(Pending::Join { dest, .. }) = w.pending.take() else {
@@ -449,10 +480,14 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn complete_pending(&mut self, metadata: &[Option<MetaId>]) -> Result<()> {
-        match self.ctx.pending.take() {
+    fn complete_pending(&mut self, task: TaskId, metadata: &[Option<MetaId>]) -> Result<()> {
+        let ctx = &mut self.tasks[task.0];
+        match ctx.pending.take() {
             None => Ok(()),
-            Some(Pending::WriteErr(e)) => Err(InterpreterError::Io(self.get_span_opt(metadata), e)),
+            Some(Pending::WriteErr(e)) => {
+                let pc = ctx.program_counter;
+                Err(InterpreterError::Io(self.vm.span_opt_at(pc, metadata), e))
+            }
             Some(Pending::Write(_)) => {
                 panic!("a task waiting on a write cannot be polled before it completes")
             }
@@ -463,6 +498,15 @@ impl<'a> Interpreter<'a> {
                 panic!("a task waiting on join cannot be polled before its target finishes")
             }
         }
+    }
+
+    /// Sets FS before any rule runs, as `-F` does.
+    pub fn set_field_separator(&mut self, fs: &[u8]) {
+        let val = Value::new_string(fs.into());
+        self.vm
+            .record
+            .enable_fs_splitting(&val, &self.vm.symbols.rs, self.vm.mode);
+        *self.vm.symbols.get_btin_mut(BuiltInVar::Fs) = val;
     }
 
     /// This giant function executes instructions. Right now it handles
@@ -476,34 +520,35 @@ impl<'a> Interpreter<'a> {
         bytecode: &[Instruction],
         metadata: &[Option<MetaId>],
     ) -> Result<Signal> {
-        while let Some(&instr) = bytecode.get(self.ctx.program_counter as usize)
-            && self.ctx.program_counter < self.ctx.code_end
+        let mut ctx = Ctx { ctx: &mut self.tasks[current.0], vm: &mut self.vm };
+        while let Some(&instr) = bytecode.get(ctx.ctx.program_counter as usize)
+            && ctx.ctx.program_counter < ctx.ctx.code_end
         {
             match instr {
                 Instruction::LoadF { dest, arg, ty } => {
-                    let place = self.get_val(arg, ty, metadata, Value::to_int)?;
+                    let place = ctx.get_val(arg, ty, metadata, Value::to_int)?;
                     let place = usize::try_from(place).map_err(|_| {
-                        InterpreterError::NegativeField(self.get_span(metadata), place)
+                        InterpreterError::NegativeField(ctx.get_span(metadata), place)
                     })?;
-                    let val = match self.record.get_val(place, &mut self.symbols, self.mode) {
+                    let val = match ctx.vm.record.get_val(place, &mut ctx.vm.symbols, ctx.vm.mode) {
                         Ok(val) => val,
                         Err(e) => {
-                            return Err(InterpreterError::Regex(self.get_span_opt(metadata), e));
+                            return Err(InterpreterError::Regex(ctx.get_span_opt(metadata), e));
                         }
                     };
-                    self.write_reg(dest, val);
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::Negation { dest, arg, ty } => {
-                    let val = self.get_val(arg, ty, metadata, Value::to_bool)?;
-                    self.write_reg(dest, !val);
+                    let val = ctx.get_val(arg, ty, metadata, Value::to_bool)?;
+                    ctx.write_reg(dest, !val);
                 }
                 Instruction::ToInt { dest, arg, ty } => {
-                    let val = self.get_val(arg, ty, metadata, Value::to_num)?;
-                    self.write_reg(dest, val);
+                    let val = ctx.get_val(arg, ty, metadata, Value::to_num)?;
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::Negative { dest, arg, ty } => {
-                    let val = self.get_val(arg, ty, metadata, Value::to_num)?;
-                    self.write_reg(dest, -val);
+                    let val = ctx.get_val(arg, ty, metadata, Value::to_num)?;
+                    ctx.write_reg(dest, -val);
                 }
                 Instruction::IncrementPost { dest, arg, ty }
                 | Instruction::IncrementPre { dest, arg, ty }
@@ -518,7 +563,7 @@ impl<'a> Interpreter<'a> {
                         Instruction::IncrementPost { .. } | Instruction::DecrementPost { .. }
                     );
 
-                    let (new_val, observed) = self.get_val(arg, *ty, metadata, |old_val| {
+                    let (new_val, observed) = ctx.get_val(arg, *ty, metadata, |old_val| {
                         let new_val = rhs + old_val;
                         let observed = if is_post {
                             &Value::new_int(0) + old_val
@@ -527,99 +572,100 @@ impl<'a> Interpreter<'a> {
                         };
                         (new_val, observed)
                     })?;
-                    Place::new(arg, ty).write(self, new_val, self.get_span(metadata))?;
-                    self.write_reg(dest, observed);
+                    let span = ctx.get_span(metadata);
+                    Place::new(arg, ty).write(&mut ctx, new_val, span)?;
+                    ctx.write_reg(dest, observed);
                 }
                 Instruction::CopyS { dest, arg, ty } => {
-                    let val = self.get_val(arg, ty, metadata, Value::clone)?;
-                    self.write_reg(dest, val);
+                    let val = ctx.get_val(arg, ty, metadata, Value::clone)?;
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::CopyA { dest, arg, ty } => {
                     let place = Place::new(arg, ty);
-                    let val = self.get_array(place, metadata, |arr| Some(arr.clone()))?;
-                    self.write_reg(dest, val);
+                    let val = ctx.get_array(place, metadata, |arr| Some(arr.clone()))?;
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::CopyP { dest, arg, ty } => {
                     let val = arg
-                        .get_pure(ty, self, &mut MaybeUninit::uninit())
+                        .get_pure(ty, &mut ctx, &mut MaybeUninit::uninit())
                         .cloned()
-                        .map_err(|e| self.read_error(e, metadata))?;
-                    self.write_reg(dest, val);
+                        .map_err(|e| ctx.read_error(e, metadata))?;
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::Eq { dest, lhs, rhs, tyl, tyr } => {
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs == rhs)?;
-                    self.write_reg(dest, val);
+                    let val = ctx.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs == rhs)?;
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::NEq { dest, lhs, rhs, tyl, tyr } => {
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs != rhs)?;
-                    self.write_reg(dest, val);
+                    let val = ctx.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs != rhs)?;
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::Gt { dest, lhs, rhs, tyl, tyr } => {
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs > rhs)?;
-                    self.write_reg(dest, val);
+                    let val = ctx.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs > rhs)?;
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::Lt { dest, lhs, rhs, tyl, tyr } => {
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs < rhs)?;
-                    self.write_reg(dest, val);
+                    let val = ctx.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs < rhs)?;
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::LtE { dest, lhs, rhs, tyl, tyr } => {
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs <= rhs)?;
-                    self.write_reg(dest, val);
+                    let val = ctx.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs <= rhs)?;
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::GtE { dest, lhs, rhs, tyl, tyr } => {
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs >= rhs)?;
-                    self.write_reg(dest, val);
+                    let val = ctx.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs >= rhs)?;
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::Matches { dest, lhs, rhs, tyl, tyr } => {
-                    let val = self.match_regex(lhs, tyl, rhs, tyr, metadata)?;
-                    self.write_reg(dest, val);
+                    let val = ctx.match_regex(lhs, tyl, rhs, tyr, metadata)?;
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::MatchesNot { dest, lhs, rhs, tyl, tyr } => {
-                    let val = self.match_regex(lhs, tyl, rhs, tyr, metadata)?;
-                    self.write_reg(dest, !val);
+                    let val = ctx.match_regex(lhs, tyl, rhs, tyr, metadata)?;
+                    ctx.write_reg(dest, !val);
                 }
                 Instruction::Add { dest, lhs, rhs, tyl, tyr } => {
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs + rhs)?;
-                    self.write_reg(dest, val);
+                    let val = ctx.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs + rhs)?;
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::Subtract { dest, lhs, rhs, tyl, tyr } => {
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs - rhs)?;
-                    self.write_reg(dest, val);
+                    let val = ctx.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs - rhs)?;
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::Multiply { dest, lhs, rhs, tyl, tyr } => {
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs * rhs)?;
-                    self.write_reg(dest, val);
+                    let val = ctx.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs * rhs)?;
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::Divide { dest, lhs, rhs, tyl, tyr } => {
                     let Some(val) =
-                        self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs / rhs)?
+                        ctx.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs / rhs)?
                     else {
                         return Err(InterpreterError::DivByZeroAttempted(
-                            self.get_span(metadata),
-                            self.get_val(lhs, tyl, metadata, Value::to_string)?,
+                            ctx.get_span(metadata),
+                            ctx.get_val(lhs, tyl, metadata, Value::to_string)?,
                         ));
                     };
 
-                    self.write_reg(dest, val);
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::Raise { dest, lhs, rhs, tyl, tyr } => {
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs ^ rhs)?;
-                    self.write_reg(dest, val);
+                    let val = ctx.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs ^ rhs)?;
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::Modulo { dest, lhs, rhs, tyl, tyr } => {
                     let Some(val) =
-                        self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs % rhs)?
+                        ctx.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs % rhs)?
                     else {
                         return Err(InterpreterError::DivByZeroAttempted(
-                            self.get_span(metadata),
-                            self.get_val(lhs, tyl, metadata, Value::to_string)?,
+                            ctx.get_span(metadata),
+                            ctx.get_val(lhs, tyl, metadata, Value::to_string)?,
                         ));
                     };
 
-                    self.write_reg(dest, val);
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::Concat { dest, lhs, rhs, tyl, tyr } => {
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| {
+                    let val = ctx.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| {
                         let mut buf =
                             RcVec::with_capacity(lhs.string_size_hint() + rhs.string_size_hint());
                         lhs.write_string(&mut buf);
@@ -627,198 +673,210 @@ impl<'a> Interpreter<'a> {
                         buf
                     })?;
 
-                    self.write_reg(dest, val);
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::IndexS { dest, arg, start, end, ty } => {
-                    let key = self.make_array_key(start, end);
+                    let key = ctx.make_array_key(start, end);
                     let place = Place::new(arg, ty);
-                    let val = self.get_array(place, metadata, |arr| arr.get_array_elem(&key))?;
+                    let val = ctx.get_array(place, metadata, |arr| arr.get_array_elem(&key))?;
 
-                    self.write_reg(dest, val);
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::IndexA { dest, arg, start, end, ty } => {
-                    let key = self.make_array_key(start, end);
+                    let key = ctx.make_array_key(start, end);
                     let place = Place::new(arg, ty);
-                    let val = self.get_array(place, metadata, |arr| arr.array_elem_aoa(key))?;
+                    let val = ctx.get_array(place, metadata, |arr| arr.array_elem_aoa(key))?;
 
-                    self.write_reg(dest, val);
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::StoreS { dest, ty_place, var, arg, ty } => {
                     debug_assert!(matches!(ty_place, PlaceTy::UserVal | PlaceTy::BtInVal));
-                    let val = self.get_val(arg, ty, metadata, Value::clone)?;
+                    let val = ctx.get_val(arg, ty, metadata, Value::clone)?;
+                    let span = ctx.get_span(metadata);
 
-                    Place::new(var, ty_place).write(self, val.clone(), self.get_span(metadata))?;
-                    self.write_reg(dest, val);
+                    Place::new(var, ty_place).write(&mut ctx, val.clone(), span)?;
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::StoreF { dest, src, arg, ty, tys } => {
-                    let place = self.get_val(src, tys, metadata, Value::to_int)?;
+                    let place = ctx.get_val(src, tys, metadata, Value::to_int)?;
                     let place = usize::try_from(place).map_err(|_| {
-                        InterpreterError::NegativeField(self.get_span(metadata), place)
+                        InterpreterError::NegativeField(ctx.get_span(metadata), place)
                     })?;
-                    let val = self.get_val(arg, ty, metadata, Value::clone)?;
+                    let val = ctx.get_val(arg, ty, metadata, Value::clone)?;
 
-                    self.record
-                        .write_field(val.clone(), place, &mut self.symbols, self.mode)
-                        .map_err(|e| InterpreterError::Regex(self.get_span_opt(metadata), e))?;
+                    ctx.vm
+                        .record
+                        .write_field(val.clone(), place, &mut ctx.vm.symbols, ctx.vm.mode)
+                        .map_err(|e| InterpreterError::Regex(ctx.get_span_opt(metadata), e))?;
 
-                    self.write_reg(dest, val);
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::Insert { dest, lhs, rhs, start, end, tyl, tyr } => {
-                    let key = self.make_array_key(start, end);
-                    let val = self.get_val(rhs, tyr, metadata, Value::clone)?;
+                    let key = ctx.make_array_key(start, end);
+                    let val = ctx.get_val(rhs, tyr, metadata, Value::clone)?;
                     let place = Place::new(lhs, tyl);
 
-                    self.get_array(place, metadata, |arr| arr.array_insert(key, val.clone()))?;
-                    self.write_reg(dest, val);
+                    ctx.get_array(place, metadata, |arr| arr.array_insert(key, val.clone()))?;
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::DeleteA { arg, ty } => {
                     // Remember typedness
-                    self.get_array(Place::new(arg, ty), metadata, Value::reset_array)?;
+                    ctx.get_array(Place::new(arg, ty), metadata, Value::reset_array)?;
                 }
                 Instruction::DeleteP { arg, ty, start, end } => {
-                    let key = self.make_array_key(start, end);
+                    let key = ctx.make_array_key(start, end);
                     // Forget typedness
-                    self.get_array(Place::new(arg, ty), metadata, |arr| arr.array_remove(&key))?;
+                    ctx.get_array(Place::new(arg, ty), metadata, |arr| arr.array_remove(&key))?;
                 }
                 Instruction::ForInKeys { dest, arg, ty } => {
-                    let keys = self.get_array(Place::new(arg, ty), metadata, Value::array_keys)?;
-                    self.write_reg(dest, keys);
+                    let keys = ctx.get_array(Place::new(arg, ty), metadata, Value::array_keys)?;
+                    ctx.write_reg(dest, keys);
                 }
                 Instruction::ForInNext { cond, key, keys, idx } => {
-                    let i = self.read_reg(idx).to_num() as usize;
-                    match self.read_reg(keys).key_at(i) {
+                    let i = ctx.read_reg(idx).to_num() as usize;
+                    match ctx.read_reg(keys).key_at(i) {
                         Some(elem) => {
-                            self.write_reg(key, elem);
-                            self.write_reg(idx, Value::new_num((i + 1) as f64));
-                            self.write_reg(cond, Value::new_int(1));
+                            ctx.write_reg(key, elem);
+                            ctx.write_reg(idx, Value::new_num((i + 1) as f64));
+                            ctx.write_reg(cond, Value::new_int(1));
                         }
-                        None => self.write_reg(cond, Value::new_int(0)),
+                        None => ctx.write_reg(cond, Value::new_int(0)),
                     }
                 }
                 Instruction::In { dest, lhs, rhs, tyr, tyl } => {
-                    let key = self.get_val(rhs, tyr, metadata, Value::clone)?;
+                    let key = ctx.get_val(rhs, tyr, metadata, Value::clone)?;
                     let key = key.to_bytes();
                     let place = Place::new(lhs, tyl);
-                    let val = self.get_array(place, metadata, |arr| arr.has_array_elem(&key))?;
+                    let val = ctx.get_array(place, metadata, |arr| arr.has_array_elem(&key))?;
 
-                    self.write_reg(dest, val);
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::InA { dest, arg, start, end, ty } => {
-                    let key = self.make_array_key(start, end);
+                    let key = ctx.make_array_key(start, end);
                     let place = Place::new(arg, ty);
-                    let val = self.get_array(place, metadata, |arr| arr.has_array_elem(&key))?;
+                    let val = ctx.get_array(place, metadata, |arr| arr.has_array_elem(&key))?;
 
-                    self.write_reg(dest, val);
+                    ctx.write_reg(dest, val);
                 }
                 Instruction::ConcatMany { dest, start, end } => {
-                    let args = self.read_reg_range(start..end);
+                    let args = ctx.read_reg_range(start..end);
                     let mut buf = RcVec::with_capacity(4 * args.len()); // Heuristic
 
                     for arg in args {
                         arg.write_string(&mut buf);
                     }
-                    self.write_reg(dest, Value::new_string(buf));
+                    ctx.write_reg(dest, Value::new_string(buf));
                 }
                 Instruction::IntrinsicCall { dest, start, end, fun } => {
-                    let args = self.read_reg_range(start..end);
+                    let args = ctx.read_reg_range(start..end);
 
-                    match self.call_builtin(fun, args) {
-                        Ok(val) => self.write_reg(dest, val),
+                    match ctx.call_builtin(fun, args) {
+                        Ok(val) => ctx.write_reg(dest, val),
                         Err(err) => {
-                            return Err(err.into_interpreter_error(self.get_span(metadata)));
+                            return Err(err.into_interpreter_error(ctx.get_span(metadata)));
                         }
                     }
                 }
                 Instruction::OutputCall { start, end, cmd, redir } => {
-                    if let Some(req) = self.print_req(start, end, cmd, redir, metadata)? {
+                    if let Some(req) = ctx.print_req(start, end, cmd, redir, metadata)? {
                         let IoRequest::Write { id, .. } = req else {
                             unreachable!()
                         };
-                        self.ctx.pending = Some(Pending::Write(id));
+                        ctx.ctx.pending = Some(Pending::Write(id));
                         return Ok(Signal::Suspend(req));
                     }
                 }
                 Instruction::UserCall { dest, start, end, name } => {
-                    self.user_call(dest, start, end, name, metadata)?;
+                    ctx.user_call(dest, start, end, name, metadata)?;
                     continue;
                 }
                 Instruction::IndirectCall { dest, start, end, name, ty } => {
-                    let name = self.get_val(name, ty, metadata, Value::to_string)?;
+                    let name = ctx.get_val(name, ty, metadata, Value::to_string)?;
                     // TODO: Proper parsing, catch indirect calls to built-ins,
                     //       native funs.
                     let (namespace, literal) = name.split_once("::").unwrap_or(("awk", &name));
-                    let Some((name, _)) = self.symbols.functions.lookup(Identifier {
+                    let Some((name, _)) = ctx.vm.symbols.functions.lookup(Identifier {
                         namespace: StaticInterner::intern_ident(namespace),
                         literal: StaticInterner::intern_ident(literal),
                     }) else {
                         return Err(InterpreterError::UnknownIndFunction(
-                            self.get_span(metadata),
+                            ctx.get_span(metadata),
                             name,
                         ));
                     };
 
-                    self.user_call(dest, start, end, name, metadata)?;
+                    ctx.user_call(dest, start, end, name, metadata)?;
                     continue;
                 }
                 Instruction::SpawnUserTask { dest, start, end, name } => {
                     let Function { hwm_regs, code, .. } =
-                        self.get_user_fun(name, metadata, end.0 - start.0)?;
+                        ctx.get_user_fun(name, metadata, end.0 - start.0)?;
 
-                    let task = self.spawn_fun(code.clone(), start..end, hwm_regs);
-                    self.write_reg(dest, Value::new_num(f64::from_bits(task.0.to_bits())));
-
-                    self.ctx.program_counter += 1;
+                    let new_task = Self::build_fun_task(ctx.ctx, code, start..end, hwm_regs);
+                    ctx.ctx.program_counter += 1;
+                    let task = TaskId(self.tasks.insert(new_task));
+                    let t = &mut self.tasks[current.0];
+                    t.registers.write(
+                        dest,
+                        t.reg_offset,
+                        Value::new_num(f64::from_bits(task.0.to_bits())),
+                    );
                     return Ok(Signal::Spawn(task));
                 }
                 Instruction::JoinTask { dest, arg, ty } => {
+                    let pc = ctx.ctx.program_counter;
                     // this is a bit hacky lol
-                    let val = self.get_val(arg, ty, metadata, |x| x.to_num().to_bits())?;
+                    let val = ctx.get_val(arg, ty, metadata, |x| x.to_num().to_bits())?;
                     let Some(id) = thunderdome::Index::from_bits(val) else {
-                        return Err(InterpreterError::InvalidTask(self.get_span(metadata)));
+                        return Err(InterpreterError::InvalidTask(self.vm.span_at(pc, metadata)));
                     };
                     let target_id = TaskId(id);
                     if target_id == current {
-                        return Err(InterpreterError::SelfJoin(self.get_span(metadata)));
+                        return Err(InterpreterError::SelfJoin(self.vm.span_at(pc, metadata)));
                     }
                     let Some(target) = self.tasks.get_mut(id) else {
-                        return Err(InterpreterError::InvalidTask(self.get_span(metadata)));
+                        return Err(InterpreterError::InvalidTask(self.vm.span_at(pc, metadata)));
                     };
                     match target.state {
                         TaskState::Running => {
                             target.state = TaskState::Awaited(current);
-                            self.ctx.pending = Some(Pending::Join { target: target_id, dest });
+                            self.tasks[current.0].pending =
+                                Some(Pending::Join { target: target_id, dest });
                             return Ok(Signal::Wait);
                         }
                         TaskState::Root | TaskState::Awaited(_) => {
-                            return Err(InterpreterError::InvalidTask(self.get_span(metadata)));
+                            return Err(InterpreterError::InvalidTask(
+                                self.vm.span_at(pc, metadata),
+                            ));
                         }
                         TaskState::Done(_) => {
                             let TaskState::Done(val) = self.tasks.remove(id).unwrap().state else {
                                 unreachable!()
                             };
-                            self.write_reg(dest, val);
+                            ctx = Ctx { ctx: &mut self.tasks[current.0], vm: &mut self.vm };
+                            ctx.write_reg(dest, val);
                         }
                     }
                 }
                 Instruction::Yield { dest } => {
-                    self.write_reg(dest, Value::new_unassigned());
-                    self.ctx.program_counter += 1;
+                    ctx.write_reg(dest, Value::new_unassigned());
+                    ctx.ctx.program_counter += 1;
                     return Ok(Signal::Yield);
                 }
                 Instruction::Jump { to: Label(label) } => {
-                    self.ctx.program_counter = label;
+                    ctx.ctx.program_counter = label;
                     continue;
                 }
                 Instruction::Branch { then_label, else_label, condition } => {
-                    if self.read_reg(condition).to_bool() {
-                        self.ctx.program_counter = then_label.0;
+                    if ctx.read_reg(condition).to_bool() {
+                        ctx.ctx.program_counter = then_label.0;
                     } else {
-                        self.ctx.program_counter = else_label.0;
+                        ctx.ctx.program_counter = else_label.0;
                     }
                     continue;
                 }
                 Instruction::Exit { arg, ty } => {
-                    let val = self.get_val(arg, ty, metadata, Value::to_int)?;
+                    let val = ctx.get_val(arg, ty, metadata, Value::to_int)?;
                     return Ok(self.finish(
                         current,
                         CtrlSig::Exit(Some(val)),
@@ -829,14 +887,14 @@ impl<'a> Interpreter<'a> {
                     return Ok(self.finish(current, CtrlSig::Exit(None), Value::new_unassigned()));
                 }
                 Instruction::Return { arg, ty } => {
-                    let val = self.get_val(arg, ty, metadata, Value::clone)?;
-                    let Some(val) = self.ret(val) else {
+                    let val = ctx.get_val(arg, ty, metadata, Value::clone)?;
+                    let Some(val) = ctx.ret(val) else {
                         continue;
                     };
                     return Ok(self.finish(current, CtrlSig::End, val));
                 }
                 Instruction::ReturnUnassigned => {
-                    if self.ret(Value::new_unassigned()).is_none() {
+                    if ctx.ret(Value::new_unassigned()).is_none() {
                         continue;
                     }
                     return Ok(self.finish(current, CtrlSig::End, Value::new_unassigned()));
@@ -851,6 +909,7 @@ impl<'a> Interpreter<'a> {
                     if let Some(sig) = self.step_read_record(current, metadata)? {
                         return Ok(sig);
                     }
+                    ctx = Ctx { ctx: &mut self.tasks[current.0], vm: &mut self.vm };
                 }
                 Instruction::GetlineInput { .. } => todo!(),
                 Instruction::GetlineFile { .. } => todo!(),
@@ -858,11 +917,13 @@ impl<'a> Interpreter<'a> {
                 Instruction::GetlineCoproc { .. } => todo!(),
                 Instruction::PlacingCall { .. } => todo!(),
             }
-            self.ctx.program_counter += 1;
+            ctx.ctx.program_counter += 1;
         }
         Ok(self.finish(current, CtrlSig::End, Value::new_unassigned()))
     }
+}
 
+impl<'a> Ctx<'_, 'a> {
     /// Convenience wrapper to add errors from context metadata.
     #[inline(always)]
     fn get_val<T>(
@@ -888,7 +949,7 @@ impl<'a> Interpreter<'a> {
     ) -> Result<bool> {
         let pattern = self.get_val(rhs, tyr, metadata, Value::clone)?;
         let pattern = self.regex_for(&pattern);
-        let mode = self.mode;
+        let mode = self.vm.mode;
         self.get_val(lhs, tyl, metadata, |lhs| lhs.matches_regex(&pattern, mode))?
             .map_err(|e| InterpreterError::Regex(self.get_span_opt(metadata), e))
     }
@@ -898,15 +959,16 @@ impl<'a> Interpreter<'a> {
             return regex.clone();
         }
         let bytes = pattern.to_bytes();
-        if let Some(regex) = self.dynamic_regex_cache.get(bytes.as_ref()) {
+        if let Some(regex) = self.vm.dynamic_regex_cache.get(bytes.as_ref()) {
             return regex.clone();
         }
-        if self.dynamic_regex_cache.len() >= DYNAMIC_REGEX_CACHE_LIMIT {
-            self.dynamic_regex_cache.clear();
+        if self.vm.dynamic_regex_cache.len() >= DYNAMIC_REGEX_CACHE_LIMIT {
+            self.vm.dynamic_regex_cache.clear();
         }
-        let source = pattern.regex_source(self.mode);
+        let source = pattern.regex_source(self.vm.mode);
         let regex = Rc::new(AwkRegex::new(source.as_ref().into()));
-        self.dynamic_regex_cache
+        self.vm
+            .dynamic_regex_cache
             .insert(bytes.into_owned(), regex.clone());
         regex
     }
@@ -933,87 +995,6 @@ impl<'a> Interpreter<'a> {
             ReadError::NotScalar => InterpreterError::ScalarUseOfArrary(self.get_span(metadata)),
             ReadError::Regex(e) => InterpreterError::Regex(self.get_span_opt(metadata), e),
         }
-    }
-
-    /// Reads and triggers side-effects of built-in variables on read.
-    ///
-    /// Splitting the record to count its fields fails if `FS` or `FPAT` is
-    /// not a valid regex.
-    pub fn sync_nf_read(&mut self) -> std::result::Result<Value<'a>, RegexError> {
-        // Materialize fields if record is unsplit
-        self.record.nf(&mut self.symbols, self.mode)
-    }
-
-    /// Assigns `value` to `var` as `-v var=value` does, before any rule runs.
-    /// The value is a numeric string if it looks like a number, and a built-in
-    /// variable gets the same side effects as when the program assigns it.
-    pub fn assign_variable(&mut self, var: Variable, value: &[u8]) -> Result<(), AssignError> {
-        let val = Value::new_input_string(value.into());
-        match BuiltInVar::try_from(&var) {
-            Ok(sys) if !sys.is_always_scalar() => Err(AssignError::Array(sys.to_string())),
-            Ok(sys) => {
-                // Only an invalid value fails here, and the error says so
-                // without pointing into the program.
-                let span = AriadneSpan(FileCache::Cli(0), Span::default());
-                self.sync_btin_write(sys, val, span)
-                    .map_err(AssignError::Invalid)
-            }
-            Err(ident) if self.symbols.is_user_fun(ident) => Err(AssignError::Function(
-                StaticInterner::resolve_ident(ident.literal, str::to_string),
-            )),
-            Err(ident) => {
-                let var = self.symbols.register_user_var(ident);
-                *self.symbols.user_mut(var) = val;
-                Ok(())
-            }
-        }
-    }
-
-    /// Writes and triggers side-effects of built-in variables on write.
-    pub fn sync_btin_write(
-        &mut self,
-        sys: BuiltInVar,
-        val: Value<'a>,
-        span: AriadneSpan,
-    ) -> Result<()> {
-        // A new FS, RS, FPAT or FIELDWIDTHS only applies from the next record on:
-        // split the current record with the old settings before they change.
-        if matches!(
-            sys,
-            BuiltInVar::Fs | BuiltInVar::Rs | BuiltInVar::Fpat | BuiltInVar::Fieldwidths
-        ) {
-            self.record
-                .nf(&mut self.symbols, self.mode)
-                .map_err(|e| InterpreterError::Regex(Some(span.clone()), e))?;
-        }
-        // Apply side effects before writing the value
-        match sys {
-            BuiltInVar::Nf => {
-                // TODO: this can also fail on overflow: `to_int` saturates, so
-                // `NF = 1e20` silently becomes `i32::MAX`. Report it as an error
-                // too once errors here are more comprehensive.
-                let nf = val.to_int();
-                let n = usize::try_from(nf)
-                    .map_err(|_| InterpreterError::NegativeNf(span.clone(), nf))?;
-                self.record
-                    .resize(n, &mut self.symbols, self.mode)
-                    .map_err(|e| InterpreterError::Regex(Some(span), e))?;
-                return Ok(()); // auto-updated
-            }
-            BuiltInVar::Fs => {
-                self.record
-                    .enable_fs_splitting(&val, &self.symbols.rs, self.mode);
-            }
-            BuiltInVar::Rs => self.record.sync_rs_splitting(&val),
-            BuiltInVar::Fpat => self.record.enable_fpat_splitting(),
-            BuiltInVar::Fieldwidths => self
-                .record
-                .enable_fieldwidths_splitting(&val)
-                .map_err(|()| InterpreterError::InvalidFieldwidths(span))?,
-            _ => {}
-        }
-        *self.symbols.get_btin_mut(sys) = val;
-        Ok(())
     }
 
     /// Convenience wrapper to add errors from context metadata.
@@ -1085,18 +1066,18 @@ impl<'a> Interpreter<'a> {
         let offset = self.ctx.reg_offset;
         let range = self.ctx.registers.get_range(start..end, offset);
 
-        let stdout = self.io.stdout();
-        let stream = self.io.get_mut(stdout);
+        let stdout = self.vm.io.stdout();
+        let stream = self.vm.io.get_mut(stdout);
         let flush = stream.fill_with(|buf| {
             if matches!(fun, Command::Printf) {
                 let (fmt, args) = range.split_first().ok_or(FormatError::NoFormat)?;
-                return printf::format(&fmt.to_bytes(), args, self.mode, buf);
+                return printf::format(&fmt.to_bytes(), args, self.vm.mode, buf);
             }
             if range.is_empty() {
-                buf.extend_from_slice(self.record.raw());
+                buf.extend_from_slice(self.vm.record.raw());
             } else {
                 let mut ofs = SmallVec::<[u8; 16]>::new_const();
-                self.symbols.ofs.write_string(&mut ofs);
+                self.vm.symbols.ofs.write_string(&mut ofs);
 
                 let mut range = range.iter();
                 if let Some(reg) = range.next() {
@@ -1107,7 +1088,7 @@ impl<'a> Interpreter<'a> {
                     reg.write_string(buf);
                 }
             }
-            self.symbols.ors.write_string(buf);
+            self.vm.symbols.ors.write_string(buf);
             Ok(())
         });
         match flush {
@@ -1122,7 +1103,7 @@ impl<'a> Interpreter<'a> {
         let mut buf = StdVec::with_capacity(8 * end.0.saturating_sub(start.0) as usize);
         for (i, value) in range.iter().enumerate() {
             if i > 0 {
-                self.symbols.subsep.write_string(&mut buf);
+                self.vm.symbols.subsep.write_string(&mut buf);
             }
             value.write_string(&mut buf);
         }
@@ -1135,7 +1116,8 @@ impl<'a> Interpreter<'a> {
         metadata: &[Option<MetaId>],
         call_arity: u8,
     ) -> Result<Function> {
-        let Some(&Some(ref fun @ Function { arity, .. })) = self.symbols.functions.get_index(name)
+        let Some(&Some(ref fun @ Function { arity, .. })) =
+            self.vm.symbols.functions.get_index(name)
         else {
             return Err(InterpreterError::UnknownFunction(self.get_span(metadata)));
         };
@@ -1188,13 +1170,83 @@ impl<'a> Interpreter<'a> {
     }
 
     pub(crate) fn get_span_opt(&self, metadata: &[Option<MetaId>]) -> Option<AriadneSpan> {
-        let id = metadata[self.ctx.program_counter as usize]?;
-        self.metadata.get(id).map(|(_, span)| span.clone())
+        self.vm.span_opt_at(self.ctx.program_counter, metadata)
     }
 
     fn get_span(&self, metadata: &[Option<MetaId>]) -> AriadneSpan {
-        self.get_span_opt(metadata)
+        self.vm.span_at(self.ctx.program_counter, metadata)
+    }
+}
+
+impl<'a> VmState<'a> {
+    pub(crate) fn span_opt_at(
+        &self,
+        pc: IxWidth,
+        metadata: &[Option<MetaId>],
+    ) -> Option<AriadneSpan> {
+        let id = metadata[pc as usize]?;
+        self.metadata.get(id).map(|(_, span)| span.clone())
+    }
+
+    pub(crate) fn span_at(&self, pc: IxWidth, metadata: &[Option<MetaId>]) -> AriadneSpan {
+        self.span_opt_at(pc, metadata)
             .unwrap_or_else(|| AriadneSpan(FileCache::Cli(0), Span::default()))
+    }
+
+    /// Reads and triggers side-effects of built-in variables on read.
+    ///
+    /// Splitting the record to count its fields fails if `FS` or `FPAT` is
+    /// not a valid regex.
+    fn sync_nf_read(&mut self) -> std::result::Result<Value<'a>, RegexError> {
+        // Materialize fields if record is unsplit
+        self.record.nf(&mut self.symbols, self.mode)
+    }
+
+    /// Writes and triggers side-effects of built-in variables on write.
+    fn sync_btin_write(
+        &mut self,
+        sys: BuiltInVar,
+        val: Value<'a>,
+        span: AriadneSpan,
+    ) -> Result<()> {
+        // A new FS, RS, FPAT or FIELDWIDTHS only applies from the next record on:
+        // split the current record with the old settings before they change.
+        if matches!(
+            sys,
+            BuiltInVar::Fs | BuiltInVar::Rs | BuiltInVar::Fpat | BuiltInVar::Fieldwidths
+        ) {
+            self.record
+                .nf(&mut self.symbols, self.mode)
+                .map_err(|e| InterpreterError::Regex(Some(span.clone()), e))?;
+        }
+        // Apply side effects before writing the value
+        match sys {
+            BuiltInVar::Nf => {
+                // TODO: this can also fail on overflow: `to_int` saturates, so
+                // `NF = 1e20` silently becomes `i32::MAX`. Report it as an error
+                // too once errors here are more comprehensive.
+                let nf = val.to_int();
+                let n = usize::try_from(nf)
+                    .map_err(|_| InterpreterError::NegativeNf(span.clone(), nf))?;
+                self.record
+                    .resize(n, &mut self.symbols, self.mode)
+                    .map_err(|e| InterpreterError::Regex(Some(span), e))?;
+                return Ok(()); // auto-updated
+            }
+            BuiltInVar::Fs => {
+                self.record
+                    .enable_fs_splitting(&val, &self.symbols.rs, self.mode);
+            }
+            BuiltInVar::Rs => self.record.sync_rs_splitting(&val),
+            BuiltInVar::Fpat => self.record.enable_fpat_splitting(),
+            BuiltInVar::Fieldwidths => self
+                .record
+                .enable_fieldwidths_splitting(&val)
+                .map_err(|()| InterpreterError::InvalidFieldwidths(span))?,
+            _ => {}
+        }
+        *self.symbols.get_btin_mut(sys) = val;
+        Ok(())
     }
 }
 
@@ -1245,7 +1297,7 @@ impl Arg {
     fn get_val<'v, 'a>(
         self,
         ty: ArgTy,
-        intrp: &'v mut Interpreter<'a>,
+        intrp: &'v mut Ctx<'_, 'a>,
         // We have super let at home.
         stack_space: &'v mut MaybeUninit<Value<'a>>,
     ) -> Result<&'v Value<'a>, ReadError> {
@@ -1261,7 +1313,7 @@ impl Arg {
         tyl: ArgTy,
         rhs: Self,
         tyr: ArgTy,
-        intrp: &mut Interpreter<'a>,
+        intrp: &mut Ctx<'_, 'a>,
         f: impl FnOnce(&Value<'a>, &Value<'a>) -> T,
     ) -> Result<T, ReadError> {
         let mut stack_space_lhs = MaybeUninit::uninit();
@@ -1282,7 +1334,7 @@ impl Arg {
     fn get_pure<'v, 'a>(
         self,
         ty: ArgTy,
-        intrp: &'v mut Interpreter<'a>,
+        intrp: &'v mut Ctx<'_, 'a>,
         stack_space: &'v mut MaybeUninit<Value<'a>>,
     ) -> Result<&'v Value<'a>, ReadError> {
         // `self` and `ty` are an (arg, tag) pair taken from one instruction;
@@ -1294,15 +1346,15 @@ impl Arg {
             // SAFETY: tag is `Imm`, so `imm` is the initialized field.
             ArgTy::Imm => stack_space.write(Value::new_int(unsafe { self.imm })),
             // SAFETY: tag is `Cnt`, so `cnt` is the initialized field.
-            ArgTy::Cnt => &intrp.consts.0[unsafe { self.cnt.0 } as usize],
+            ArgTy::Cnt => &intrp.vm.consts.0[unsafe { self.cnt.0 } as usize],
             // SAFETY: tag is `UserVal`, so `usr` is the initialized field.
-            ArgTy::UserVal => intrp.symbols.user(unsafe { self.usr }),
+            ArgTy::UserVal => intrp.vm.symbols.user(unsafe { self.usr }),
             // SAFETY: tag is `BtInVal`, so `sys` holds a valid `BuiltInVar`.
             ArgTy::BtInVal if unsafe { self.sys } == BuiltInVar::Nf => {
-                stack_space.write(intrp.sync_nf_read().map_err(ReadError::Regex)?)
+                stack_space.write(intrp.vm.sync_nf_read().map_err(ReadError::Regex)?)
             }
             // SAFETY: tag is `BtInVal`, so `sys` holds a valid `BuiltInVar`.
-            ArgTy::BtInVal => intrp.symbols.get_btin(unsafe { self.sys }),
+            ArgTy::BtInVal => intrp.vm.symbols.get_btin(unsafe { self.sys }),
         })
     }
 
@@ -1315,7 +1367,7 @@ impl Arg {
     fn prepare<'a>(
         self,
         ty: ArgTy,
-        intrp: &mut Interpreter<'a>,
+        intrp: &mut Ctx<'_, 'a>,
         stack_space: &mut MaybeUninit<Value<'a>>,
     ) -> Result<(), ReadError> {
         // Same (arg, tag) invariant as in `get_pure`: each arm reads the union
@@ -1330,13 +1382,13 @@ impl Arg {
             }
             ArgTy::Cnt => return Ok(()),
             // SAFETY: tag is `UserVal`, so `usr` is the initialized field.
-            ArgTy::UserVal => intrp.symbols.user_mut(unsafe { self.usr }),
+            ArgTy::UserVal => intrp.vm.symbols.user_mut(unsafe { self.usr }),
             // SAFETY: tag is `BtInVal`, so `sys` holds a valid `BuiltInVar`.
             ArgTy::BtInVal if unsafe { self.sys } == BuiltInVar::Nf => {
-                stack_space.write(intrp.sync_nf_read().map_err(ReadError::Regex)?)
+                stack_space.write(intrp.vm.sync_nf_read().map_err(ReadError::Regex)?)
             }
             // SAFETY: tag is `BtInVal`, so `sys` holds a valid `BuiltInVar`.
-            ArgTy::BtInVal => intrp.symbols.get_btin_mut(unsafe { self.sys }),
+            ArgTy::BtInVal => intrp.vm.symbols.get_btin_mut(unsafe { self.sys }),
         }
         .scalar_context()
         .map(drop)
@@ -1351,7 +1403,7 @@ impl Arg {
     unsafe fn read_already_prepared<'v, 'a>(
         self,
         ty: ArgTy,
-        intrp: &'v Interpreter<'a>,
+        intrp: &'v Ctx<'_, 'a>,
         stack_space: &'v MaybeUninit<Value<'a>>,
     ) -> &'v Value<'a> {
         // Union reads rely on the same (arg, tag) invariant as `get_pure`.
@@ -1361,15 +1413,15 @@ impl Arg {
             // SAFETY: the caller's `prepare` with this `ty` wrote `stack_space`.
             ArgTy::Imm => unsafe { stack_space.assume_init_ref() },
             // SAFETY: tag is `Cnt`, so `cnt` is the initialized field.
-            ArgTy::Cnt => &intrp.consts.0[unsafe { self.cnt.0 } as usize],
+            ArgTy::Cnt => &intrp.vm.consts.0[unsafe { self.cnt.0 } as usize],
             // SAFETY: tag is `UserVal`, so `usr` is the initialized field.
-            ArgTy::UserVal => intrp.symbols.user(unsafe { self.usr }),
+            ArgTy::UserVal => intrp.vm.symbols.user(unsafe { self.usr }),
             // SAFETY: tag is `BtInVal`; for `NF`, the caller's `prepare` wrote `stack_space`.
             ArgTy::BtInVal if unsafe { self.sys } == BuiltInVar::Nf => unsafe {
                 stack_space.assume_init_ref()
             },
             // SAFETY: tag is `BtInVal`, so `sys` holds a valid `BuiltInVar`.
-            ArgTy::BtInVal => intrp.symbols.get_btin(unsafe { self.sys }),
+            ArgTy::BtInVal => intrp.vm.symbols.get_btin(unsafe { self.sys }),
         }
     }
 }
@@ -1381,29 +1433,24 @@ impl Place {
     }
 
     /// Forces array typeck and returns the resolved place.
-    fn array<'v, 'a>(self, intrp: &'v mut Interpreter<'a>) -> Option<&'v mut Value<'a>> {
+    fn array<'v, 'a>(self, intrp: &'v mut Ctx<'_, 'a>) -> Option<&'v mut Value<'a>> {
         // `Place` is built from an instruction's (arg, `PlaceTy`) pair, and the
         // lowering only writes the union field matching that tag.
         match self.ty {
             // SAFETY: tag is `Reg`, so `arg.reg` is the initialized field.
             PlaceTy::Reg => intrp.read_reg_mut(unsafe { self.arg.reg }),
             // SAFETY: tag is `UserVal`, so `arg.usr` is the initialized field.
-            PlaceTy::UserVal => intrp.symbols.user_mut(unsafe { self.arg.usr }),
+            PlaceTy::UserVal => intrp.vm.symbols.user_mut(unsafe { self.arg.usr }),
             // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
             PlaceTy::BtInVal if unsafe { self.arg.sys }.is_always_scalar() => return None,
             // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
-            PlaceTy::BtInVal => intrp.symbols.get_btin_mut(unsafe { self.arg.sys }),
+            PlaceTy::BtInVal => intrp.vm.symbols.get_btin_mut(unsafe { self.arg.sys }),
         }
         .array_context()
     }
 
     #[inline(always)]
-    fn write<'a>(
-        self,
-        intrp: &mut Interpreter<'a>,
-        val: Value<'a>,
-        span: AriadneSpan,
-    ) -> Result<()> {
+    fn write<'a>(self, intrp: &mut Ctx<'_, 'a>, val: Value<'a>, span: AriadneSpan) -> Result<()> {
         // Same (arg, `PlaceTy`) invariant as in `Place::array`.
         match self.ty {
             PlaceTy::Reg => {
@@ -1413,7 +1460,7 @@ impl Place {
             }
             PlaceTy::UserVal => {
                 // SAFETY: tag is `UserVal`, so `arg.usr` is the initialized field.
-                let var = intrp.symbols.user_mut(unsafe { self.arg.usr });
+                let var = intrp.vm.symbols.user_mut(unsafe { self.arg.usr });
                 if var.is_array() {
                     return Err(InterpreterError::ScalarUseOfArrary(span));
                 }
@@ -1421,7 +1468,7 @@ impl Place {
                 Ok(())
             }
             // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
-            PlaceTy::BtInVal => intrp.sync_btin_write(unsafe { self.arg.sys }, val, span),
+            PlaceTy::BtInVal => intrp.vm.sync_btin_write(unsafe { self.arg.sys }, val, span),
         }
     }
 }

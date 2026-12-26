@@ -1315,8 +1315,8 @@ fn collect_sans_io_records(
         loop {
             match intrp.poll(t, bc).unwrap() {
                 Signal::Terminal(CtrlSig::End, None) => {
-                    let rec = String::from_utf8(intrp.record.raw().to_vec()).unwrap();
-                    let rt = intrp.symbols.rt.to_string();
+                    let rec = String::from_utf8(intrp.vm.record.raw().to_vec()).unwrap();
+                    let rt = intrp.vm.symbols.rt.to_string();
                     records.push((rec, rt));
                     break;
                 }
@@ -1391,7 +1391,7 @@ fn read_record_reuses_and_lends_input_buffer() {
             intrp.poll(t, bc).unwrap(),
             Signal::Terminal(CtrlSig::End, None),
         ));
-        assert_eq!(intrp.record.raw(), b"only");
+        assert_eq!(intrp.vm.record.raw(), b"only");
 
         t.recycle(intrp, bc.rules_code());
         let Signal::Suspend(IoRequest::Read { id, buf: buf2 }) = intrp.poll(t, bc).unwrap() else {
@@ -1423,14 +1423,14 @@ fn read_record_resets_scan_cursor_when_rs_changes_mid_read() {
 
         // Changing `RS` mid-read must reset the scan cursor and find `:` in the
         // already-buffered chunk.
-        intrp.symbols.rs = crate::vm::types::Value::new_str(b":");
+        intrp.vm.symbols.rs = crate::vm::types::Value::new_str(b":");
         assert_eq!(intrp.complete_read(id, Ok(buf2)), Some(t));
         assert!(matches!(
             intrp.poll(t, bc).unwrap(),
             Signal::Terminal(CtrlSig::End, None),
         ));
-        assert_eq!(intrp.record.raw(), b"first");
-        assert_eq!(intrp.symbols.rt.to_string(), ":");
+        assert_eq!(intrp.vm.record.raw(), b"first");
+        assert_eq!(intrp.vm.symbols.rt.to_string(), ":");
     });
 }
 
@@ -1469,7 +1469,7 @@ fn stale_read_completion_does_not_land_in_reused_stream_slot() {
             intrp.poll(t, bc).unwrap(),
             Signal::Terminal(CtrlSig::End, None),
         ));
-        assert_eq!(intrp.record.raw(), b"fresh");
+        assert_eq!(intrp.vm.record.raw(), b"fresh");
     });
 }
 
@@ -1496,6 +1496,6 @@ fn abort_live_tasks_clears_read_waiter() {
             intrp.poll(root, bc).unwrap(),
             Signal::Terminal(CtrlSig::End, None),
         ));
-        assert_eq!(intrp.record.raw(), b"ok");
+        assert_eq!(intrp.vm.record.raw(), b"ok");
     });
 }
