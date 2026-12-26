@@ -29,6 +29,7 @@ use std::{
 
 use bumpalo::{Bump, collections::Vec};
 use hashbrown::HashMap;
+use memchr::memmem;
 use minrx::{Match, RegexError};
 use parser::{
     AriadneSpan, BuiltinFunction, Command, FileCache, Identifier, MetaId, MetadataStore,
@@ -835,6 +836,12 @@ impl<'a> Interpreter<'a> {
         let replacement = self.read_reg(Reg(args.0 + 1)).to_bytes();
         let replacement = Replacement::parse(&replacement, escapes);
 
+        if let Some(text) = pattern.literal_regex(icase) {
+            let matches = memmem::find_iter(subject, text)
+                .map(|start| Ok(Match { start, end: start + text.len() }));
+            let groups_of = |m: Match| Ok(subst::no_groups(&subject[m.start..m.end]));
+            return subst::substitute(matches, &replacement, which, subject, groups_of, out);
+        }
         let Some(regex) = pattern.regex(mode, icase)? else {
             unreachable!("`regex_for` returns a regex")
         };

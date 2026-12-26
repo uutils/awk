@@ -3105,6 +3105,10 @@ fn sub_and_gsub_replace_matches() {
                 "2 b<an><an>a",
             ),
             (r#"s = "abc"; print gsub(/z/, "y", s), s"#, "0 abc"),
+            (
+                r#"s = "aaaaa"; print gsub(/aa/, "[&]", s), s"#,
+                "2 [aa][aa]a",
+            ),
             (r#"s = "aaa"; print gsub(/^a/, "-", s), s"#, "1 -aa"),
             (r#"s = "a.a"; print gsub("\\.", "b", s), s"#, "1 aba"),
             (r#"s = "a.a"; r = @/a/; print gsub(r, "", s), s"#, "2 ."),

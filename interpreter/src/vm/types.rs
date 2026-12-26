@@ -334,6 +334,14 @@ impl<'a> Value<'a> {
         }
     }
 
+    pub fn literal_regex(&self, icase: bool) -> Option<&[u8]> {
+        let AwkValue::Regex(pattern) = &self.0 else {
+            return None;
+        };
+        let is_literal = |b: &u8| b.is_ascii() && !br"\^$.[]|()*+?{}".contains(b);
+        (!icase && !pattern.is_empty() && pattern.iter().all(is_literal)).then_some(pattern)
+    }
+
     pub fn first_groups<'s>(
         &self,
         subject: &'s [u8],
@@ -1030,5 +1038,44 @@ mod tests {
     #[test]
     fn str_value_reads_the_leading_number() {
         assert_eq!(Value::new_str(b" 3x").to_num(), 3.);
+    }
+
+    #[test]
+    fn literal_regexes_match_only_their_text() {
+        let every_byte: Vec<u8> = (0..=u8::MAX).collect();
+        let mut literals = 0;
+        for byte in 0..=u8::MAX {
+            for pattern in [vec![byte], vec![b'x', byte, b'1']] {
+                let haystack = [&every_byte[..], &pattern[..]].concat();
+                let regex = Value::new_regex(pattern.as_slice().into());
+                let Some(text) = regex.literal_regex(false) else {
+                    continue;
+                };
+                literals += 1;
+                assert_eq!(text, pattern);
+                for mode in [ExecMode::Gnu, ExecMode::Posix] {
+                    let found: Vec<_> = regex
+                        .regex(mode, false)
+                        .unwrap()
+                        .unwrap()
+                        .find_iter(&haystack)
+                        .map(|m| m.unwrap().start)
+                        .collect();
+                    let expected: Vec<_> = memchr::memmem::find_iter(&haystack, text).collect();
+                    assert_eq!(found, expected, "{pattern:?}");
+                }
+            }
+        }
+        assert_eq!(literals, 2 * (128 - r"\^$.[]|()*+?{}".len()));
+        assert!(
+            Value::new_regex(b"a".as_slice().into())
+                .literal_regex(true)
+                .is_none()
+        );
+        assert!(
+            Value::new_regex(b"".as_slice().into())
+                .literal_regex(false)
+                .is_none()
+        );
     }
 }
