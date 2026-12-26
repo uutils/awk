@@ -4498,3 +4498,43 @@ fn whole_numbers_keep_every_digit_as_strings() {
             .stdout_only(format!("{expected}\n{expected}\n{expected}\n"));
     }
 }
+
+#[test]
+fn deleting_from_a_missing_subarray_does_not_create_it() {
+    for (program, expected) in [
+        ("BEGIN { delete a[1][1]; print length(a) }", "0\n"),
+        ("BEGIN { delete a[1][2][3]; print length(a) }", "0\n"),
+        (
+            "BEGIN { a[1][5]; delete a[1][2][3]; print length(a), length(a[1]) }",
+            "1 1\n",
+        ),
+        (
+            "BEGIN { a[1, 2][3]; delete a[1, 3][3]; print length(a) }",
+            "1\n",
+        ),
+        (
+            "BEGIN { delete a[1][1]; a[1] = 2; print a[1], length(a) }",
+            "2 1\n",
+        ),
+        (
+            "function f(x) { delete x[1][1]; print length(x) } BEGIN { f() }",
+            "0\n",
+        ),
+        (
+            "function g(n) { print n; return n }
+             BEGIN { delete a[g(1)][g(2)][g(3)]; print length(a) }",
+            "1\n2\n3\n0\n",
+        ),
+        (
+            "function g(n) { a[1][n]; print n; return n }
+             BEGIN { delete a[1][g(2)]; print length(a[1]) }",
+            "2\n0\n",
+        ),
+        (
+            "BEGIN { a[1][2][3]; a[1][2][4]; delete a[1][2][3]; print length(a[1][2]), 4 in a[1][2] }",
+            "1 1\n",
+        ),
+    ] {
+        ucmd().arg(program).succeeds().stdout_only(expected);
+    }
+}
