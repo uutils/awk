@@ -18,7 +18,7 @@ use parser::{FileCache, Parser};
 
 use crate::{
     Bytecode, CodeGen, ExecMode, Interpreter, InterpreterError, Signal, Task,
-    io::{FlushBehavior, InputBuf, Scan, Separator, Stream},
+    io::{FlushBehavior, InputBuf, Scan, Separator, Stream, StreamKind},
     vm::{
         io::{IoRequest, IoResponse},
         types::{Value, numeric_string_value},
@@ -158,7 +158,7 @@ fn push(s: &mut Stream, bytes: &[u8]) -> Option<String> {
 
 #[test]
 fn line_flushes_through_the_last_newline_and_keeps_the_tail() {
-    let mut s = Stream::new(FlushBehavior::Line);
+    let mut s = Stream::new(StreamKind::File, FlushBehavior::Line);
     assert_eq!(push(&mut s, b"a"), None);
     assert_eq!(push(&mut s, b"b\nc"), Some("ab\n".into()));
     assert_eq!(push(&mut s, b"d\n"), Some("cd\n".into()));
@@ -167,7 +167,7 @@ fn line_flushes_through_the_last_newline_and_keeps_the_tail() {
 
 #[test]
 fn block_flushes_at_exactly_the_block_size() {
-    let mut s = Stream::new(FlushBehavior::Block(4));
+    let mut s = Stream::new(StreamKind::File, FlushBehavior::Block(4));
     assert_eq!(push(&mut s, b"abc"), None);
     assert_eq!(push(&mut s, b"d"), Some("abcd".into()));
     assert_eq!(s.take(), None);
@@ -175,13 +175,13 @@ fn block_flushes_at_exactly_the_block_size() {
 
 #[test]
 fn unbuffered_flushes_every_print() {
-    let mut s = Stream::new(FlushBehavior::Unbuffered);
+    let mut s = Stream::new(StreamKind::File, FlushBehavior::Unbuffered);
     assert_eq!(push(&mut s, b"x"), Some("x".into()));
 }
 
 #[test]
 fn failed_write_leaves_the_buffered_output() {
-    let mut s = Stream::new(FlushBehavior::Block(4));
+    let mut s = Stream::new(StreamKind::File, FlushBehavior::Block(4));
     assert_eq!(push(&mut s, b"ab"), None);
     let failed = s.fill_with(|buf| {
         buf.extend_from_slice(b"cdef");
@@ -1099,4 +1099,66 @@ fn long_newline_runs_are_scanned_once() {
     assert!(start.elapsed() < Duration::from_secs(5));
     assert_eq!(leading, [("a".into(), String::new())]);
     assert_eq!(inner, [("a".into(), newlines), ("b".into(), String::new())]);
+}
+
+fn expect_request(res: crate::vm::Result<Signal>) -> IoRequest {
+    match res {
+        Ok(Signal::Suspend(req)) => req,
+        other => panic!("expected the task to suspend, got {other:?}"),
+    }
+}
+
+fn answer_read(req: IoRequest, input: &[u8]) -> io::Result<IoResponse> {
+    let IoRequest::Read { mut buf, .. } = req else {
+        panic!("expected a read, got {req:?}");
+    };
+    let n = buf.read_from(&mut &*input)?;
+    Ok(IoResponse::Read { buf, n })
+}
+
+#[test]
+fn getline_reads_only_when_no_record_is_buffered() {
+    let source = r#"BEGIN { while ((r = getline l < "f") > 0) print l; print r }"#;
+    with_vm(source, |intrp, bc| {
+        let mut t = intrp.spawn(bc.begin_code());
+        let req = expect_request(intrp.poll(&mut t, bc, None));
+        assert!(matches!(req, IoRequest::Open { .. }), "{req:?}");
+
+        let req = expect_request(intrp.poll(&mut t, bc, Some(Ok(IoResponse::Empty))));
+        let res = answer_read(req, b"one\ntwo\nthr");
+        let (req, text) = expect_write(intrp.poll(&mut t, bc, Some(res)));
+        assert_eq!(text, "one\n");
+        let (req, text) = expect_write(intrp.poll(&mut t, bc, Some(done(req))));
+        assert_eq!(text, "two\n");
+
+        let req = expect_request(intrp.poll(&mut t, bc, Some(done(req))));
+        let res = answer_read(req, b"ee");
+        let req = expect_request(intrp.poll(&mut t, bc, Some(res)));
+        let (req, text) = expect_write(intrp.poll(&mut t, bc, Some(answer_read(req, b""))));
+        assert_eq!(text, "three\n");
+        let (req, text) = expect_write(intrp.poll(&mut t, bc, Some(done(req))));
+        assert_eq!(text, "0\n");
+        expect_terminal(intrp.poll(&mut t, bc, Some(done(req))));
+    });
+}
+
+#[test]
+fn getline_returns_minus_one_when_its_requests_fail() {
+    let source = r#"BEGIN { l = "old"; print getline l < "f", l; print getline l < "f", l }"#;
+    with_vm(source, |intrp, bc| {
+        let failed = || Some(Err(io::Error::from(io::ErrorKind::PermissionDenied)));
+        let mut t = intrp.spawn(bc.begin_code());
+        let req = expect_request(intrp.poll(&mut t, bc, None));
+        assert!(matches!(req, IoRequest::Open { .. }), "{req:?}");
+        let (req, text) = expect_write(intrp.poll(&mut t, bc, failed()));
+        assert_eq!(text, "-1 old\n");
+
+        let req = expect_request(intrp.poll(&mut t, bc, Some(done(req))));
+        assert!(matches!(req, IoRequest::Open { .. }), "{req:?}");
+        let req = expect_request(intrp.poll(&mut t, bc, Some(Ok(IoResponse::Empty))));
+        assert!(matches!(req, IoRequest::Read { .. }), "{req:?}");
+        let (req, text) = expect_write(intrp.poll(&mut t, bc, failed()));
+        assert_eq!(text, "-1 old\n");
+        expect_terminal(intrp.poll(&mut t, bc, Some(done(req))));
+    });
 }

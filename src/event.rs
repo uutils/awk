@@ -4,9 +4,10 @@
 // files that was distributed with this source code.
 
 use std::{
+    collections::HashMap,
     convert::Infallible,
     fs::File,
-    io::{self, IsTerminal, Read, Result, Stdin, Write, stderr, stdin},
+    io::{self, ErrorKind, IsTerminal, Read, Result, Stdin, Write, stderr, stdin},
     mem::ManuallyDrop,
     path::Path,
     process::exit,
@@ -14,7 +15,7 @@ use std::{
 
 use interpreter::{
     Bytecode, CodeRange, CtrlSig, Interpreter, InterpreterError, Signal, Task,
-    io::{IoRequest, IoResponse, StreamId},
+    io::{FilePath, InputSource, IoRequest, IoResponse, StreamId},
 };
 use parser::DiagnosticStore;
 
@@ -34,6 +35,7 @@ pub struct AwkRt<'a, 'b> {
     bc: Bytecode<'a>,
     queue: &'a [ArgQueueItem],
     diagnostics: DiagnosticStore,
+    sources: HashMap<StreamId, ReadSource>,
 }
 
 impl<'a, 'b> AwkRt<'a, 'b> {
@@ -45,7 +47,14 @@ impl<'a, 'b> AwkRt<'a, 'b> {
     ) -> Self {
         let task = intrp.spawn(CodeRange::default());
         intrp.set_stdout_tty(stdout().is_terminal());
-        Self { intrp, task, bc, queue, diagnostics }
+        Self {
+            intrp,
+            task,
+            bc,
+            queue,
+            diagnostics,
+            sources: HashMap::new(),
+        }
     }
 
     pub fn main_event_loop(&mut self) -> Result<()> {
@@ -77,7 +86,7 @@ impl<'a, 'b> AwkRt<'a, 'b> {
         let mut wake = None;
         loop {
             match self.intrp.poll(&mut self.task, &self.bc, wake.take()) {
-                Ok(Signal::Suspend(req)) => wake = Some(self.perform_io(&req)),
+                Ok(Signal::Suspend(req)) => wake = Some(self.perform_io(req)),
                 Ok(Signal::Terminal(t)) => return Ok(t),
                 Err(err) => return self.report(&err),
             }
@@ -204,18 +213,27 @@ impl<'a, 'b> AwkRt<'a, 'b> {
         // on a sync driver, draining each stream is less wasteful since it
         // doesn't incur the batched request for io_uring.
         while let Some(req) = self.intrp.flush_one() {
-            self.perform_io(&req)?;
+            self.perform_io(req)?;
         }
         Ok(())
     }
 
-    fn perform_io(&mut self, req: &IoRequest) -> Result<IoResponse> {
+    fn perform_io(&mut self, req: IoRequest) -> Result<IoResponse> {
         match req {
+            IoRequest::Open { id, source } => {
+                self.sources.insert(id, ReadSource::open(source)?);
+                Ok(IoResponse::Empty)
+            }
+            IoRequest::Read { id, mut buf } => {
+                let source = self.sources.get_mut(&id).ok_or(ErrorKind::NotFound)?;
+                let n = buf.read_from(source)?;
+                Ok(IoResponse::Read { buf, n })
+            }
             IoRequest::Write { id: StreamId::STDOUT, buf } => {
-                stdout().write_all(buf).map(|()| IoResponse::Empty)
+                stdout().write_all(&buf).map(|()| IoResponse::Empty)
             }
             IoRequest::Write { id: StreamId::STDERR, buf } => {
-                stderr().write_all(buf).map(|()| IoResponse::Empty)
+                stderr().write_all(&buf).map(|()| IoResponse::Empty)
             }
             _ => todo!(),
         }
@@ -264,6 +282,33 @@ const fn misplaced_ctrl_sig(sig: &CtrlSig, rule: &'static str) -> EventError {
 enum ReadSource {
     Stdin(Stdin),
     File(File),
+}
+
+impl ReadSource {
+    fn open(source: InputSource) -> Result<Self> {
+        let InputSource::File(path) = source;
+        let file = match path {
+            FilePath::Stdin => return Ok(Self::Stdin(stdin())),
+            FilePath::Stdout => File::open("/dev/stdout"),
+            FilePath::Stderr => File::open("/dev/stderr"),
+            FilePath::Fd(fd) => duplicate_fd(fd.get()),
+            FilePath::Path(path) => File::open(path),
+        };
+        file.map(Self::File)
+    }
+}
+
+#[cfg(unix)]
+fn duplicate_fd(fd: i32) -> Result<File> {
+    use std::os::fd::BorrowedFd;
+    // SAFETY: `fd` is positive, and duplicating it reports an error if it is not open.
+    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+    fd.try_clone_to_owned().map(File::from)
+}
+
+#[cfg(not(unix))]
+fn duplicate_fd(_: i32) -> Result<File> {
+    Err(ErrorKind::Unsupported.into())
 }
 
 impl Read for ReadSource {

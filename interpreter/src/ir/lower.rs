@@ -744,8 +744,9 @@ impl<'a> CodeGen<'a> {
                         });
                     }
                     ExprNode::Getline(Getline::FromFile(place, file)) => {
-                        this.lower_expr_into(file, dest);
-                        let (rhs, tyr) = TypedArg::new_reg(dest).into_arg();
+                        let (mut this, name) = this.alloc_reg();
+                        this.lower_expr_into(file, name);
+                        let (rhs, tyr) = TypedArg::new_reg(name).into_arg();
                         let instr =
                             |lhs, tyl| Instruction::GetlineFile { dest, lhs, rhs, tyl, tyr };
                         this.emit_getline(dest, place.as_ref(), instr);
@@ -1158,17 +1159,21 @@ impl<'a> CodeGen<'a> {
         &mut self,
         dest: Reg,
         place: Option<&Place>,
-        f: impl FnOnce(Arg, PlaceTy) -> Instruction,
+        f: impl FnOnce(Arg, Option<PlaceTy>) -> Instruction,
     ) {
         // fast path; the VM never writes on EOF
-        if let Some(Place::Variable(var)) = place {
-            let (arg, ty) = TypedPlace::new_var(self, var).into_place();
-            self.emit(f(arg, ty));
-            return;
-        }
-
-        let record = Place::Record(Expr::Leaf(Atom::Integer(0), self.current_metadata));
-        let place = place.unwrap_or(&record);
+        let place = match place {
+            None => {
+                self.emit(f(Arg { imm: 0 }, None));
+                return;
+            }
+            Some(Place::Variable(var)) => {
+                let (arg, ty) = TypedPlace::new_var(self, var).into_place();
+                self.emit(f(arg, Some(ty)));
+                return;
+            }
+            Some(place) => place,
+        };
 
         // gawk evaluates the place eagerly, so even if getline hits EOF, side
         // effects still trigger. We do this by using `ResolvedPlace` and
@@ -1176,16 +1181,20 @@ impl<'a> CodeGen<'a> {
         self.with_resolved_place(place, |this, resolved| {
             let (mut this, read) = this.alloc_reg();
             let (arg, ty) = TypedPlace::new_reg(read).into_place();
-            this.emit(f(arg, ty));
+            this.emit(f(arg, Some(ty)));
 
             let (mut this, did_read) = this.alloc_reg();
             let (lhs, tyl) = TypedArg::new_reg(dest).into_arg();
             let (rhs, tyr) = TypedArg::new_imm(0).into_arg();
             this.emit(Instruction::Gt { dest: did_read, lhs, rhs, tyl, tyr });
 
-            this.emit_branch_reg(did_read, |this| {
+            let (if_label, ()) = this.emit_branch_reg(did_read, |this| {
                 this.store_resolved(resolved, place, read, TypedArg::new_reg(read));
             });
+            if let ResolvedPlace::Index { .. } = resolved {
+                this.bc.nth(if_label).push_end_label();
+                this.emit_jump(|this| this.load_resolved(resolved, place, read));
+            }
         });
     }
 

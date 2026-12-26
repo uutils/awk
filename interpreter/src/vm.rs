@@ -11,6 +11,7 @@
 
 #![allow(clippy::inline_always)]
 
+mod getline;
 pub mod io;
 mod printf;
 mod regex;
@@ -44,7 +45,7 @@ use crate::{
         lower::{Bytecode, CodeGen},
     },
     vm::{
-        io::{InputBuf, IoRequest, IoResponse, Separator, StreamId},
+        io::{InputBuf, IoRequest, IoResponse, Separator, StreamId, StreamKind},
         symbols::Record,
         types::Value,
     },
@@ -112,6 +113,14 @@ pub struct Task<'a> {
 enum Pending {
     /// Any request that does not need further processing.
     Generic,
+    Open {
+        id: StreamId,
+        dest: Reg,
+    },
+    Read {
+        id: StreamId,
+        dest: Reg,
+    },
 }
 
 impl Task<'_> {
@@ -302,7 +311,27 @@ impl<'a> Interpreter<'a> {
                 self.ctx.program_counter += 1;
                 Ok(())
             }
-            (Some(_), Some(Err(e))) => Err(InterpreterError::Io(self.get_span(metadata), e)),
+            (Some(Pending::Open { .. }), Some(Ok(_))) => Ok(()),
+            (Some(Pending::Open { id, dest }), Some(Err(e))) => {
+                self.io.remove(id);
+                self.getline_failed(dest, &e);
+                Ok(())
+            }
+            (Some(Pending::Read { id, .. }), Some(Ok(IoResponse::Read { buf, n }))) => {
+                self.io.get_mut(id).input.refill(buf, n);
+                Ok(())
+            }
+            (Some(Pending::Read { id, dest }), Some(Err(e))) => {
+                self.io.get_mut(id).input.clear();
+                self.getline_failed(dest, &e);
+                Ok(())
+            }
+            (Some(Pending::Read { .. }), Some(Ok(IoResponse::Empty))) => {
+                panic!("a read must be completed with its buffer")
+            }
+            (Some(Pending::Generic), Some(Err(e))) => {
+                Err(InterpreterError::Io(self.get_span(metadata), e))
+            }
             (None, Some(_)) => panic!("completion delivered to a task that is not suspended"),
             (Some(_), None) => panic!("a suspended task must be polled with its completion"),
         }
@@ -634,7 +663,15 @@ impl<'a> Interpreter<'a> {
                 Instruction::Next => return Ok(Signal::Terminal(CtrlSig::Next)),
                 Instruction::NextFile => return Ok(Signal::Terminal(CtrlSig::NextFile)),
                 Instruction::GetlineInput { .. } => todo!(),
-                Instruction::GetlineFile { .. } => todo!(),
+                Instruction::GetlineFile { dest, lhs, rhs, tyl, tyr } => {
+                    let place = tyl.map(|ty| Place::new(lhs, ty));
+                    let file = (rhs, tyr);
+                    if let Some(req) =
+                        self.getline_redirected(dest, place, file, StreamKind::File, metadata)?
+                    {
+                        return Ok(Signal::Suspend(req));
+                    }
+                }
                 Instruction::GetlinePipe { .. } => todo!(),
                 Instruction::GetlineCoproc { .. } => todo!(),
                 Instruction::PlacingCall { .. } => todo!(),

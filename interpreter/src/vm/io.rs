@@ -34,7 +34,8 @@ pub enum FilePath {
 /// An I/O operation the VM hands to the driver.
 #[derive(Debug)]
 pub enum IoRequest {
-    Read { id: StreamId, buf: Vec<u8> },
+    Open { id: StreamId, source: InputSource },
+    Read { id: StreamId, buf: ReadBuf },
     Write { id: StreamId, buf: Vec<u8> },
     Dependent(Box<[Self]>),
     Batched(Box<[Self]>),
@@ -43,11 +44,26 @@ pub enum IoRequest {
 #[derive(Debug)]
 pub enum IoResponse {
     Empty,
+    Read { buf: ReadBuf, n: usize },
+}
+
+#[derive(Debug)]
+pub enum InputSource {
+    File(FilePath),
+}
+
+impl InputSource {
+    pub(crate) fn new(name: &[u8], kind: StreamKind) -> Self {
+        match kind {
+            StreamKind::File if name == b"-" => Self::File(FilePath::Stdin),
+            StreamKind::File => Self::File(name.into()),
+        }
+    }
 }
 
 /// Identifies a stream in the VM's [`IoTable`]. The first three are stdio and
 /// registered when the table is created.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StreamId(usize);
 
 impl StreamId {
@@ -74,23 +90,33 @@ pub(crate) enum FlushBehavior {
 
 pub(crate) struct IoTable {
     // bikeshed: there might be a read and write stream.
-    _by_name: HashMap<Box<[u8]>, SmallVec<[StreamId; 2]>>,
+    by_name: HashMap<Box<[u8]>, SmallVec<[StreamId; 2]>>,
     slots: Slab<Stream>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamKind {
+    File,
+}
+
 pub(crate) struct Stream {
-    // kind: StreamKind,
+    kind: StreamKind,
     // state: StreamState,      // bikeshed: Opening | Open { flush } | Closed
     /// Bytes printed but not yet handed to the driver.
     out: Vec<u8>,
-    // input: Option<InputBuf>, // buffer + eof + RS leftover
+    pub(crate) input: InputBuf,
     flush: FlushBehavior,
 }
 
 impl Stream {
     #[inline]
-    pub(crate) const fn new(flush: FlushBehavior) -> Self {
-        Self { out: Vec::new(), flush }
+    pub(crate) fn new(kind: StreamKind, flush: FlushBehavior) -> Self {
+        Self {
+            kind,
+            out: Vec::new(),
+            input: InputBuf::default(),
+            flush,
+        }
     }
 
     /// Enables write access to the inner buffer; returns the inner buffer if it
@@ -146,13 +172,33 @@ impl IoTable {
             FlushBehavior::Line,       // stdout: the driver sets it by tty-ness
             FlushBehavior::Unbuffered, // stderr
         ] {
-            slots.insert(Stream::new(flush));
+            slots.insert(Stream::new(StreamKind::File, flush));
         }
-        Self { _by_name: HashMap::new(), slots }
+        Self { by_name: HashMap::new(), slots }
     }
 
     pub(crate) fn get_mut(&mut self, id: StreamId) -> &mut Stream {
         &mut self.slots[id.0]
+    }
+
+    pub(crate) fn find(&self, name: &[u8], kind: StreamKind) -> Option<StreamId> {
+        let ids = self.by_name.get(name)?;
+        ids.iter().copied().find(|id| self.slots[id.0].kind == kind)
+    }
+
+    pub(crate) fn open(&mut self, name: &[u8], kind: StreamKind) -> StreamId {
+        let stream = Stream::new(kind, FlushBehavior::Unbuffered);
+        let id = StreamId(self.slots.insert(stream));
+        self.by_name.entry(name.into()).or_default().push(id);
+        id
+    }
+
+    pub(crate) fn remove(&mut self, id: StreamId) {
+        self.by_name.retain(|_, ids| {
+            ids.retain(|other| *other != id);
+            !ids.is_empty()
+        });
+        self.slots.remove(id.0);
     }
 
     pub(crate) fn set_flush(&mut self, id: StreamId, flush: FlushBehavior) {
@@ -472,6 +518,17 @@ impl InputBuf {
         self.pos = 0;
         self.eof = self.buf.read_from(reader)? == 0;
         Ok(())
+    }
+
+    pub(crate) fn take(&mut self) -> ReadBuf {
+        self.buf.consume(self.pos);
+        self.pos = 0;
+        mem::take(&mut self.buf)
+    }
+
+    pub(crate) fn refill(&mut self, buf: ReadBuf, n: usize) {
+        self.buf = buf;
+        self.eof = n == 0;
     }
 
     pub(crate) const fn clear(&mut self) {
