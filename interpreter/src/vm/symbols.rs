@@ -12,7 +12,7 @@ use bumpalo::Bump;
 use indexmap_allocator_api::IndexMap;
 use itertools::Itertools;
 use memchr::{memchr_iter, memchr2_iter, memchr3_iter};
-use minrx::RegexError;
+use minrx::{Regex, RegexError};
 use parser::{Identifier, Span, SpanExt, StaticInterner};
 use smallvec::SmallVec;
 
@@ -395,13 +395,18 @@ impl Record {
             self.init_fields().1
         } else {
             match self.split_mode {
-                SplitMode::FsWhitespace => self.fs_whitespace_split(),
+                SplitMode::FsWhitespace => self.split_with(Self::fs_whitespace_split),
                 SplitMode::FsRegex => {
-                    return self.fs_regex_split(&symbols.fs.regex_source(mode), mode);
+                    let (raw, buf) = self.init_fields();
+                    let fs = regex::automaton(&symbols.fs.regex_source(mode), mode, false)?;
+                    Self::fs_regex_split(raw, buf, &fs)?;
+                    buf
                 }
-                SplitMode::FsSingleChar(c) => self.fs_char_split(c),
+                SplitMode::FsSingleChar(c) => {
+                    self.split_with(|raw, buf| Self::fs_char_split(raw, buf, c))
+                }
                 SplitMode::FsCharOrNewline(c) => self.fs_char_or_newline_split_utf8(c),
-                SplitMode::FsFieldPerChar => self.fs_all_split(),
+                SplitMode::FsFieldPerChar => self.split_with(Self::fs_all_split),
                 SplitMode::FsPosixEmpty => self.fs_empty_posix_split(),
                 SplitMode::Fpat => {
                     return self.fpat_regex_split(&symbols.fpat.regex_source(mode), mode);
@@ -468,11 +473,16 @@ impl Record {
         (&mut self.raw, buf)
     }
 
+    fn split_with(&mut self, split: impl FnOnce(&[u8], &mut Vec<Span>)) -> &mut Vec<Span> {
+        let (raw, buf) = self.init_fields();
+        split(raw, buf);
+        buf
+    }
+
     /// For `FS = " "`, splitting is magic and splits by one or more neighboring
     /// ASCII whitespace values (including newlines and tabs). Naïve byte
     /// searching and iterator magic is also more efficient than regex.
-    fn fs_whitespace_split(&mut self) -> &mut Vec<Span> {
-        let (raw, buf) = self.init_fields();
+    fn fs_whitespace_split(raw: &[u8], buf: &mut Vec<Span>) {
         buf.extend(
             memchr3_iter(b' ', b'\t', b'\n', raw)
                 .map(to_span)
@@ -481,7 +491,6 @@ impl Record {
                 // Leading and trailing blanks don't start or end a field
                 .filter(|span| !span.is_empty()),
         );
-        buf
     }
 
     /// Splits on a character or a newline (paragraph mode).
@@ -515,12 +524,11 @@ impl Record {
     }
 
     /// Splits with a naïve byte search. Faster than running a regex engine.
-    fn fs_char_split(&mut self, c: char) -> &mut Vec<Span> {
+    fn fs_char_split(raw: &[u8], buf: &mut Vec<Span>, c: char) {
         let mut bytes = [0; 4];
         let bytes = c.encode_utf8(&mut bytes).as_bytes();
         let last_i = bytes.len() - 1;
         let last = bytes[last_i];
-        let (raw, buf) = self.init_fields();
 
         buf.extend(
             memchr_iter(last, raw)
@@ -528,11 +536,9 @@ impl Record {
                 .filter(|&span| raw[span.ix()].ends_with(bytes))
                 .split_by(raw.len()),
         );
-        buf
     }
 
-    /// Splits the record into fields via the regex engine with `FS` as the
-    /// value separator.
+    /// Splits via the regex engine with `FS` as the value separator.
     //
     /// # Note:
     /// A null match never separates fields: it is skipped and the search goes
@@ -540,22 +546,21 @@ impl Record {
     ///   * `$0 = "abc def"` is split as `$1 = ""`, `$2 = "c def"`.
     ///   * `$0 = "12 34"` is split as `$1 = "12 34"`.
     ///   * `$0 = "xxab12"` is split as `$1 = "xx"`, `$2 = "12"`.
-    fn fs_regex_split(&mut self, fs: &[u8], mode: ExecMode) -> Result<&mut Vec<Span>, RegexError> {
-        let (raw, buf) = self.init_fields();
-        regex::automaton(fs, mode, false)?
-            .find_iter(&raw)
+    fn fs_regex_split(raw: &[u8], buf: &mut Vec<Span>, fs: &Regex) -> Result<(), RegexError> {
+        // BUG(gawk): after a separator, `\<` also matches in the middle of a word.
+        // BUG(gawk): `^x*` loses the first character of a text that it doesn't split.
+        fs.find_iter(raw)
             .map(|m| m.map(|m| Span::new(m.start as u32, m.end as u32)))
             .process_results(|matches| {
                 let matches = matches.filter(|s| !s.is_empty());
                 buf.extend(split_by(matches, raw.len()));
             })?;
-        Ok(buf)
+        Ok(())
     }
 
     /// In non-POSIX mode, GNU gives each UTF-8 code point its own field.
     /// Invalid UTF-8 parts are encoded as raw bytes.
-    fn fs_all_split(&mut self) -> &mut Vec<Span> {
-        let (raw, buf) = self.init_fields();
+    fn fs_all_split(raw: &[u8], buf: &mut Vec<Span>) {
         let mut offset = 0;
 
         for chunk in raw.utf8_chunks() {
@@ -568,7 +573,6 @@ impl Record {
             buf.extend((offset..offset + invalid.len()).map(to_span));
             offset += invalid.len();
         }
-        buf
     }
 
     /// In POSIX mode, GNU emulates One True AWK when the string value of `FS`
