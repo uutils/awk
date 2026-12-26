@@ -50,8 +50,7 @@ impl<'a> Interpreter<'a> {
             }
             fs_bytes
                 if let Some(c) = exactly_one_char(fs_bytes)
-                    && !fs.is_regex()
-                    && (c.is_ascii() || !icase) =>
+                    && (!icase && is_literal(c) || !fs.is_regex() && (c.is_ascii() || !icase)) =>
             {
                 Record::fs_char_split(text, pieces, c);
             }
@@ -64,6 +63,10 @@ impl<'a> Interpreter<'a> {
         }
         Ok(())
     }
+}
+
+fn is_literal(c: char) -> bool {
+    c.is_ascii() && !r"\^$.[]|()*+?{}".contains(c)
 }
 
 fn fill<'t>(array: &mut ArrayMap, len: usize, items: impl Iterator<Item = (usize, &'t [u8])>) {
