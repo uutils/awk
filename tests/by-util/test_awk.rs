@@ -4915,10 +4915,6 @@ fn invalid_split_calls_are_fatal() {
         (r"a[1][1]; split(a[1], b)", not_a_scalar),
         (r#"a[1][1]; split("a b", b, a[1])"#, not_a_scalar),
         (r#"split("a b", a, "((")"#, "Regex error: unbalanced ("),
-        (
-            r#"split("a b", a, " ", b)"#,
-            "accepts up to 3 arguments, but 4 were provided",
-        ),
     ] {
         ucmd()
             .arg(format!("BEGIN {{ {body} }}"))
@@ -4941,4 +4937,82 @@ fn an_empty_regex_in_fs_is_like_an_empty_string() {
                 .stdout_only(expected);
         }
     }
+}
+
+#[test]
+fn split_stores_the_separators() {
+    for (args, expected) in [
+        (r#""a b", a, " ""#, "1[ ]"),
+        (r#""  a b\t\nc ", a, " ""#, "0[  ]1[ ]2[\t\n]3[ ]"),
+        (r#""   ", a, " ""#, "0[   ]"),
+        (r#"",a,,b,", a, ",""#, "1[,]2[,]3[,]4[,]"),
+        (r#""aébéc", a, "é""#, "1[é]2[é]"),
+        (r#""a,,b,c", a, /,+/"#, "1[,,]2[,]"),
+        (r#""a.b", a, /./"#, "1[a]2[.]3[b]"),
+        (r#""ababa", a, "a$""#, "1[a]"),
+        (r#""abc", a, "x*""#, ""),
+        (r#""aé€", a, """#, "1[]2[]"),
+        (r#""", a, ",""#, ""),
+        (r#""", a, " ""#, ""),
+        (r#""x y", a, s[9]"#, "1[ ]"),
+        (r#""a b", a[1], " ""#, "1[ ]"),
+    ] {
+        ucmd()
+            .arg(format!(
+                r#"BEGIN {{ s[9] = " "; split({args}, s)
+                           for (i = 0; i < 10; i++) if (i in s) printf "%d[%s]", i, s[i] }}"#
+            ))
+            .succeeds()
+            .stdout_only(expected);
+    }
+}
+
+#[test]
+fn split_separators_are_numeric_strings() {
+    check_begin(
+        &[],
+        &[(
+            r#"split("a1b,c", a, /[0-9,]/, s); print typeof(s[1]), typeof(s[2])"#,
+            "strnum string",
+        )],
+    );
+}
+
+#[test]
+fn split_separators_are_a_gawk_extension() {
+    for option in ["--posix", "--traditional"] {
+        ucmd()
+            .args(&[option, r#"BEGIN { split("a b", a, " ", s) }"#])
+            .fails_with_code(2)
+            .no_stdout()
+            .stderr_does_not_contain("panicked");
+    }
+}
+
+#[test]
+fn split_needs_a_separate_array_for_the_separators() {
+    let not_an_array = "Attempted to use a scalar as an array value!";
+    let overlap = "The array for the pieces and the array for the separators overlap!";
+    for (body, stderr) in [
+        (r#"split("a b", a, " ", 3)"#, not_an_array),
+        (r#"s = 1; split("a b", a, " ", s)"#, not_an_array),
+        (r#"split("a b", a, " ", a)"#, overlap),
+        (r#"a[1][1]; split("a b", a, " ", a[1])"#, overlap),
+        (r#"a[1][1]; split("a b", a[1], " ", a)"#, overlap),
+        (r#"a[1][1][1]; split("a b", a, " ", a[1][1])"#, overlap),
+    ] {
+        ucmd()
+            .arg(format!("BEGIN {{ {body} }}"))
+            .fails_with_code(2)
+            .no_stdout()
+            .stderr_contains(stderr)
+            .stderr_does_not_contain("panicked");
+    }
+    check_begin(
+        &[],
+        &[(
+            r#"split("a b", a["x"], " ", a["y"]); print length(a["x"]), length(a["y"])"#,
+            "2 1",
+        )],
+    );
 }

@@ -76,6 +76,8 @@ pub enum InterpreterError {
     ScalarUseOfArrary(AriadneSpan),
     #[error("Attempted to use a scalar as an array value!")]
     ArrayUseOfScalar(AriadneSpan),
+    #[error("The array for the pieces and the array for the separators overlap!")]
+    OverlappingArrays(AriadneSpan),
     #[error("Invalid FIELDWIDTHS value!")]
     InvalidFieldwidths(AriadneSpan),
     #[error("NF set to negative value `{1}`!")]
@@ -111,6 +113,7 @@ impl InterpreterError {
             | Self::RecursionDepth(span)
             | Self::ArityMismatch(span, _, _)
             | Self::UnknownFunction(span)
+            | Self::OverlappingArrays(span)
             | Self::InvalidFieldwidths(span)
             | Self::NegativeNf(span, _)
             | Self::NegativeField(span, _)
@@ -138,6 +141,7 @@ impl Diagnostic for InterpreterError {
             | &Self::RecursionDepth(AriadneSpan(_, span))
             | &Self::ArityMismatch(AriadneSpan(_, span), _, _)
             | &Self::UnknownFunction(AriadneSpan(_, span))
+            | &Self::OverlappingArrays(AriadneSpan(_, span))
             | &Self::InvalidFieldwidths(AriadneSpan(_, span))
             | &Self::NegativeNf(AriadneSpan(_, span), _)
             | &Self::NegativeField(AriadneSpan(_, span), _)
@@ -178,6 +182,10 @@ impl Diagnostic for InterpreterError {
                 `a / b` --> `(+b != 0) ? (a / b) : +\"+nan\"`.\nNote the importance of the `+` \
                 operator, which forces values into numbers. Otherwise, some\nvalues of `b`, like \
                 an empty string, would still trigger this error. It also parses the \"+nan\"."
+            }
+            Self::OverlappingArrays(_) => {
+                "They're either the same array, or one is inside the other. Please use two separate \
+                arrays."
             }
             Self::InvalidFieldwidths(_) => {
                 "FIELDWIDTHS must be a blank-separated list of positive widths, optional \

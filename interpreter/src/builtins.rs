@@ -45,6 +45,7 @@ pub(crate) enum BuiltinError {
     NegativeOperand(f64),
     ArrayAsScalar,
     ScalarAsArray,
+    OverlappingArrays,
     Regex(RegexError),
 }
 
@@ -71,6 +72,7 @@ impl BuiltinError {
             }
             Self::ArrayAsScalar => InterpreterError::ScalarUseOfArrary(span),
             Self::ScalarAsArray => InterpreterError::ArrayUseOfScalar(span),
+            Self::OverlappingArrays => InterpreterError::OverlappingArrays(span),
             Self::Regex(err) => InterpreterError::Regex(Some(span), err),
         }
     }
@@ -219,14 +221,25 @@ fn store_groups(array: &mut ArrayMap, subsep: &Value, subject: &[u8], groups: &[
 }
 
 fn builtin_split<'a>(vm: &mut VmState<'a>, args: &[Value<'a>]) -> Result<Value<'a>, BuiltinError> {
-    let args = require_args(args, 2, 3)?;
-    let (text, separator) = (&args[0], args.get(2));
+    let max_args = if let ExecMode::Posix = vm.settings.mode {
+        3
+    } else {
+        4
+    };
+    let args = require_args(args, 2, max_args)?;
+    let (text, array, separator, seps) = (&args[0], &args[1], args.get(2), args.get(3));
     if text.is_array() || separator.is_some_and(Value::is_array) {
         return Err(BuiltinError::ArrayAsScalar);
     }
-    let mut array = args[1].array_mut().ok_or(BuiltinError::ScalarAsArray)?;
+    if seps.is_some_and(|seps| array.contains_array(seps) || seps.contains_array(array)) {
+        return Err(BuiltinError::OverlappingArrays);
+    }
+    let mut array = array.array_mut().ok_or(BuiltinError::ScalarAsArray)?;
+    let seps = seps
+        .map(|seps| seps.array_mut().ok_or(BuiltinError::ScalarAsArray))
+        .transpose()?;
 
-    let text = text.to_bytes();
+    let text = &*text.to_bytes();
     let mut pieces = StdVec::new();
     if !text.is_empty() {
         let split_mode = match separator {
@@ -235,15 +248,29 @@ fn builtin_split<'a>(vm: &mut VmState<'a>, args: &[Value<'a>]) -> Result<Value<'
             }
             None => SplitMode::from_fs(&vm.symbols.fs, &mut vm.regexes, vm.settings.mode),
         };
-        split_mode.split(&text, &mut pieces, vm.settings)?;
+        split_mode.split(text, &mut pieces, vm.settings)?;
     }
 
-    array.reset(pieces.len());
-    for (i, piece) in (1..).zip(&pieces) {
-        let key = itoa::Buffer::new().format(i).into();
-        array.insert(key, Value::new_input_string(text[piece.ix()].into()));
+    let elements = pieces.iter().map(|piece| &text[piece.ix()]);
+    fill(&mut array, pieces.len(), (1..).zip(elements));
+    if let Some(mut seps) = seps {
+        let gaps = (0..=pieces.len()).filter_map(|i| {
+            let start = i.checked_sub(1).map_or(0, |prev| pieces[prev].ix().end);
+            let end = pieces.get(i).map_or(text.len(), |next| next.ix().start);
+            let is_inner = 0 < i && i < pieces.len();
+            (is_inner || start < end).then(|| (i, &text[start..end]))
+        });
+        fill(&mut seps, pieces.len() + 1, gaps);
     }
     Ok(Value::new_num(pieces.len() as f64))
+}
+
+fn fill<'t>(array: &mut ArrayMap, len: usize, items: impl Iterator<Item = (usize, &'t [u8])>) {
+    array.reset(len);
+    for (i, item) in items {
+        let key = itoa::Buffer::new().format(i).into();
+        array.insert(key, Value::new_input_string(item.into()));
+    }
 }
 
 fn builtin_sub<'a>(
