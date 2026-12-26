@@ -12,7 +12,7 @@ use proptest::prelude::*;
 use crate::{
     ArrayPlace, Ast, Body, ExprNode, MetaId, Place, Rule,
     ast::{
-        Atom, BinaryOperator, BinaryPlaceOperator, Command, Expr, Identifier, RulePattern,
+        Atom, BinaryOperator, BinaryPlaceOperator, Command, Expr, Getline, Identifier, RulePattern,
         SimpleStatement, Statement, UnaryOperator, Variable,
     },
 };
@@ -56,6 +56,15 @@ pub enum GenExpr {
     Binary(BinaryOperator, Box<Self>, Box<Self>),
     Assign(GenPlace, Box<Self>),
     Index(u8, Box<Self>),
+    Getline(GenGetline, Option<GenPlace>, Box<Self>),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum GenGetline {
+    Input,
+    File,
+    Pipe,
+    Coprocess,
 }
 
 #[derive(Clone, Debug)]
@@ -178,8 +187,10 @@ fn gen_arithmetic_expr() -> impl Strategy<Value = GenExpr> {
                 .prop_map(|(op, a, b)| GenExpr::Binary(op, Box::new(a), Box::new(b))),
             1 => (gen_place(), inner.clone())
                 .prop_map(|(place, rhs)| GenExpr::Assign(place, Box::new(rhs))),
-            1 => (0u8..4, inner)
+            1 => (0u8..4, inner.clone())
                 .prop_map(|(var, idx)| GenExpr::Index(var, Box::new(idx))),
+            1 => (gen_getline(), prop::option::of(gen_place()), inner)
+                .prop_map(|(kind, place, e)| GenExpr::Getline(kind, place, Box::new(e))),
         ]
     })
 }
@@ -193,6 +204,15 @@ fn gen_expr() -> impl Strategy<Value = GenExpr> {
             gen_arithmetic_expr(),
         )
             .prop_map(|(op, a, b)| GenExpr::Binary(op, Box::new(a), Box::new(b))),
+    ]
+}
+
+fn gen_getline() -> impl Strategy<Value = GenGetline> {
+    prop_oneof![
+        Just(GenGetline::Input),
+        Just(GenGetline::File),
+        Just(GenGetline::Pipe),
+        Just(GenGetline::Coprocess),
     ]
 }
 
@@ -288,6 +308,17 @@ fn materialize_expr<'a>(expr: &GenExpr, arena: &'a Bump) -> Expr<'a> {
             )),
             arena,
         ),
+        GenExpr::Getline(kind, place, operand) => {
+            let place = place.as_ref().map(materialize_place);
+            let operand = materialize_expr(operand, arena);
+            let getline = match kind {
+                GenGetline::Input => Getline::FromInput(place),
+                GenGetline::File => Getline::FromFile(place, operand),
+                GenGetline::Pipe => Getline::PipeOut(place, operand),
+                GenGetline::Coprocess => Getline::CoprocessOut(place, operand),
+            };
+            Expr::node_nm(getline, arena)
+        }
     }
 }
 
