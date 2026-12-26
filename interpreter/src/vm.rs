@@ -928,8 +928,11 @@ impl<'a> Interpreter<'a> {
                     continue;
                 }
                 Instruction::Branch { then_label, else_label, condition } => {
-                    if ctx.read_reg(condition).to_bool() {
+                    let condition = ctx.read_reg(condition);
+                    if condition.to_bool() {
                         ctx.ctx.program_counter = then_label.0;
+                    } else if condition.is_array() {
+                        return Err(ctx.scalar_use_error(metadata));
                     } else {
                         ctx.ctx.program_counter = else_label.0;
                     }
@@ -1095,6 +1098,12 @@ impl<'a> Ctx<'_, 'a> {
     #[inline(always)]
     fn read_reg_range(&self, src: Range<Reg>) -> &[Value<'a>] {
         self.ctx.registers.get_range(src, self.ctx.reg_offset)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scalar_use_error(&self, metadata: &[Option<MetaId>]) -> InterpreterError {
+        InterpreterError::ScalarUseOfArrary(self.get_span(metadata))
     }
 
     fn ret(&mut self, val: Value<'a>) -> Option<Value<'a>> {
