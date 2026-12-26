@@ -105,3 +105,27 @@ fn test_parser_roundtrip_handwritten_ast() {
     let ast = ast_gen::materialize(&program, &arena);
     roundtrip_ast(&ast).expect("hand-written AST should round-trip");
 }
+
+#[test]
+fn test_parser_roundtrip_getline_operands() {
+    for source in [
+        r#"{ x = getline < ("f" "g") }"#,
+        r#"{ x = (getline < "f") "g" }"#,
+        r#"{ x = (getline < "f") + 1 }"#,
+        "{ x = getline < (y in a) }",
+        "{ x = getline < (y = 3) }",
+        r#"{ x = getline < ("c" | getline) }"#,
+        r#"{ x = (getline < "f") | getline }"#,
+        "{ x = (getline y) < 5 }",
+        "{ x = (getline) y }",
+        "{ x = getline (y) }",
+        "{ x = getline y ++z }",
+        r#"{ x = (a && "c") | getline y }"#,
+        r#"{ x = "a" "b" | getline y }"#,
+        r#"{ x = 2 * ("c" | getline) }"#,
+        r#"{ while (("c" |& getline y) > 0) x++ }"#,
+    ] {
+        roundtrip_source(source)
+            .unwrap_or_else(|e| panic!("round-trip failed for {source:?}: {e}"));
+    }
+}

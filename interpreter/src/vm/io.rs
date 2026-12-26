@@ -6,7 +6,8 @@
 #[cfg(unix)]
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 use std::{
-    io::{self, BufRead, ErrorKind},
+    ffi::OsString,
+    io::{self, ErrorKind, Read},
     mem::{self},
     num::NonZero,
     path::{Path, PathBuf},
@@ -14,7 +15,8 @@ use std::{
 
 use atoi::atoi;
 use hashbrown::HashMap;
-use memchr::memmem;
+use memchr::{memchr, memchr_iter, memmem::Finder};
+use minrx::RegexError;
 use slab::Slab;
 use smallvec::SmallVec;
 
@@ -33,7 +35,8 @@ pub enum FilePath {
 /// An I/O operation the VM hands to the driver.
 #[derive(Debug)]
 pub enum IoRequest {
-    Read { id: StreamId, buf: Vec<u8> },
+    Open { id: StreamId, source: InputSource },
+    Read { id: StreamId, buf: ReadBuf },
     Write { id: StreamId, buf: Vec<u8> },
     Dependent(Box<[Self]>),
     Batched(Box<[Self]>),
@@ -42,11 +45,30 @@ pub enum IoRequest {
 #[derive(Debug)]
 pub enum IoResponse {
     Empty,
+    Read { buf: ReadBuf, n: usize },
+}
+
+#[derive(Debug)]
+pub enum InputSource {
+    File(FilePath),
+    Command(OsString),
+    Coprocess(OsString),
+}
+
+impl InputSource {
+    pub(crate) fn new(name: &[u8], kind: StreamKind) -> Self {
+        match kind {
+            StreamKind::File if name == b"-" => Self::File(FilePath::Stdin),
+            StreamKind::File => Self::File(name.into()),
+            StreamKind::Command => Self::Command(os_string(name)),
+            StreamKind::Coprocess => Self::Coprocess(os_string(name)),
+        }
+    }
 }
 
 /// Identifies a stream in the VM's [`IoTable`]. The first three are stdio and
 /// registered when the table is created.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StreamId(usize);
 
 impl StreamId {
@@ -57,6 +79,8 @@ impl StreamId {
 
 /// Default buffer size for block-buffered streams.
 const DEFAULT_BLOCK_SIZE: usize = 8 * 1024;
+
+const READ_SIZE: usize = 64 * 1024;
 
 /// It is a bit unfortunate that the VM has to own the flushing logic IMO.
 /// Unfortunately, it's the only sensible way to keep a fast path for buffered
@@ -71,23 +95,35 @@ pub(crate) enum FlushBehavior {
 
 pub(crate) struct IoTable {
     // bikeshed: there might be a read and write stream.
-    _by_name: HashMap<Box<[u8]>, SmallVec<[StreamId; 2]>>,
+    by_name: HashMap<Box<[u8]>, SmallVec<[StreamId; 2]>>,
     slots: Slab<Stream>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamKind {
+    File,
+    Command,
+    Coprocess,
+}
+
 pub(crate) struct Stream {
-    // kind: StreamKind,
+    kind: StreamKind,
     // state: StreamState,      // bikeshed: Opening | Open { flush } | Closed
     /// Bytes printed but not yet handed to the driver.
     out: Vec<u8>,
-    // input: Option<InputBuf>, // buffer + eof + RS leftover
+    pub(crate) input: InputBuf,
     flush: FlushBehavior,
 }
 
 impl Stream {
     #[inline]
-    pub(crate) const fn new(flush: FlushBehavior) -> Self {
-        Self { out: Vec::new(), flush }
+    pub(crate) fn new(kind: StreamKind, flush: FlushBehavior) -> Self {
+        Self {
+            kind,
+            out: Vec::new(),
+            input: InputBuf::default(),
+            flush,
+        }
     }
 
     /// Enables write access to the inner buffer; returns the inner buffer if it
@@ -143,13 +179,37 @@ impl IoTable {
             FlushBehavior::Line,       // stdout: the driver sets it by tty-ness
             FlushBehavior::Unbuffered, // stderr
         ] {
-            slots.insert(Stream::new(flush));
+            slots.insert(Stream::new(StreamKind::File, flush));
         }
-        Self { _by_name: HashMap::new(), slots }
+        Self { by_name: HashMap::new(), slots }
     }
 
     pub(crate) fn get_mut(&mut self, id: StreamId) -> &mut Stream {
         &mut self.slots[id.0]
+    }
+
+    pub(crate) fn find(&self, name: &[u8], kind: StreamKind) -> Option<StreamId> {
+        let ids = self.by_name.get(name)?;
+        ids.iter().copied().find(|id| self.slots[id.0].kind == kind)
+    }
+
+    pub(crate) fn open(&mut self, name: &[u8], kind: StreamKind) -> StreamId {
+        let stream = Stream::new(kind, FlushBehavior::Unbuffered);
+        let id = StreamId(self.slots.insert(stream));
+        self.by_name.entry(name.into()).or_default().push(id);
+        id
+    }
+
+    pub(crate) fn kind(&self, id: StreamId) -> StreamKind {
+        self.slots[id.0].kind
+    }
+
+    pub(crate) fn remove(&mut self, id: StreamId) {
+        self.by_name.retain(|_, ids| {
+            ids.retain(|other| *other != id);
+            !ids.is_empty()
+        });
+        self.slots.remove(id.0);
     }
 
     pub(crate) fn set_flush(&mut self, id: StreamId, flush: FlushBehavior) {
@@ -197,11 +257,15 @@ impl From<&[u8]> for FilePath {
                 // the `is_positive` check.
                 Self::Fd(unsafe { NonZero::new_unchecked(n) })
             }
-            s => cfg_select! {
-                unix => Self::Path(OsStr::from_bytes(s).into()),
-                _ => Self::Path(String::from_utf8_lossy(s).into_owned().into()),
-            },
+            s => Self::Path(os_string(s).into()),
         }
+    }
+}
+
+fn os_string(bytes: &[u8]) -> OsString {
+    cfg_select! {
+        unix => OsStr::from_bytes(bytes).into(),
+        _ => String::from_utf8_lossy(bytes).into_owned().into(),
     }
 }
 
@@ -251,276 +315,247 @@ impl Interpreter<'_> {
         }
 
         // Leftover input must not leak across files.
-        self.rs_leftover.clear();
+        self.input.clear();
 
         // TODO: an open error isn't fatal when `PROCINFO` marks input as non-fatal.
         res.map_or(Ok(()), Err)
     }
 
     // TODO: on Windows, we must strip `\r` depending on BINMODE.
-    pub fn read_record(&mut self, mut reader: impl BufRead) -> io::Result<bool> {
-        // At EOF, keep NR, FNR and $0 of the last record for END.
-        // Leftover bytes from a prior regexp `RS` still form a record.
-        if self.rs_leftover.is_empty() && reader.fill_buf()?.is_empty() {
-            return Ok(false);
-        }
-
-        // Update vars
-        // TODO: optimize and make more ergonomic
-        self.symbols.nr = &self.symbols.nr + &Value::new_int(1);
-        self.symbols.fnr = &self.symbols.fnr + &Value::new_int(1);
-
-        let rs = self.symbols.rs.clone();
-        let rs_bytes = &*rs.to_bytes();
-
-        if rs_bytes.is_empty() {
-            // Blank-line separated records (`RS = ""`).
-            self.read_record_blank_lines(reader)
-        } else if rs.is_regex() {
-            // `@/./` is a regexp even though it is a single character.
-            self.read_record_regex(&rs.regex_source(self.mode), reader)
-        } else if self.mode == ExecMode::Posix {
-            // POSIX: never a regexp — only the first character (or first byte).
-            if let Some(c) = first_char(rs_bytes) {
-                self.read_record_until_char(c, reader)
-            } else {
-                self.read_record_until_byte(rs_bytes[0], reader)
-            }
-        } else if let Some(c) = exactly_one_char(rs_bytes) {
-            self.read_record_until_char(c, reader)
-        } else {
-            // Multi-character (or non-UTF-8) `RS` is a regexp (gawk extension).
-            self.read_record_regex(&rs.regex_source(self.mode), reader)
-        }
-    }
-
-    pub fn read_record_regex(&mut self, rs: &[u8], mut reader: impl BufRead) -> io::Result<bool> {
-        self.ensure_rs_regex(rs);
-
-        // Grow the leftover buffer until we see a usable non-empty match or EOF.
-        // Empty matches are ignored: `RS = "()"` must not split between chars.
-        // A match that ends at the buffer end may still grow (e.g. `RS = "\n+"`),
-        // so keep reading unless we have reached EOF.
-        let mut at_eof = false;
+    pub fn read_record(&mut self, reader: &mut impl Read) -> io::Result<bool> {
         loop {
-            let range = {
-                let re = self.rs_regex_cache.as_ref().unwrap();
-                re.find_nonempty_match(&self.rs_leftover, self.mode)
-                    .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?
-            };
-            if let Some(range) = range {
-                let touches_end = range.end == self.rs_leftover.len();
-                if !touches_end || at_eof {
-                    let rec = self.record.write_new();
-                    rec.extend_from_slice(&self.rs_leftover[..range.start]);
-                    self.symbols.rt =
-                        Value::new_string(self.rs_leftover[range.start..range.end].into());
-                    self.rs_leftover.drain(..range.end);
+            let scan = self
+                .input
+                .next_record(&self.separator, self.mode)
+                .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
+            match scan {
+                Scan::Record { record, rt } => {
+                    self.record.write_new().extend_from_slice(record);
+                    self.symbols.rt = rt;
+                    // TODO: optimize and make more ergonomic
+                    self.symbols.nr = &self.symbols.nr + &Value::new_int(1);
+                    self.symbols.fnr = &self.symbols.fnr + &Value::new_int(1);
                     return Ok(true);
                 }
-                // Match reaches the end of the buffered input; try to extend it.
-            }
-
-            if at_eof {
-                if self.rs_leftover.is_empty() {
-                    self.symbols.rt = Value::new_str(b"");
+                // At EOF, keep NR, FNR and $0 of the last record for END.
+                Scan::End { skipped } => {
+                    if skipped {
+                        self.symbols.rt = Value::new_str(b"");
+                    }
                     return Ok(false);
                 }
-                let rec = self.record.write_new();
-                rec.append(&mut self.rs_leftover);
-                self.symbols.rt = Value::new_str(b"");
-                return Ok(true);
+                Scan::NeedMore => self.input.fill(reader)?,
             }
-
-            let buf = reader.fill_buf()?;
-            if buf.is_empty() {
-                at_eof = true;
-                continue;
-            }
-            let n = buf.len();
-            self.rs_leftover.extend_from_slice(buf);
-            reader.consume(n);
         }
     }
+}
 
-    /// Caches a regex `Value` for `RS` while the pattern is unchanged.
-    ///
-    /// gawk keeps `typeof(RS)` as `"string"` after regexp splitting, so we do
-    /// not type-taint `symbols.rs`; the automaton lives in this cache instead.
-    fn ensure_rs_regex(&mut self, rs: &[u8]) {
-        let needs_compile = self
-            .rs_regex_cache
-            .as_ref()
-            .is_none_or(|v| v.as_str() != Some(rs));
-        if needs_compile {
-            self.rs_regex_cache = Some(Value::new_regex(rs.into()));
+pub(crate) enum Separator<'a> {
+    Byte(u8, Value<'a>),
+    Str(Box<Finder<'static>>, Value<'a>),
+    BlankLines,
+    Regex(Value<'a>, usize),
+}
+
+impl<'a> Separator<'a> {
+    pub(crate) fn new(rs: &Value<'a>, mode: ExecMode) -> Self {
+        let bytes = &*rs.to_bytes();
+        if bytes.is_empty() {
+            return Self::BlankLines;
         }
-    }
-
-    pub fn read_record_until_char(
-        &mut self,
-        c: char,
-        mut reader: impl BufRead,
-    ) -> io::Result<bool> {
-        let mut bytes = [0; 4];
-        let bytes = c.encode_utf8(&mut bytes).as_bytes();
-        self.read_record_until_delim(bytes, &mut reader)
-    }
-
-    fn read_record_until_byte(&mut self, byte: u8, mut reader: impl BufRead) -> io::Result<bool> {
-        self.read_record_until_delim(&[byte], &mut reader)
-    }
-
-    /// Character / byte `RS`, consuming any `rs_leftover` from a previous regexp
-    /// `RS` before reading the underlying stream.
-    fn read_record_until_delim(
-        &mut self,
-        delim: &[u8],
-        reader: &mut impl BufRead,
-    ) -> io::Result<bool> {
-        // Drain leftover from a prior regexp RS first so mid-file RS changes
-        // do not drop already-buffered input.
-        if let Some(pos) = find_delim(&self.rs_leftover, delim) {
-            let rec = self.record.write_new();
-            rec.extend_from_slice(&self.rs_leftover[..pos]);
-            self.symbols.rt = Value::new_string(delim.into());
-            self.rs_leftover.drain(..pos + delim.len());
-            return Ok(true);
+        // `@/./` is a regexp even though it is a single character.
+        if rs.is_regex() {
+            return Self::regex(rs.clone());
         }
-
-        // It is correct behavior that we terminate the record on EOF too,
-        // even if the text file is malformed (no trailing newline).
-        let (read_ok, found_delim) = {
-            let rec = self.record.write_new();
-            rec.append(&mut self.rs_leftover);
-            match *delim {
-                [byte] => {
-                    // fast path: single search
-                    let read = reader.read_until(byte, rec)?;
-                    let found_delim = rec.pop_if(|&mut last| last == byte).is_some();
-                    (read > 0 || !rec.is_empty() || found_delim, found_delim)
-                }
-                [.., last] => {
-                    // slow path: loop searching multiple bytes or EOF.
-                    let mut found = false;
-                    let mut read_any = false;
-                    while reader.read_until(last, rec)? > 0 {
-                        read_any = true;
-                        if rec.ends_with(delim) {
-                            rec.truncate(rec.len() - delim.len());
-                            found = true;
-                            break;
-                        }
-                    }
-                    (found || read_any || !rec.is_empty(), found)
-                }
-                // This would be a bug in the std. It is often optimized away.
-                _ => unreachable!(),
-            }
-        };
-        self.symbols.rt = if found_delim {
-            Value::new_string(delim.into())
+        let posix = mode == ExecMode::Posix;
+        let char = if posix {
+            first_char(bytes)
         } else {
-            Value::new_str(b"")
+            exactly_one_char(bytes)
         };
-        Ok(read_ok)
+        match char {
+            Some(c) => Self::literal(c.encode_utf8(&mut [0; 4]).as_bytes()),
+            // POSIX: never a regexp — only the first character (or first byte).
+            None if posix => Self::literal(&bytes[..1]),
+            // Multi-character (or non-UTF-8) `RS` is a regexp (gawk extension).
+            // gawk keeps `typeof(RS)` as `"string"` after regexp splitting, so we do
+            // not type-taint `symbols.rs`.
+            None => Self::regex(Value::new_regex(rs.regex_source(mode).as_ref().into())),
+        }
     }
 
-    /// Blank-line record separation for `RS = ""`.
-    ///
-    /// Leading newlines are skipped. A record ends at the first blank line; the
-    /// run of separating newlines becomes `RT`. A final newline at EOF (without
-    /// a following blank line) is stripped from the record and stored in `RT`.
-    ///
-    /// Any `rs_leftover` from a previous regexp `RS` is consumed first.
-    pub fn read_record_blank_lines(&mut self, mut reader: impl BufRead) -> io::Result<bool> {
-        // Merge leftover into a working buffer so mid-file RS changes keep bytes.
-        let mut pending = mem::take(&mut self.rs_leftover);
-        let start = pending
-            .iter()
-            .position(|&b| b != b'\n')
-            .unwrap_or(pending.len());
-        pending.drain(..start);
+    fn regex(regex: Value<'a>) -> Self {
+        let lookahead = match &*regex.to_bytes() {
+            source if source.iter().any(|b| b"*+?{|".contains(b)) => source.len(),
+            _ => 1,
+        };
+        Self::Regex(regex, lookahead)
+    }
 
-        if pending.is_empty() {
-            // Skip leading newlines on the stream (byte `\n`, not a UTF-8 char).
-            loop {
-                let buf = reader.fill_buf()?;
-                if buf.is_empty() {
-                    self.symbols.rt = Value::new_str(b"");
-                    return Ok(false);
+    fn literal(bytes: &[u8]) -> Self {
+        let rt = Value::new_string(bytes.into());
+        match *bytes {
+            [byte] => Self::Byte(byte, rt),
+            _ => Self::Str(Box::new(Finder::new(bytes).into_owned()), rt),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct ReadBuf {
+    bytes: Vec<u8>,
+    len: usize,
+}
+
+impl ReadBuf {
+    pub fn read_from(&mut self, reader: &mut impl Read) -> io::Result<usize> {
+        if self.bytes.len() - self.len < READ_SIZE {
+            self.bytes.resize(self.len + self.len.max(READ_SIZE), 0);
+        }
+        loop {
+            match reader.read(&mut self.bytes[self.len..]) {
+                Ok(n) => {
+                    self.len += n;
+                    return Ok(n);
                 }
-                if let [b'\n', ..] = buf {
-                    reader.consume(1);
-                    continue;
-                }
-                break;
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
             }
         }
+    }
 
-        let (rt, tail) = {
-            let rec = self.record.write_new();
-            rec.append(&mut pending);
+    fn filled(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
 
-            loop {
-                if let Some((content_len, rt_len)) = blank_line_split(rec) {
-                    let rt = rec[content_len..content_len + rt_len].to_vec();
-                    let tail = rec.split_off(content_len + rt_len);
-                    rec.truncate(content_len);
-                    break (rt, tail);
-                }
+    fn consume(&mut self, n: usize) {
+        if n > 0 {
+            self.bytes.copy_within(n..self.len, 0);
+            self.len -= n;
+        }
+    }
+}
 
-                let n = reader.read_until(b'\n', rec)?;
-                if n == 0 || !rec.ends_with(b"\n") {
-                    break (Vec::new(), Vec::new());
-                }
+#[derive(Debug, Default)]
+pub(crate) struct InputBuf {
+    buf: ReadBuf,
+    pos: usize,
+    scanned: usize,
+    blank: usize,
+    skipped: bool,
+    eof: bool,
+}
 
-                let buf = reader.fill_buf()?;
-                if buf.is_empty() {
-                    rec.pop();
-                    break (Vec::from(b"\n".as_slice()), Vec::new());
-                }
-                if let [b'\n', ..] = buf {
-                    rec.pop();
-                    let mut rt = Vec::from(b"\n".as_slice());
-                    while {
-                        let b = reader.fill_buf()?;
-                        matches!(b.first(), Some(&b'\n'))
-                    } {
-                        rt.push(b'\n');
-                        reader.consume(1);
+pub(crate) enum Scan<'b, 'a> {
+    Record { record: &'b [u8], rt: Value<'a> },
+    End { skipped: bool },
+    NeedMore,
+}
+
+impl InputBuf {
+    pub(crate) fn next_record<'a>(
+        &mut self,
+        separator: &Separator<'a>,
+        mode: ExecMode,
+    ) -> Result<Scan<'_, 'a>, RegexError> {
+        if matches!(separator, Separator::BlankLines) {
+            let newlines = count_newlines(&self.buf.filled()[self.pos..]);
+            self.pos += newlines;
+            self.skipped |= newlines > 0;
+        }
+        let tail = &self.buf.filled()[self.pos..];
+        if tail.is_empty() {
+            if !self.eof {
+                return Ok(Scan::NeedMore);
+            }
+            return Ok(Scan::End { skipped: mem::take(&mut self.skipped) });
+        }
+
+        let unseen = &tail[self.scanned..];
+        let found = match separator {
+            Separator::Byte(byte, _) => memchr(*byte, unseen).map(|i| i..i + 1),
+            Separator::Str(finder, _) => finder.find(unseen).map(|i| i..i + finder.needle().len()),
+            Separator::BlankLines if self.blank > 0 => {
+                Some(0..self.blank + count_newlines(&unseen[self.blank..]))
+            }
+            Separator::BlankLines => memchr_iter(b'\n', unseen)
+                .find(|&i| unseen.get(i + 1) == Some(&b'\n'))
+                .map(|i| i..i + count_newlines(&unseen[i..])),
+            // Empty matches are ignored: `RS = "()"` must not split between chars.
+            Separator::Regex(regex, _) => regex.find_nonempty_match(unseen, mode)?,
+        }
+        .map(|found| self.scanned + found.start..self.scanned + found.end);
+
+        // A match that ends at the buffer end may still grow (e.g. `RS = "\n+"`),
+        // so keep reading unless we have reached EOF.
+        let lookahead = match separator {
+            Separator::Byte(..) | Separator::Str(..) => 0,
+            Separator::BlankLines => 1,
+            Separator::Regex(_, lookahead) => *lookahead,
+        };
+        let found = match found {
+            Some(found) if self.eof || found.end + lookahead <= tail.len() => found,
+            _ if !self.eof => {
+                (self.scanned, self.blank) = match separator {
+                    Separator::Byte(..) => (tail.len(), 0),
+                    Separator::Str(finder, _) => {
+                        ((tail.len() + 1).saturating_sub(finder.needle().len()), 0)
                     }
-                    break (rt, Vec::new());
-                }
+                    Separator::BlankLines => {
+                        found.map_or((tail.len() - 1, 0), |found| (found.start, found.len()))
+                    }
+                    Separator::Regex(..) => (0, 0),
+                };
+                return Ok(Scan::NeedMore);
             }
+            _ if matches!(separator, Separator::BlankLines) && tail.ends_with(b"\n") => {
+                tail.len() - 1..tail.len()
+            }
+            // It is correct behavior that we terminate the record on EOF too,
+            // even if the text file is malformed (no trailing newline).
+            _ => tail.len()..tail.len(),
         };
 
-        self.rs_leftover = tail;
-        self.symbols.rt = Value::new_string(rt.as_slice().into());
-        Ok(true)
+        let rt = match separator {
+            _ if found.is_empty() => Value::new_str(b""),
+            Separator::Byte(_, rt) | Separator::Str(_, rt) => rt.clone(),
+            _ => Value::new_string(tail[found.clone()].into()),
+        };
+        self.pos += found.end;
+        self.scanned = 0;
+        self.blank = 0;
+        self.skipped = false;
+        Ok(Scan::Record { record: &tail[..found.start], rt })
+    }
+
+    pub(crate) fn fill(&mut self, reader: &mut impl Read) -> io::Result<()> {
+        self.buf.consume(self.pos);
+        self.pos = 0;
+        self.eof = self.buf.read_from(reader)? == 0;
+        Ok(())
+    }
+
+    pub(crate) fn take(&mut self) -> ReadBuf {
+        self.buf.consume(self.pos);
+        self.pos = 0;
+        mem::take(&mut self.buf)
+    }
+
+    pub(crate) fn refill(&mut self, buf: ReadBuf, n: usize) {
+        self.buf = buf;
+        self.eof = n == 0;
+    }
+
+    pub(crate) const fn clear(&mut self) {
+        self.buf.len = 0;
+        self.pos = 0;
+        self.scanned = 0;
+        self.blank = 0;
+        self.skipped = false;
+        self.eof = false;
     }
 }
 
-/// Finds a blank-line boundary in `buf`.
-///
-/// Returns `(content_len, rt_len)` where `buf[..content_len]` is the record and
-/// `buf[content_len..content_len + rt_len]` is the run of separator newlines.
-/// Boundaries are newline *bytes* (`0x0A`), matching awk's byte-oriented records.
-fn blank_line_split(buf: &[u8]) -> Option<(usize, usize)> {
-    for (i, &b) in buf.iter().enumerate() {
-        if b != b'\n' || buf.get(i + 1) != Some(&b'\n') {
-            continue;
-        }
-        let rt_len = buf[i..].iter().take_while(|&&c| c == b'\n').count();
-        return Some((i, rt_len));
-    }
-    None
-}
-
-/// Byte offset of the first occurrence of `delim` in `haystack`.
-fn find_delim(haystack: &[u8], delim: &[u8]) -> Option<usize> {
-    if delim.is_empty() {
-        return None;
-    }
-    memmem::find(haystack, delim)
+fn count_newlines(buf: &[u8]) -> usize {
+    buf.iter().take_while(|&&b| b == b'\n').count()
 }
