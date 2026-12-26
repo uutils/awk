@@ -13,17 +13,20 @@
 //! Behavior follows the [gawk built-in function](https://www.gnu.org/software/gawk/manual/html_node/Built_002din.html)
 //! documentation. Non-trivial builtins are stubbed with `todo!` until implemented.
 
+use std::{mem::take, num::NonZeroUsize};
+
 use minrx::{MatchError, RegexError};
-use parser::{AriadneSpan, BuiltinFunction};
+use parser::{AriadneSpan, BuiltinFunction, PlacingFunction};
 use rc_vec::RcVec as Vec;
 
 #[cfg(test)]
 use crate::vm::Interpreter;
 use crate::{
-    InterpreterError,
+    ExecMode, InterpreterError,
     vm::{
         Record, VmState,
-        types::{Value, str_to_num},
+        subst::{self, Escapes, Replacement, Which},
+        types::{Value, VecAdaptor, str_to_num},
     },
 };
 
@@ -104,6 +107,8 @@ pub(crate) fn call_builtin<'a>(
         BuiltinFunction::Index => index(args),
         BuiltinFunction::Substr => substr(args),
         BuiltinFunction::Match => builtin_match(vm, args),
+        BuiltinFunction::Sub => builtin_sub(vm, PlacingFunction::Sub.into(), args),
+        BuiltinFunction::Gsub => builtin_sub(vm, PlacingFunction::Gsub.into(), args),
         BuiltinFunction::Toupper => Ok(map_string(require_args(args, 1, 1)?, |b| {
             b.to_ascii_uppercase()
         })),
@@ -127,8 +132,6 @@ pub(crate) fn call_builtin<'a>(
         }
         // Placeholders — call glue and dispatch exist; bodies come later.
         BuiltinFunction::Split
-        | BuiltinFunction::Sub
-        | BuiltinFunction::Gsub
         | BuiltinFunction::Sprintf
         | BuiltinFunction::Gensub
         | BuiltinFunction::Patsplit
@@ -175,6 +178,78 @@ fn builtin_match<'a>(vm: &mut VmState<'a>, args: &[Value<'a>]) -> Result<Value<'
     vm.symbols.rstart = Value::new_num(start);
     vm.symbols.rlength = Value::new_num(length);
     Ok(Value::new_num(start))
+}
+
+fn builtin_sub<'a>(
+    vm: &mut VmState<'a>,
+    which: Which,
+    args: &[Value<'a>],
+) -> Result<Value<'a>, BuiltinError> {
+    if let Some(target) = args.get(2) {
+        let count = substitute_value(vm, which, &args[..2], target)?.map_or(0, |(n, _)| n.get());
+        return Ok(Value::new_num(count as f64));
+    }
+
+    let mut out = take(&mut vm.subst_buf);
+    out.clear();
+    let count = sub_into(vm, which, args, None, &mut out)?;
+    if count > 0 {
+        vm.record.swap_raw(&mut out);
+    }
+    vm.subst_buf = out;
+    Ok(Value::new_num(count as f64))
+}
+
+/// Gives the number of matches and the new value, or `None` if nothing matches.
+pub(crate) fn substitute_value<'a>(
+    vm: &mut VmState<'a>,
+    which: Which,
+    args: &[Value<'a>],
+    target: &Value<'a>,
+) -> Result<Option<(NonZeroUsize, Value<'a>)>, BuiltinError> {
+    if target.is_array() {
+        return Err(BuiltinError::ArrayAsScalar);
+    }
+
+    let mut out = Vec::new();
+    let count = sub_into(vm, which, args, Some(&target.to_bytes()), &mut out)?;
+    let Some(count) = NonZeroUsize::new(count) else {
+        return Ok(None);
+    };
+    if !target.is_regex() {
+        return Ok(Some((count, Value::new_string(out))));
+    }
+    let new = Value::new_regex(out);
+    // An invalid regex is an error even if it is never used.
+    vm.regexes
+        .resolve(&new, vm.settings.mode)
+        .automaton(vm.settings)?;
+    Ok(Some((count, new)))
+}
+
+/// Leaves `out` empty if nothing matches.
+fn sub_into<'a>(
+    vm: &mut VmState<'a>,
+    which: Which,
+    args: &[Value<'a>],
+    subject: Option<&[u8]>,
+    out: &mut impl VecAdaptor<u8>,
+) -> Result<usize, BuiltinError> {
+    if args.iter().any(Value::is_array) {
+        return Err(BuiltinError::ArrayAsScalar);
+    }
+    let escapes = if let ExecMode::Posix = vm.settings.mode {
+        Escapes::Posix
+    } else {
+        Escapes::Sub
+    };
+    let replacement = args[1].to_bytes();
+    let replacement = Replacement::parse(&replacement, escapes);
+
+    let pattern = vm.regexes.resolve(&args[0], vm.settings.mode);
+    let regex = pattern.automaton(vm.settings)?;
+    let subject = subject.unwrap_or_else(|| vm.record.raw());
+    Ok(subst::substitute(regex, &replacement, which, subject, out)?)
 }
 
 const fn require_args<'a, 'b>(

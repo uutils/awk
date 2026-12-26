@@ -867,6 +867,21 @@ fn test_parser_builtin_argument_counts() {
 }
 
 #[test]
+fn test_parser_unchangeable_target_span() {
+    for fun in ["sub", "gsub"] {
+        for target in ["x y", "i + 1", "length(x)", "-x"] {
+            let source = format!("{{ {fun}(/a/, \"b\", {target}) }}");
+            let arena = Bump::new();
+            let Err(ParsingError::UnchangeableTarget(_, _, Some(span))) = parse(&source, &arena)
+            else {
+                panic!("{source}");
+            };
+            assert_eq!(spanned_snippet(&source, span.into()), target);
+        }
+    }
+}
+
+#[test]
 fn test_parser_function_calls() {
     let source = r#"
         { foo(1, 2) }

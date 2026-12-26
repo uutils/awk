@@ -356,7 +356,7 @@ pub enum BuiltinFunction {
 /// and may be written back to. This means the VM must defer operand fetch for
 /// this last argument and execute different code, so they are specialized.
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, Display)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
 #[display(rename_all = "lowercase")]
 pub enum PlacingFunction {
     Sub = BuiltinFunction::Sub as u8,

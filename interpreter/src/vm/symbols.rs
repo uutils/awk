@@ -5,7 +5,11 @@
 
 //! TODO: `SYMTAB`, `FUNCTAB`, `PROCINFO` magic, auto-set variables.
 
-use std::{iter::once, mem::take, rc::Rc};
+use std::{
+    iter::once,
+    mem::{swap, take},
+    rc::Rc,
+};
 
 use ahash::RandomState;
 use bumpalo::Bump;
@@ -570,6 +574,20 @@ impl Record {
         })
     }
 
+    /// Like [`Self::get_val`], but creates the field if it is missing.
+    pub fn touch_field<'a>(
+        &mut self,
+        n: usize,
+        settings: VmSettings,
+    ) -> Result<Value<'a>, RegexError> {
+        let end = self.raw.len();
+        let fields = self.split_fields_raw(settings)?;
+        if n >= fields.len() {
+            fields.resize(n + 1, Span::from(end..end));
+        }
+        self.get_val(n, settings)
+    }
+
     /// Overwrites the `n`th field with `val`, and reconstructs the record with
     /// `OFS` as the field separator. Also updates the inner field spans; this
     /// is load-bearing since field-splitting isn't necessarily idempotent.
@@ -593,6 +611,11 @@ impl Record {
         self.fields.clear();
         self.raw.clear();
         val.write_string(&mut self.raw);
+    }
+
+    pub fn swap_raw(&mut self, buf: &mut Vec<u8>) {
+        self.clear();
+        swap(&mut self.raw, buf);
     }
 
     /// Writes to a field and reconstructs the record. Check the doc comment of

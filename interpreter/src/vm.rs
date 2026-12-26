@@ -14,6 +14,7 @@
 pub mod io;
 mod printf;
 mod regex;
+pub(crate) mod subst;
 mod symbols;
 #[cfg(test)]
 mod tests;
@@ -36,7 +37,7 @@ use thunderdome::Arena as Thunderdome;
 
 use crate::{
     AssignError, InterpreterError,
-    builtins::call_builtin,
+    builtins::{call_builtin, substitute_value},
     io::IoTable,
     ir::{
         Arg, ArgTy, BuiltInVar, Instruction, IxWidth, Label, PlaceTy, Reg, RegWidth, UserNonLocal,
@@ -108,6 +109,8 @@ pub(crate) struct VmState<'a> {
     pub(crate) symbols: SymbolTable<'a>,
     pub(crate) record: Record,
     pub(crate) regexes: RegexCache,
+    /// Spare buffer for a new `$0`.
+    pub(crate) subst_buf: StdVec<u8>,
     /// Regex for the current `RS`, if it was needed; reset when `RS` is assigned.
     rs_regex: Option<Rc<AwkRegex>>,
     consts: Consts<'a>,
@@ -305,6 +308,7 @@ impl<'a> Interpreter<'a> {
                 symbols: code.symbols,
                 record: Record::new(),
                 regexes: RegexCache::default(),
+                subst_buf: StdVec::new(),
                 rs_regex: None,
                 consts: code.consts,
                 io: IoTable::new(),
@@ -559,17 +563,10 @@ impl<'a> Interpreter<'a> {
         {
             match instr {
                 Instruction::LoadF { dest, arg, ty } => {
-                    let place = ctx.get_val(arg, ty, metadata, Value::to_int)?;
-                    let place = usize::try_from(place).map_err(|_| {
-                        InterpreterError::NegativeField(ctx.get_span(metadata), place)
-                    })?;
-                    let val = match ctx.vm.record.get_val(place, ctx.vm.settings) {
-                        Ok(val) => val,
-                        Err(e) => {
-                            return Err(InterpreterError::Regex(ctx.get_span_opt(metadata), e));
-                        }
-                    };
-                    ctx.write_reg(dest, val);
+                    ctx.load_field(dest, arg, ty, metadata, Record::get_val)?;
+                }
+                Instruction::TouchF { dest, arg, ty } => {
+                    ctx.load_field(dest, arg, ty, metadata, Record::touch_field)?;
                 }
                 Instruction::Negation { dest, arg, ty } => {
                     let val = ctx.get_val(arg, ty, metadata, Value::to_bool)?;
@@ -804,6 +801,22 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                 }
+                Instruction::PlacingCall { dest, start, end, place, ty, fun } => {
+                    let target = ctx.get_val(place, *ty, metadata, Value::clone)?;
+                    let args = ctx.ctx.registers.get_range(start..end, ctx.ctx.reg_offset);
+                    let new = match substitute_value(ctx.vm, fun.into(), args, &target) {
+                        Ok(new) => new,
+                        Err(err) => {
+                            return Err(err.into_interpreter_error(ctx.get_span(metadata)));
+                        }
+                    };
+                    let mut count = 0;
+                    if let Some((matches, new)) = new {
+                        count = matches.get();
+                        Place::new(place, ty).write(&mut ctx, new, metadata)?;
+                    }
+                    ctx.write_reg(dest, count as f64);
+                }
                 Instruction::OutputCall { start, end, cmd, redir } => {
                     if let Some(req) = ctx.print_req(start, end, cmd, redir, metadata)? {
                         let IoRequest::Write { id, .. } = req else {
@@ -962,7 +975,6 @@ impl<'a> Interpreter<'a> {
                 Instruction::GetlineFile { .. } => todo!(),
                 Instruction::GetlinePipe { .. } => todo!(),
                 Instruction::GetlineCoproc { .. } => todo!(),
-                Instruction::PlacingCall { .. } => todo!(),
             }
             ctx.ctx.program_counter += 1;
         }
@@ -984,6 +996,25 @@ impl<'a> Ctx<'_, 'a> {
             Ok(x) => Ok(f(x)),
             Err(e) => Err(self.read_error(e, metadata)),
         }
+    }
+
+    /// Writes to `dest` what `load` gives for the field that `arg` numbers.
+    #[inline(always)]
+    fn load_field(
+        &mut self,
+        dest: Reg,
+        arg: Arg,
+        ty: ArgTy,
+        metadata: &[Option<MetaId>],
+        load: impl FnOnce(&mut Record, usize, VmSettings) -> std::result::Result<Value<'a>, RegexError>,
+    ) -> Result<()> {
+        let field = self.get_val(arg, ty, metadata, Value::to_int)?;
+        let field = usize::try_from(field)
+            .map_err(|_| InterpreterError::NegativeField(self.get_span(metadata), field))?;
+        let val = load(&mut self.vm.record, field, self.vm.settings)
+            .map_err(|e| InterpreterError::Regex(self.get_span_opt(metadata), e))?;
+        self.write_reg(dest, val);
+        Ok(())
     }
 
     fn match_regex(
