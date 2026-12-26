@@ -2993,3 +2993,50 @@ fn deleting_from_a_missing_subarray_does_not_create_it() {
         ucmd().arg(program).succeeds().stdout_only(expected);
     }
 }
+
+fn fails_on_array_as_scalar(program: &str, stdout: &str) {
+    ucmd()
+        .arg(program)
+        .fails_with_code(2)
+        .stdout_is(stdout)
+        .stderr_contains("Attempted to use an array as a scalar value!");
+}
+
+#[test]
+fn a_subarray_as_a_condition_is_fatal() {
+    for statement in [
+        "if (a[1]) print 1",
+        "if ((a[1])) print 1",
+        "while (a[1]) break",
+        "for (; a[1];) break",
+        "x = a[1] ? 1 : 2",
+        "x = a[1] && 1",
+        "x = a[1] || 1",
+        "x = 0 || a[1]",
+        "x = !a[1]",
+        "if (a[1] && g()) print 1",
+    ] {
+        fails_on_array_as_scalar(
+            &format!(
+                r#"function g() {{ print "g" }} BEGIN {{ a[1][1]; print "b"; {statement}; print "e" }}"#
+            ),
+            "b\n",
+        );
+    }
+    fails_on_array_as_scalar(r#"BEGIN { a[1][1]; do print "b"; while (a[1]) }"#, "b\n");
+    fails_on_array_as_scalar("BEGIN { a[1][2][3]; if (a[1][2]) print 1 }", "");
+}
+
+#[test]
+fn an_element_as_a_condition_keeps_its_truth_value() {
+    ucmd()
+        .arg(
+            r#"BEGIN {
+                a[1][1] = 1; a[1][2] = 0; a[1][3] = "0"; a[1][4] = ""
+                for (i = 1; i <= 5; i++) printf "%s", a[1][i] ? "t" : "f"
+                print length(a[1])
+            }"#,
+        )
+        .succeeds()
+        .stdout_only("tftff5\n");
+}
