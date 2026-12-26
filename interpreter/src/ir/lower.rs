@@ -405,10 +405,7 @@ impl<'a> CodeGen<'a> {
                 this.regs.free_many(range);
             }
             SimpleStatement::DeleteElement(place, metadata) => {
-                let this = &mut *self.with_metadata(*metadata);
-                this.load_array_place(place, |this, arg, ty, (start, end)| {
-                    this.emit(Instruction::DeleteP { arg, ty, start, end });
-                });
+                self.with_metadata(*metadata).lower_delete_element(place);
             }
             SimpleStatement::Delete(var, metadata) => {
                 let this = &mut *self.with_metadata(*metadata);
@@ -416,6 +413,45 @@ impl<'a> CodeGen<'a> {
                 this.emit(Instruction::DeleteA { arg, ty });
             }
         }
+    }
+
+    fn lower_delete_element(&mut self, ArrayPlace(var, indices): &ArrayPlace) {
+        let (arg, ty) = TypedPlace::new_var(self, var).into_place();
+        let ranges: SmallVec<[_; 2]> = indices
+            .iter()
+            .map(|index| self.gen_reg_range(RtType::Scalar, index))
+            .collect();
+        {
+            let (mut this, [cond, tmp]) = self.alloc_regs();
+            this.emit_delete(arg, ty, cond, tmp, &ranges);
+        }
+        for range in ranges.into_iter().rev() {
+            self.regs.free_many(range);
+        }
+    }
+
+    fn emit_delete(
+        &mut self,
+        arg: Arg,
+        ty: PlaceTy,
+        cond: Reg,
+        tmp: Reg,
+        ranges: &[LinearRegRange],
+    ) {
+        let Some((range, rest)) = ranges.split_first() else {
+            return;
+        };
+        let (start, end) = range.as_range();
+        if rest.is_empty() {
+            self.emit(Instruction::DeleteP { arg, ty, start, end });
+            return;
+        }
+        self.emit(Instruction::InA { dest: cond, arg, start, end, ty });
+        self.emit_branch_reg(cond, |this| {
+            this.emit(Instruction::IndexA { dest: tmp, arg, start, end, ty });
+            let (arg, ty) = TypedPlace::new_reg(tmp).into_place();
+            this.emit_delete(arg, ty, cond, tmp, rest);
+        });
     }
 
     fn lower_switch(
@@ -1095,11 +1131,14 @@ impl<'a> CodeGen<'a> {
         typeck: impl CallConv,
         args: &[Expr],
     ) -> (impl DerefMut<Target = Self>, (Reg, Reg)) {
-        let range = self
-            .alloc_reg_range_patched::<false, _>(typeck, args, |_| {})
-            .0;
+        let range = self.gen_reg_range(typeck, args);
         let rg = range.as_range();
         (Scope::new(self, move |this| this.regs.free_many(range)), rg)
+    }
+
+    fn gen_reg_range(&mut self, typeck: impl CallConv, args: &[Expr]) -> LinearRegRange {
+        self.alloc_reg_range_patched::<false, _>(typeck, args, |_| {})
+            .0
     }
 
     fn gen_call_convention(&mut self, typeck: impl CallConv, args: &[Expr]) -> LinearRegRange {
