@@ -740,7 +740,9 @@ impl<'a> Interpreter<'a> {
                     let val = ctx.get_val(rhs, tyr, metadata, Value::clone)?;
                     let place = Place::new(lhs, tyl);
 
-                    ctx.get_array(place, metadata, |arr| arr.array_insert(key, val.clone()))?;
+                    if ctx.get_array(place, metadata, |arr| arr.array_insert(key, val.clone()))? {
+                        return Err(ctx.scalar_use_error(metadata));
+                    }
                     ctx.write_reg(dest, val);
                 }
                 Instruction::DeleteA { arg, ty } => {
