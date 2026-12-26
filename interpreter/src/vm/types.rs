@@ -365,6 +365,13 @@ impl<'a> Value<'a> {
         }
     }
 
+    pub fn contains_array(&self, other: &Self) -> bool {
+        let (AwkValue::Array(array), AwkValue::Array(inner)) = (&self.0, &other.0) else {
+            return false;
+        };
+        Rc::ptr_eq(array, inner) || array.borrow().values().any(|val| val.contains_array(other))
+    }
+
     pub fn array_insert(&mut self, key: Vec<u8>, val: Self) -> Option<()> {
         self.0.array_insert(key, val.0)
     }

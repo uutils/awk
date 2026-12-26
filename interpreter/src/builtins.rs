@@ -40,6 +40,7 @@ pub(crate) enum BuiltinError {
     NegativeOperand(f64),
     ArrayAsScalar,
     ScalarAsArray,
+    OverlappingArrays,
     Regex(RegexError),
 }
 
@@ -60,6 +61,7 @@ impl BuiltinError {
             }
             Self::ArrayAsScalar => InterpreterError::ScalarUseOfArrary(span),
             Self::ScalarAsArray => InterpreterError::ArrayUseOfScalar(span),
+            Self::OverlappingArrays => InterpreterError::OverlappingArrays(span),
             Self::Regex(err) => InterpreterError::Regex(span, err),
         }
     }
@@ -116,10 +118,9 @@ impl<'a> Interpreter<'a> {
                 let v = &require_args(args, 1, 1)?[0];
                 Ok(Value::new_int(v.is_array() as i32))
             }
-            BuiltinFunction::Split if args.len() <= 3 => self.split(args),
+            BuiltinFunction::Split => self.split(args),
             // Placeholders — call glue and dispatch exist; bodies come later.
-            BuiltinFunction::Split
-            | BuiltinFunction::Sub
+            BuiltinFunction::Sub
             | BuiltinFunction::Gsub
             | BuiltinFunction::Match
             | BuiltinFunction::Sprintf
