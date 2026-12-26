@@ -5,7 +5,7 @@
 
 use std::{
     borrow::Cow,
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     cmp::Ordering,
     fmt::Display,
     hash::{Hash, Hasher},
@@ -17,12 +17,15 @@ use std::{
 use ahash::RandomState;
 use derive_more::{Debug, Deref, DerefMut, Display, From};
 use hashbrown::HashMap;
-use minrx::{Regex, RegexError};
+use minrx::{Match, Regex, RegexError};
 use parser::{BlobId, StaticInterner};
 use rc_vec::{RcVec, unique_rc::UniqRc};
 use smallvec::SmallVec;
 
-use crate::{ExecMode, vm::regex};
+use crate::{
+    ExecMode,
+    vm::{regex, subst::Groups},
+};
 
 #[inline(always)]
 const fn likely(b: bool) -> bool {
@@ -152,7 +155,9 @@ struct AwkStrNum {
 #[derive(Debug)]
 struct AwkRegex {
     #[debug(skip)]
-    automaton: RefCell<Option<Regex>>,
+    automata: [OnceCell<Regex>; 2],
+    #[debug(skip)]
+    after_byte: [OnceCell<Regex>; 2],
     src: Rc<AwkStr>,
 }
 
@@ -205,7 +210,8 @@ impl<'a> Value<'a> {
 
     pub fn new_regex(vec: RcVec<u8>) -> Self {
         Self(AwkValue::Regex(Rc::new(AwkRegex {
-            automaton: RefCell::new(None),
+            automata: Default::default(),
+            after_byte: Default::default(),
             src: AwkStr::new_rc(RcVec::into_uniq_slice(vec)).into(),
         })))
     }
@@ -312,8 +318,78 @@ impl<'a> Value<'a> {
         }
     }
 
-    pub fn matches_regex(&self, pattern: &Self, mode: ExecMode) -> Result<bool, RegexError> {
-        self.0.matches_regex(&pattern.0, mode)
+    pub fn matches_regex(
+        &self,
+        pattern: &Self,
+        mode: ExecMode,
+        icase: bool,
+    ) -> Result<bool, RegexError> {
+        self.0.matches_regex(&pattern.0, mode, icase)
+    }
+
+    pub fn regex(&self, mode: ExecMode, icase: bool) -> Result<Option<&Regex>, RegexError> {
+        match &self.0 {
+            AwkValue::Regex(pattern) => pattern.automaton(mode, icase).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn literal_regex(&self, icase: bool) -> Option<&[u8]> {
+        let AwkValue::Regex(pattern) = &self.0 else {
+            return None;
+        };
+        let is_literal = |b: &u8| b.is_ascii() && !br"\^$.[]|()*+?{}".contains(b);
+        (!icase && !pattern.is_empty() && pattern.iter().all(is_literal)).then_some(pattern)
+    }
+
+    pub fn first_groups<'s>(
+        &self,
+        subject: &'s [u8],
+        mode: ExecMode,
+        icase: bool,
+    ) -> Result<Option<(Match, Groups<'s>)>, RegexError> {
+        let Some(regex) = self.regex(mode, icase)? else {
+            return Ok(None);
+        };
+        let captures = regex.captures(subject)?.unwrap_or_default();
+        let first = captures.first().copied().flatten();
+        Ok(first.map(|found| (found, groups_from(subject, &captures))))
+    }
+
+    pub fn later_groups<'s>(
+        &self,
+        subject: &'s [u8],
+        found: Match,
+        mode: ExecMode,
+        icase: bool,
+    ) -> Result<Groups<'s>, RegexError> {
+        let AwkValue::Regex(pattern) = &self.0 else {
+            return Ok(Groups::default());
+        };
+        let subject = &subject[found.start - 1..];
+        let captures = pattern.after_byte(mode, icase)?.captures(subject)?;
+        let captures = captures
+            .as_deref()
+            .and_then(|c| c.get(1..))
+            .unwrap_or_default();
+        debug_assert_eq!(
+            captures
+                .first()
+                .copied()
+                .flatten()
+                .map(|m| (m.start, m.end)),
+            Some((1, 1 + found.end - found.start))
+        );
+        Ok(groups_from(subject, captures))
+    }
+
+    pub fn into_text(self) -> Self {
+        match self.0 {
+            AwkValue::Float(_) | AwkValue::Int(_) | AwkValue::Bool(_) | AwkValue::Regex(_) => {
+                Self::new_string(self.to_bytes().as_ref().into())
+            }
+            _ => self,
+        }
     }
 
     /// Find the first non-empty match of this regex `Value` in `haystack`.
@@ -325,14 +401,9 @@ impl<'a> Value<'a> {
         haystack: &[u8],
         mode: ExecMode,
     ) -> Result<Option<std::ops::Range<usize>>, RegexError> {
-        let AwkValue::Regex(pattern) = &self.0 else {
+        let Some(re) = self.regex(mode, false)? else {
             return Ok(None);
         };
-        let mut slot = pattern.automaton.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(regex::automaton(pattern, mode, false)?);
-        }
-        let re = slot.as_ref().expect("regex automaton just ensured");
         for m in re.find_iter(haystack) {
             let m = m?;
             let range: std::ops::Range<usize> = m.range().into();
@@ -462,19 +533,18 @@ impl<'a> AwkValue<'a> {
         }
     }
 
-    fn matches_regex(&self, pattern: &Self, mode: ExecMode) -> Result<bool, RegexError> {
+    fn matches_regex(
+        &self,
+        pattern: &Self,
+        mode: ExecMode,
+        icase: bool,
+    ) -> Result<bool, RegexError> {
         let mut subject = Vec::with_capacity(self.string_size_hint());
         self.write_string(&mut subject);
         let Self::Regex(pattern) = pattern else {
-            todo!("Conversion via lexer!")
+            unreachable!("the caller compiles dynamic patterns")
         };
-        // TODO: icase wiring
-        let mut r = pattern.automaton.borrow_mut();
-        let r = match &mut *r {
-            Some(r) => r,
-            None => r.insert(regex::automaton(pattern, mode, false)?),
-        };
-        Ok(r.is_match(&subject)?)
+        Ok(pattern.automaton(mode, icase)?.is_match(&subject)?)
     }
 
     fn as_array(&mut self) -> Option<Rc<RefCell<ArrayMap<'a>>>> {
@@ -842,6 +912,36 @@ impl Deref for AwkStr {
     }
 }
 
+fn groups_from<'s>(subject: &'s [u8], captures: &[Option<Match>]) -> Groups<'s> {
+    let mut groups = Groups::default();
+    for (group, capture) in groups.iter_mut().zip(captures) {
+        if let Some(m) = capture {
+            *group = &subject[m.start..m.end];
+        }
+    }
+    groups
+}
+
+impl AwkRegex {
+    fn automaton(&self, mode: ExecMode, icase: bool) -> Result<&Regex, RegexError> {
+        let slot = &self.automata[usize::from(icase)];
+        if let Some(re) = slot.get() {
+            return Ok(re);
+        }
+        let re = regex::automaton(self, mode, icase)?;
+        Ok(slot.get_or_init(|| re))
+    }
+
+    fn after_byte(&self, mode: ExecMode, icase: bool) -> Result<&Regex, RegexError> {
+        let slot = &self.after_byte[usize::from(icase)];
+        if let Some(re) = slot.get() {
+            return Ok(re);
+        }
+        let re = regex::automaton(&[b"^.(", &**self, b")"].concat(), mode, icase)?;
+        Ok(slot.get_or_init(|| re))
+    }
+}
+
 impl Deref for AwkRegex {
     type Target = [u8];
 
@@ -877,6 +977,7 @@ impl From<RcVec<u8>> for Value<'_> {
 pub trait VecAdaptor<T> {
     fn push(&mut self, e: T);
     fn extend_from_slice(&mut self, slice: &[T]);
+    fn reserve(&mut self, additional: usize);
 }
 
 impl VecAdaptor<u8> for Vec<u8> {
@@ -889,6 +990,11 @@ impl VecAdaptor<u8> for Vec<u8> {
     fn extend_from_slice(&mut self, slice: &[u8]) {
         self.extend_from_slice(slice);
     }
+
+    #[inline(always)]
+    fn reserve(&mut self, additional: usize) {
+        self.reserve(additional);
+    }
 }
 
 impl VecAdaptor<u8> for RcVec<u8> {
@@ -899,6 +1005,11 @@ impl VecAdaptor<u8> for RcVec<u8> {
     #[inline(always)]
     fn extend_from_slice(&mut self, slice: &[u8]) {
         self.extend_from_slice(slice);
+    }
+
+    #[inline(always)]
+    fn reserve(&mut self, additional: usize) {
+        self.reserve(additional);
     }
 }
 
@@ -912,6 +1023,11 @@ impl<const N: usize> VecAdaptor<u8> for SmallVec<[u8; N]> {
     fn extend_from_slice(&mut self, slice: &[u8]) {
         self.extend_from_slice(slice);
     }
+
+    #[inline(always)]
+    fn reserve(&mut self, additional: usize) {
+        self.reserve(additional);
+    }
 }
 
 #[cfg(test)]
@@ -922,5 +1038,44 @@ mod tests {
     #[test]
     fn str_value_reads_the_leading_number() {
         assert_eq!(Value::new_str(b" 3x").to_num(), 3.);
+    }
+
+    #[test]
+    fn literal_regexes_match_only_their_text() {
+        let every_byte: Vec<u8> = (0..=u8::MAX).collect();
+        let mut literals = 0;
+        for byte in 0..=u8::MAX {
+            for pattern in [vec![byte], vec![b'x', byte, b'1']] {
+                let haystack = [&every_byte[..], &pattern[..]].concat();
+                let regex = Value::new_regex(pattern.as_slice().into());
+                let Some(text) = regex.literal_regex(false) else {
+                    continue;
+                };
+                literals += 1;
+                assert_eq!(text, pattern);
+                for mode in [ExecMode::Gnu, ExecMode::Posix] {
+                    let found: Vec<_> = regex
+                        .regex(mode, false)
+                        .unwrap()
+                        .unwrap()
+                        .find_iter(&haystack)
+                        .map(|m| m.unwrap().start)
+                        .collect();
+                    let expected: Vec<_> = memchr::memmem::find_iter(&haystack, text).collect();
+                    assert_eq!(found, expected, "{pattern:?}");
+                }
+            }
+        }
+        assert_eq!(literals, 2 * (128 - r"\^$.[]|()*+?{}".len()));
+        assert!(
+            Value::new_regex(b"a".as_slice().into())
+                .literal_regex(true)
+                .is_none()
+        );
+        assert!(
+            Value::new_regex(b"".as_slice().into())
+                .literal_regex(false)
+                .is_none()
+        );
     }
 }

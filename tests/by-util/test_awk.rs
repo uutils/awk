@@ -2953,3 +2953,471 @@ fn printf_digits_after_a_star_in_posix_mode() {
             .stdout_only("   42|00042|%.*5d|");
     }
 }
+
+#[test]
+fn string_pattern_is_a_dynamic_regex() {
+    for (program, input, expected) in [
+        (r#"$0 ~ "a""#, "abc\n", "abc\n"),
+        (r#"{ if ($0 ~ "b+") print "y" }"#, "abc\n", "y\n"),
+        (r#"$0 ~ "a\\+b""#, "a+b\n", "a+b\n"),
+        (r#"$0 ~ "\\.""#, "a.b\naxb\n", "a.b\n"),
+        (r#"$0 ~ "a\\tb""#, "a\tb\natb\n", "a\tb\n"),
+        (r#"$0 !~ "z""#, "abc\n", "abc\n"),
+        (r#"$0 !~ "b""#, "abc\n", ""),
+        (r#"{ x = "^a"; if ($0 ~ x) print "m" }"#, "abc\n", "m\n"),
+        (
+            r#"$0 ~ "[0-9]$" { print "n:" $0 }"#,
+            "a1\nb2\nc\n",
+            "n:a1\nn:b2\n",
+        ),
+        (r"{ print ($0 ~ 1), ($0 !~ 1) }", "a1\n", "1 0\n"),
+    ] {
+        ucmd()
+            .arg(program)
+            .pipe_in(input)
+            .succeeds()
+            .stdout_is(expected);
+    }
+}
+
+#[test]
+fn dynamic_regex_cache_keeps_results_past_its_limit() {
+    ucmd()
+        .arg(r#"BEGIN { for (i = 0; i < 600; i++) if (("x" i) ~ ("^x" i "$")) n++; print n }"#)
+        .succeeds()
+        .stdout_is("600\n");
+    ucmd()
+        .arg(r#"BEGIN { for (i = 0; i < 1000; i++) if ("a" ~ "a") n++; print n }"#)
+        .succeeds()
+        .stdout_is("1000\n");
+}
+
+#[test]
+fn invalid_dynamic_regex_fails() {
+    ucmd()
+        .arg(r#"BEGIN { print ("a" ~ "(") }"#)
+        .fails_with_code(2);
+}
+
+fn check_begin(options: &[&str], cases: &[(&str, &str)]) {
+    for (body, expected) in cases {
+        ucmd()
+            .args(options)
+            .arg(format!("BEGIN {{ {body} }}"))
+            .succeeds()
+            .stdout_only(format!("{expected}\n"));
+    }
+}
+
+#[test]
+fn ignorecase_applies_to_regex_matching() {
+    check_begin(
+        &[],
+        &[
+            (
+                r#"IGNORECASE = 1; print "ABC" ~ /b/, "ABC" ~ "b", "ABC" !~ /b/"#,
+                "1 1 0",
+            ),
+            (
+                r#"for (i = 0; i < 4; i++) { IGNORECASE = i % 2; printf "%d", "A" ~ /a/ } print """#,
+                "0101",
+            ),
+            (
+                r#"IGNORECASE = "0"; print "A" ~ /a/; IGNORECASE = ""; print "A" ~ /a/"#,
+                "1\n0",
+            ),
+        ],
+    );
+    check_begin(
+        &["-v", "IGNORECASE=0"],
+        &[(r#"print "A" ~ /a/, IGNORECASE"#, "0 0")],
+    );
+    check_begin(
+        &["--traditional"],
+        &[(r#"IGNORECASE = 1; print "A" ~ /a/"#, "0")],
+    );
+}
+
+#[test]
+fn ignorecase_is_an_ordinary_variable_in_posix_and_traditional_modes() {
+    for mode in ["--posix", "--traditional"] {
+        for (program, expected) in [
+            (
+                r#"BEGIN { IGNORECASE["a"] = 1; for (k in IGNORECASE) print k, IGNORECASE[k] }"#,
+                "a 1\n",
+            ),
+            (
+                "function f(IGNORECASE) { return IGNORECASE + 1 } BEGIN { print f(4) }",
+                "5\n",
+            ),
+            (
+                "function IGNORECASE() { return 7 } BEGIN { print IGNORECASE() }",
+                "7\n",
+            ),
+            (
+                "BEGIN { print length(IGNORECASE), IGNORECASE + 0 }",
+                "0 0\n",
+            ),
+            (
+                r#"BEGIN { IGNORECASE = 1; print "A" ~ /a/, IGNORECASE }"#,
+                "0 1\n",
+            ),
+        ] {
+            ucmd()
+                .args(&[mode, program])
+                .succeeds()
+                .stdout_only(expected);
+        }
+        ucmd()
+            .args(&[
+                mode,
+                "-v",
+                "IGNORECASE=5",
+                r#"BEGIN { print IGNORECASE, "A" ~ /a/; IGNORECASE++; print IGNORECASE }"#,
+            ])
+            .succeeds()
+            .stdout_only("5 0\n6\n");
+    }
+}
+
+#[test]
+fn ignorecase_is_a_special_variable_by_default() {
+    for (program, code) in [
+        (r#"BEGIN { IGNORECASE["a"] = 1 }"#, 2),
+        (
+            "function f(IGNORECASE) { return 1 } BEGIN { print f(4) }",
+            1,
+        ),
+        ("function IGNORECASE() { return 7 } BEGIN { print 1 }", 1),
+    ] {
+        ucmd().arg(program).fails_with_code(code).no_stdout();
+    }
+}
+
+#[test]
+fn sub_and_gsub_replace_matches() {
+    check_begin(
+        &[],
+        &[
+            (r#"s = "aaa"; print sub(/a/, "b", s), s"#, "1 baa"),
+            (
+                r#"s = "banana"; print gsub(/an/, "<&>", s), s"#,
+                "2 b<an><an>a",
+            ),
+            (r#"s = "abc"; print gsub(/z/, "y", s), s"#, "0 abc"),
+            (
+                r#"s = "aaaaa"; print gsub(/aa/, "[&]", s), s"#,
+                "2 [aa][aa]a",
+            ),
+            (r#"s = "aaa"; print gsub(/^a/, "-", s), s"#, "1 -aa"),
+            (r#"s = "a.a"; print gsub("\\.", "b", s), s"#, "1 aba"),
+            (r#"s = "a.a"; r = @/a/; print gsub(r, "", s), s"#, "2 ."),
+            (r#"s = "a1a"; print gsub(1, 2.5, s), s"#, "1 a2.5a"),
+            (r#"s = "a\0b\0"; print gsub(/\0/, "-", s), s"#, "2 a-b-"),
+            (r#"s = "aaa"; print gsub((/a/), "b", s), s"#, "0 aaa"),
+            (r#"s = "aba"; print gsub(/a/, /b/, s), s"#, "2 0b0"),
+        ],
+    );
+}
+
+#[test]
+fn gsub_replaces_empty_matches() {
+    check_begin(
+        &[],
+        &[
+            (r#"s = "abc"; print gsub(/x*/, "-", s), s"#, "4 -a-b-c-"),
+            (r#"s = "xabxxc"; print gsub(/x*/, "-", s), s"#, "4 -a-b-c-"),
+            (r#"s = "abc"; print gsub(/b*/, "X", s), s"#, "3 XaXcX"),
+            (r#"s = ""; print gsub(/x*/, "-", s), s"#, "1 -"),
+            (r#"s = "abc"; print gsub(//, "-", s), s"#, "4 -a-b-c-"),
+            (r#"s = "abc"; print gsub(/$/, "-", s), s"#, "1 abc-"),
+            (r#"s = "abab"; print gsub(/b|$/, "-", s), s"#, "2 a-a-"),
+            (
+                r#"s = "hello world"; print gsub(/\</, "-", s), s"#,
+                "2 -hello -world",
+            ),
+            (
+                r#"s = "hello world"; print gsub(/\B/, "-", s), s"#,
+                "8 h-e-l-l-o w-o-r-l-d",
+            ),
+            // BUG(gawk): it misses the match at the end, which gensub(/b|\B/, "-", 3, s) finds.
+            (r#"s = "b  "; print gsub(/b|\B/, "-", s), s"#, "3 - - -"),
+        ],
+    );
+}
+
+#[test]
+fn sub_replacement_backslashes() {
+    for (repl, default, posix) in [
+        (r"&&", "aXXb", "aXXb"),
+        (r"\&", "a&b", "a&b"),
+        (r"\\&", r"a\Xb", r"a\Xb"),
+        (r"\\\&", r"a\&b", r"a\&b"),
+        (r"\\\\&", r"a\\Xb", r"a\\Xb"),
+        (r"\q", r"a\qb", r"a\qb"),
+        (r"\\q", r"a\\qb", r"a\qb"),
+        (r"\1", r"a\1b", r"a\1b"),
+        (r"x\", r"ax\b", r"ax\b"),
+        (r"\\", r"a\\b", r"a\b"),
+        (r"\\\", r"a\\\b", r"a\\b"),
+        (r"\\\\", r"a\\b", r"a\\b"),
+        (r"\\\\\q", r"a\\\qb", r"a\\\qb"),
+        (r"\\\\\\\", r"a\\\\\b", r"a\\\\b"),
+        (r"\\\\\\\\&&", r"a\\\\XXb", r"a\\\\XXb"),
+        (r"\\\\1\\\\&", r"a\\1\\Xb", r"a\\1\\Xb"),
+    ] {
+        let literal = repl.replace('\\', r"\\");
+        let body = format!(r#"s = "aXb"; sub(/X/, "{literal}", s); print s"#);
+        check_begin(&[], &[(&body, default)]);
+        check_begin(&["--posix"], &[(&body, posix)]);
+    }
+}
+
+#[test]
+fn sub_and_gsub_store_into_their_target() {
+    check_begin(
+        &[],
+        &[
+            (r#"$0 = "a b c"; print gsub(/ /, ":"), $0, NF"#, "2 a:b:c 1"),
+            (
+                r#"$0 = "a b c"; print sub(/b/, "x y", $0), $3, NF"#,
+                "1 y 4",
+            ),
+            (r#"$0 = "a"; r = "b"; print sub(/a/, r), $0, r"#, "1 b b"),
+            (r#"$0 = "a b"; print sub(/a/, $2), $0"#, "1 b b"),
+            (
+                r#"OFS = "-"; $0 = "a b c"; print gsub(/z/, "", $2), $0; print gsub(/b/, "b", $2), $0"#,
+                "0-a b c\n1-a-b-c",
+            ),
+            (
+                r#"$0 = "a b c"; print sub(/b/, "", $2), $0, NF"#,
+                "1 a  c 3",
+            ),
+            (r#"$0 = "a b c"; print sub(/3/, "1", NF), $0"#, "1 a"),
+            (r#"print sub(/^/, "q"), $0, NF"#, "1 q 1"),
+            (
+                r#"OFS = "-"; $0 = "a b c"; $2 = "x"; OFS = ":"; print gsub(/-/, "+"), $0 "," NF"#,
+                "2:a+x+c,1",
+            ),
+            (
+                r#"$0 = "a b c"; NF = 2; print gsub(/$/, "!", $0), $0, $2"#,
+                "1 a b! b!",
+            ),
+            (
+                r#"$0 = "a b"; $1 = "b"; i = 0; print gsub(/b/, "c", $i), $0"#,
+                "2 c c",
+            ),
+            (
+                r#"a["k"] = "xx"; print gsub(/x/, "y", a["k"]), a["k"]"#,
+                "2 yy",
+            ),
+            (
+                r#"a[1][2] = "x"; sub(/x/, "y", a[1][2]); print a[1][2]"#,
+                "y",
+            ),
+            (r#"print sub(/z/, "", a[1]), length(a)"#, "0 1"),
+            (
+                r#"i = 1; a[1] = a[2] = "x"; sub(/x/, i++, a[i]); print a[1], a[2]"#,
+                "x 1",
+            ),
+            (r#"s = "a"; print sub(/a/, s = "b", s), s"#, "0 b"),
+            (r#"s = "a"; print sub(s, "&&", s), s"#, "1 aa"),
+            (r#"s = "a"; s = sub(/a/, "b", s); print s"#, "1"),
+            (r#"print sub(/a/, "b", "abc")"#, "1"),
+        ],
+    );
+    ucmd()
+        .arg(
+            r#"function f(p) { sub(/a/, "b", p); return p }
+               function g(p) { p = "aa"; p = gsub(/a/, "b", p); return p }
+               BEGIN { x = "a"; print f(x), x, g() }"#,
+        )
+        .succeeds()
+        .stdout_only("b a 2\n");
+    ucmd()
+        .arg("{ n += gsub(/o/, \"0\") } 1; END { print n }")
+        .pipe_in("foo\nbar\nboo o\n")
+        .succeeds()
+        .stdout_only("f00\nbar\nb00 0\n5\n");
+    ucmd()
+        .arg(r#"{ sub(/1/, "2"); print typeof($0), ($0 < 9) }"#)
+        .pipe_in("10\n")
+        .succeeds()
+        .stdout_only("string 1\n");
+}
+
+#[test]
+fn sub_and_gsub_create_a_missing_target() {
+    for fun in ["sub", "gsub"] {
+        for (target, rest, expected) in [
+            ("$5", r#"print NF, "[" $0 "]""#, "5 [a b]"),
+            ("$5", r#"$1 = $1; print NF, "[" $0 "]""#, "5 [a b   ]"),
+            ("$(NF + 2)", "print NF", "4"),
+            ("$2", "print NF", "2"),
+            ("$5", "$0 = $0; print NF", "2"),
+            ("x[3]", "print length(x), (3 in x), NF", "1 1 2"),
+        ] {
+            ucmd()
+                .arg(format!(r#"{{ {fun}(/z/, "", {target}); {rest} }}"#))
+                .pipe_in("a b\n")
+                .succeeds()
+                .stdout_only(format!("{expected}\n"));
+        }
+    }
+}
+
+#[test]
+fn sub_only_changes_the_type_of_a_target_it_modifies() {
+    check_begin(
+        &[],
+        &[
+            ("x = 5; sub(/z/, \"\", x); print typeof(x)", "number"),
+            ("x = 5; sub(/5/, 6, x); print typeof(x), x + 1", "string 7"),
+            ("sub(/z/, \"\", x); print typeof(x)", "unassigned"),
+            ("sub(/^/, \"\", x); print typeof(x)", "string"),
+            (
+                "x = @/ab/; sub(/a/, \"q\", x); print typeof(x), x",
+                "regexp qb",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn sub_and_gsub_honor_ignorecase() {
+    check_begin(
+        &[],
+        &[
+            (
+                r#"IGNORECASE = 1; s = "aAa"; print gsub(/a/, "b", s), s"#,
+                "3 bbb",
+            ),
+            (
+                r#"IGNORECASE = 1; s = "aAa"; print gsub("A", "b", s), s"#,
+                "3 bbb",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn invalid_sub_calls_fail() {
+    for body in [
+        r#"sub("(", "b")"#,
+        r#"a[1]; sub(/a/, "b", a)"#,
+        r#"a[1][1]; sub(a[1], "b")"#,
+        "a[1][1]; gsub(/a/, a[1])",
+        r#"a[1][1]; sub(a[1], "b", x)"#,
+        "a[1][1]; gsub(/a/, a[1], x)",
+        r#"a[1][1]; sub(/a/, "b", a[1])"#,
+        r#"a[1]; print gensub(/a/, "b", "g", a)"#,
+        r#"a[1][1]; print gensub(a[1], "b", "g", "a")"#,
+        r#"a[1][1]; print gensub(/a/, a[1], "g", "a")"#,
+        r#"a[1][1]; print gensub(/a/, "b", a[1], "a")"#,
+        r#"a[1][1]; print gensub(/a/, "b", "g", a[1])"#,
+        "sub(/a/)",
+        r#"gsub(/a/, "b", x, 1)"#,
+        r#"print gensub(/a/, "b")"#,
+    ] {
+        ucmd()
+            .arg(format!("BEGIN {{ {body} }}"))
+            .fails()
+            .no_stdout()
+            .stderr_does_not_contain("panicked");
+    }
+}
+
+#[test]
+fn gensub_replaces_the_chosen_matches() {
+    for (how, expected) in [
+        (r#""g""#, "XXX"),
+        (r#""Gx""#, "XXX"),
+        ("1", "Xaa"),
+        ("2", "aXa"),
+        ("4", "aaa"),
+        ("2.9", "aXa"),
+        ("0.5", "Xaa"),
+        (r#""2x""#, "aXa"),
+        ("1e30", "aaa"),
+        (r#""+nan""#, "aaa"),
+        (r#""-nan""#, "aaa"),
+    ] {
+        let body = format!(r#"print gensub(/a/, "X", {how}, "aaa")"#);
+        check_begin(&[], &[(&body, expected)]);
+    }
+    check_begin(
+        &[],
+        &[
+            (r#"print gensub(/x*/, "-", 2, "abc")"#, "a-bc"),
+            (r#"print gensub(/x*/, "-", 4, "abc")"#, "abc-"),
+            (r#"print gensub(/b*/, "-", 2, "abc")"#, "a-c"),
+            (r#"print gensub(/b*/, "-", 3, "abc")"#, "ab-c"),
+            (r#"print gensub(/b*/, "-", 4, "abc")"#, "abc-"),
+            (r#"$0 = "aa"; print gensub(/a/, "b", "g"), $0"#, "bb aa"),
+            (
+                r#"$0 = "a b"; $2 = "a"; print gensub(/a/, "b", "g"); print gensub(/z/, "b", "g")"#,
+                "b b\na a",
+            ),
+            (r#"s = "aa"; print gensub("a", "b", "g", s), s"#, "bb aa"),
+            (r#"print typeof(gensub(/z/, "b", "g", 12))"#, "string"),
+            (r#"print typeof(gensub(/z/, "b", "g", @/a/))"#, "string"),
+            (r#"print typeof(gensub(/z/, "b", "g", x))"#, "unassigned"),
+            (
+                r#"IGNORECASE = 1; print gensub(/A/, "q", "g", "aAa")"#,
+                "qqq",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn gensub_replacement_groups_and_backslashes() {
+    check_begin(
+        &[],
+        &[
+            (
+                r#"print gensub(/(a)(b)?/, "[\\1|\\2|\\3|\\0|&]", "g", "abac")"#,
+                "[a|b||ab|ab][a|||a|a]c",
+            ),
+            (
+                r#"print gensub(/([a-z]+) ([a-z]+)/, "\\2 \\1", "g", "a b, c d")"#,
+                "b a, d c",
+            ),
+            (r#"print gensub(/(b)/, "<\\1>", 2, "abcb")"#, "abc<b>"),
+            (r#"print gensub(/(b)/, "<\\1>", "g", "éb")"#, "é<b>"),
+            (
+                r#"print gensub(/x*(b?)/, "<\\1>", "g", "abc")"#,
+                "<>a<b>c<>",
+            ),
+            (r#"print gensub(/a|(b)/, "<\\1>", "g", "ab")"#, "<><b>"),
+            (
+                r#"print gensub(/(\<a)/, "[\\1]", "g", "aaa a")"#,
+                "[a]aa [a]",
+            ),
+            (
+                r#"print gensub(/(\Ba)/, "[\\1]", "g", "aaa a")"#,
+                "a[a][a] a",
+            ),
+            (r#"print gensub(/(^a|b)/, "[\\1]", "g", "aab")"#, "[a]a[b]"),
+            (r#"print gensub(/(a$|b)/, "[\\1]", "g", "aba")"#, "a[b][a]"),
+            (
+                r#"print gensub(/(b)/, "[\\1]", "g", "a\0b\nb")"#,
+                "a\0[b]\n[b]",
+            ),
+        ],
+    );
+    for (repl, expected) in [
+        (r"\&", "a&b"),
+        (r"\\&", r"a\Xb"),
+        (r"\\\&", r"a\&b"),
+        (r"\q", "aqb"),
+        (r"\\q", r"a\qb"),
+        (r"\\1", r"a\1b"),
+        (r"x\", r"ax\b"),
+        (r"\\\", r"a\\b"),
+    ] {
+        let literal = repl.replace('\\', r"\\");
+        let body = format!(r#"print gensub(/X/, "{literal}", "g", "aXb")"#);
+        check_begin(&[], &[(&body, expected)]);
+    }
+}
