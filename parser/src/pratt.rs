@@ -176,6 +176,9 @@ impl<'a, 'b> Pratt<'a, 'b> {
                         }
                     },
                     ArrayOperator::In => {
+                        if op.binding_power().0 < min_bp {
+                            break;
+                        }
                         lex.next();
                         let array = match self.parse_place(lex)? {
                             Place::Variable(var) => ArrayPlace(var, Vec::new_in(self.parser.arena)),
