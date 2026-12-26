@@ -158,6 +158,54 @@ fn jump_targets(cg: &CodeGen) -> Vec<IxWidth> {
 }
 
 #[test]
+fn bare_regex_argument_is_not_matched_against_the_record() {
+    for (source, matches) in [
+        ("{ sub(/a/, x) }", 0),
+        ("{ gsub(/a/, x, y) }", 0),
+        ("{ gensub(/a/, x, 1) }", 0),
+        ("{ match(x, /a/) }", 0),
+        ("{ match(/a/, x) }", 1),
+        ("{ sub((/a/), x) }", 1),
+        ("{ sub(/a/, /b/) }", 1),
+        ("{ tolower(/a/) }", 1),
+    ] {
+        with_lower(source, |cg| {
+            let is_match = |i: &&Instruction| matches!(i, Instruction::Matches { .. });
+            assert_eq!(
+                cg.bc.code.iter().filter(is_match).count(),
+                matches,
+                "{source}:\n{}",
+                cg.bc
+            );
+        });
+    }
+}
+
+#[test]
+fn element_passed_as_an_array_argument_is_a_subarray() {
+    for (source, subarrays, scalars) in [
+        ("{ match(x, y, m[1]) }", 1, 0),
+        ("{ match(x, y, m[1][2]) }", 2, 0),
+        ("{ match(m[1], y, m[2]) }", 1, 1),
+        ("{ split(x, m[1], y, m[2]) }", 2, 0),
+        ("{ match(x, m[1]) }", 0, 1),
+    ] {
+        with_lower(source, |cg| {
+            let count = |f: fn(&&Instruction) -> bool| cg.bc.code.iter().filter(f).count();
+            assert_eq!(
+                (
+                    count(|i| matches!(i, Instruction::IndexA { .. })),
+                    count(|i| matches!(i, Instruction::IndexS { .. })),
+                ),
+                (subarrays, scalars),
+                "{source}:\n{}",
+                cg.bc
+            );
+        });
+    }
+}
+
+#[test]
 fn break_in_while_jumps_past_loop() {
     with_lower("BEGIN { while (1) { break } }", |cg| {
         let targets = jump_targets(cg);

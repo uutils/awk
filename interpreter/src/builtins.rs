@@ -13,13 +13,15 @@
 //! Behavior follows the [gawk built-in function](https://www.gnu.org/software/gawk/manual/html_node/Built_002din.html)
 //! documentation. Non-trivial builtins are stubbed with `todo!` until implemented.
 
+use minrx::{Match, MatchError, RegexError};
 use parser::{AriadneSpan, BuiltinFunction};
+use smallvec::SmallVec;
 
 use crate::{
     InterpreterError,
     vm::{
         Interpreter,
-        types::{Value, str_to_num},
+        types::{ArrayMap, Value, str_to_num},
     },
 };
 
@@ -28,12 +30,32 @@ use rc_vec::RcVec as Vec;
 /// Bit width used by gawk bitwise ops on ordinary (non-MPFR) numbers.
 const BIT_MASK: u64 = (1u64 << 53) - 1;
 
+const MAX_REUSED_CAPACITY: usize = 1024;
+
 #[derive(Debug)]
 pub(crate) enum BuiltinError {
     /// Wrong number of arguments; `expected` is the arity bound shown to the user.
-    Arity { expected: u8, given: u8 },
+    Arity {
+        expected: u8,
+        given: u8,
+    },
     /// A negative number was passed to a bitwise function.
     NegativeOperand(f64),
+    ArrayAsScalar,
+    ScalarAsArray,
+    Regex(RegexError),
+}
+
+impl From<RegexError> for BuiltinError {
+    fn from(err: RegexError) -> Self {
+        Self::Regex(err)
+    }
+}
+
+impl From<MatchError> for BuiltinError {
+    fn from(err: MatchError) -> Self {
+        Self::Regex(err.into())
+    }
 }
 
 impl BuiltinError {
@@ -45,6 +67,9 @@ impl BuiltinError {
             Self::NegativeOperand(n) => {
                 InterpreterError::NegativeBitwiseOperand(span, n.to_string())
             }
+            Self::ArrayAsScalar => InterpreterError::ScalarUseOfArrary(span),
+            Self::ScalarAsArray => InterpreterError::ArrayUseOfScalar(span),
+            Self::Regex(err) => InterpreterError::Regex(span, err),
         }
     }
 }
@@ -52,12 +77,10 @@ impl BuiltinError {
 impl<'a> Interpreter<'a> {
     /// Dispatch a built-in function over `args`.
     ///
-    /// Kept on [`Interpreter`] so future builtins can use `ExecMode`, I/O, and
-    /// other VM state without reshaping the call site. Currently `&self` is
-    /// enough; switch to `&mut self` (and copy/own args at the call site) when
-    /// a builtin needs to mutate the VM.
+    /// Kept on [`Interpreter`] so builtins can use `ExecMode`, I/O, and other
+    /// VM state without reshaping the call site.
     pub(crate) fn call_builtin(
-        &self,
+        &mut self,
         fun: BuiltinFunction,
         args: &[Value<'a>],
     ) -> Result<Value<'a>, BuiltinError> {
@@ -79,6 +102,7 @@ impl<'a> Interpreter<'a> {
             BuiltinFunction::Length => self.builtin_length(args),
             BuiltinFunction::Index => index(args),
             BuiltinFunction::Substr => substr(args),
+            BuiltinFunction::Match => self.builtin_match(args),
             BuiltinFunction::Toupper => Ok(map_string(require_args(args, 1, 1)?, |b| {
                 b.to_ascii_uppercase()
             })),
@@ -106,7 +130,6 @@ impl<'a> Interpreter<'a> {
             BuiltinFunction::Split
             | BuiltinFunction::Sub
             | BuiltinFunction::Gsub
-            | BuiltinFunction::Match
             | BuiltinFunction::Sprintf
             | BuiltinFunction::Gensub
             | BuiltinFunction::Patsplit
@@ -135,6 +158,66 @@ impl<'a> Interpreter<'a> {
             _ => Err(BuiltinError::Arity { expected: 1, given: args.len() as u8 }),
         }
     }
+
+    fn builtin_match(&mut self, args: &[Value<'a>]) -> Result<Value<'a>, BuiltinError> {
+        let args = require_args(args, 2, 3)?;
+        let (subject, pattern) = (&args[0], &args[1]);
+        if subject.is_array() || pattern.is_array() {
+            return Err(BuiltinError::ArrayAsScalar);
+        }
+
+        let subject = subject.to_bytes();
+        let pattern = self.regex_for(pattern.clone());
+        let icase = self.symbols.ignore_case(self.mode);
+        let Some(regex) = pattern.regex(self.mode, icase)? else {
+            unreachable!("`regex_for` always returns a regex")
+        };
+
+        let found = if let Some(array) = args.get(2) {
+            let mut array = array.array_mut().ok_or(BuiltinError::ScalarAsArray)?;
+            let groups = regex.captures(&subject)?.unwrap_or_default();
+            if array.capacity() > MAX_REUSED_CAPACITY {
+                *array = ArrayMap::default();
+            } else {
+                array.clear();
+            }
+            self.store_groups(&mut array, &subject, &groups);
+            groups.first().copied().flatten()
+        } else {
+            regex.find(&subject)?
+        };
+
+        let (start, length) = match found {
+            Some(m) => (index_value(m.start + 1), index_value(m.end - m.start)),
+            None => (Value::new_int(0), Value::new_int(-1)),
+        };
+        self.symbols.rstart = start.clone();
+        self.symbols.rlength = length;
+        Ok(start)
+    }
+
+    fn store_groups(&self, array: &mut ArrayMap<'a>, subject: &[u8], groups: &[Option<Match>]) {
+        let mut subsep = SmallVec::<[u8; 16]>::new_const();
+        self.symbols.subsep.write_string(&mut subsep);
+
+        for (i, group) in groups.iter().enumerate() {
+            let Some((start, text)) =
+                group.and_then(|g| Some((g.start, subject.get(g.start..g.end)?)))
+            else {
+                continue;
+            };
+            let mut buf = itoa::Buffer::new();
+            let n = buf.format(i).as_bytes();
+
+            array.insert(n.to_vec(), Value::new_input_string(text.into()));
+            array.insert([n, &subsep, b"start"].concat(), index_value(start + 1));
+            array.insert([n, &subsep, b"length"].concat(), index_value(text.len()));
+        }
+    }
+}
+
+fn index_value<'a>(n: usize) -> Value<'a> {
+    i32::try_from(n).map_or_else(|_| Value::new_num(n as f64), Value::new_int)
 }
 
 const fn require_args<'a, 'b>(

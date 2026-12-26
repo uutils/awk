@@ -26,6 +26,7 @@ use std::{
 };
 
 use bumpalo::{Bump, collections::Vec};
+use hashbrown::HashMap;
 use minrx::RegexError;
 use parser::{
     AriadneSpan, Command, FileCache, Identifier, MetaId, MetadataStore, Redirection, Span,
@@ -90,11 +91,14 @@ pub struct Interpreter<'a> {
     rs_leftover: StdVec<u8>,
     /// Cached regexp `Value` for multi-character `RS`; invalidated when `RS` changes.
     rs_regex_cache: Option<Value<'a>>,
+    dynamic_regex_cache: HashMap<StdVec<u8>, Value<'a>>,
     consts: Consts<'a>,
     io: IoTable,
-    mode: ExecMode,
+    pub(crate) mode: ExecMode,
     metadata: MetadataStore<AriadneSpan>,
 }
+
+const DYNAMIC_REGEX_CACHE_LIMIT: usize = 256;
 
 /// An independent flow of execution. These are created by the VM's
 /// [`Interpreter::spawn`] and can coexist.
@@ -189,7 +193,7 @@ pub enum CtrlSig {
     Exit(Option<i32>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Registers<'a>(StdVec<Value<'a>>);
 
 /// This is the information the VM needs to know ahead-of-time before executing
@@ -226,6 +230,7 @@ impl<'a> Interpreter<'a> {
             record: Record::new(),
             rs_leftover: StdVec::new(),
             rs_regex_cache: None,
+            dynamic_regex_cache: HashMap::new(),
             consts: code.consts,
             io: IoTable::new(),
             mode,
@@ -408,24 +413,12 @@ impl<'a> Interpreter<'a> {
                     self.write_reg(dest, val);
                 }
                 Instruction::Matches { dest, lhs, rhs, tyl, tyr } => {
-                    let mode = self.mode;
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| {
-                        lhs.matches_regex(rhs, mode)
-                    })?;
-                    let val =
-                        val.map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))?;
-
+                    let val = self.match_regex(lhs, tyl, rhs, tyr, metadata)?;
                     self.write_reg(dest, val);
                 }
                 Instruction::MatchesNot { dest, lhs, rhs, tyl, tyr } => {
-                    let mode = self.mode;
-                    let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| {
-                        lhs.matches_regex(rhs, mode).map(|m| !m)
-                    })?;
-                    let val =
-                        val.map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))?;
-
-                    self.write_reg(dest, val);
+                    let val = self.match_regex(lhs, tyl, rhs, tyr, metadata)?;
+                    self.write_reg(dest, !val);
                 }
                 Instruction::Add { dest, lhs, rhs, tyl, tyr } => {
                     let val = self.get_val2(lhs, tyl, rhs, tyr, metadata, |lhs, rhs| lhs + rhs)?;
@@ -569,9 +562,12 @@ impl<'a> Interpreter<'a> {
                     self.write_reg(dest, Value::new_string(buf));
                 }
                 Instruction::IntrinsicCall { dest, start, end, fun } => {
-                    let args = self.read_reg_range(start..end);
+                    let registers = mem::take(&mut self.ctx.registers);
+                    let args = registers.get_range(start..end, self.ctx.reg_offset);
+                    let result = self.call_builtin(fun, args);
+                    self.ctx.registers = registers;
 
-                    match self.call_builtin(fun, args) {
+                    match result {
                         Ok(val) => self.write_reg(dest, val),
                         Err(err) => {
                             return Err(err.into_interpreter_error(self.get_span(metadata)));
@@ -660,6 +656,41 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    fn match_regex(
+        &mut self,
+        lhs: Arg,
+        tyl: ArgTy,
+        rhs: Arg,
+        tyr: ArgTy,
+        metadata: &[MetaId],
+    ) -> Result<bool> {
+        let pattern = self.get_val(rhs, tyr, metadata, Value::clone)?;
+        let pattern = self.regex_for(pattern);
+        let mode = self.mode;
+        let icase = self.symbols.ignore_case(mode);
+        self.get_val(lhs, tyl, metadata, |lhs| {
+            lhs.matches_regex(&pattern, mode, icase)
+        })?
+        .map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))
+    }
+
+    pub(crate) fn regex_for(&mut self, pattern: Value<'a>) -> Value<'a> {
+        if pattern.is_regex() {
+            return pattern;
+        }
+        let bytes = pattern.to_bytes();
+        if let Some(regex) = self.dynamic_regex_cache.get(bytes.as_ref()) {
+            return regex.clone();
+        }
+        if self.dynamic_regex_cache.len() >= DYNAMIC_REGEX_CACHE_LIMIT {
+            self.dynamic_regex_cache.clear();
+        }
+        let regex = Value::new_regex(pattern.regex_source(self.mode).as_ref().into());
+        self.dynamic_regex_cache
+            .insert(bytes.into_owned(), regex.clone());
+        regex
+    }
+
     /// Convenience wrapper to add errors from context metadata.
     #[inline(always)]
     fn get_val2<T>(
@@ -699,6 +730,13 @@ impl<'a> Interpreter<'a> {
     /// variable gets the same side effects as when the program assigns it.
     pub fn assign_variable(&mut self, var: Variable, value: &[u8]) -> Result<(), AssignError> {
         let val = Value::new_input_string(value.into());
+        let var = match var {
+            Variable::Ignorecase if self.mode == ExecMode::Posix => Variable::User(Identifier {
+                namespace: StaticInterner::awk_ident(),
+                literal: StaticInterner::intern_ident("IGNORECASE"),
+            }),
+            var => var,
+        };
         match BuiltInVar::try_from(&var) {
             Ok(sys) if !sys.is_always_scalar() => Err(AssignError::Array(sys.to_string())),
             Ok(sys) => {
