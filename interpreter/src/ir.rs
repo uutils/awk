@@ -117,11 +117,11 @@ pub enum Instruction {
     Jump { to: Label },
     Branch { then_label: Label, else_label: Label, condition: Reg },
 
-    // Various getline incarnations; TODO: consider variants for `$0` target.
-    GetlineInput { dest: Reg, lhs: Arg, tyl: PlaceTy },
-    GetlineFile { dest: Reg, lhs: Arg, rhs: Arg, tyl: PlaceTy, tyr: ArgTy },
-    GetlinePipe { dest: Reg, lhs: Arg, rhs: Arg, tyl: PlaceTy, tyr: ArgTy },
-    GetlineCoproc { dest: Reg, lhs: Arg, rhs: Arg, tyl: PlaceTy, tyr: ArgTy },
+    // Various getline incarnations; `tyl` is `None` for `$0`.
+    GetlineInput { dest: Reg, lhs: Arg, tyl: Option<PlaceTy> },
+    GetlineFile { dest: Reg, lhs: Arg, rhs: Arg, tyl: Option<PlaceTy>, tyr: ArgTy },
+    GetlinePipe { dest: Reg, lhs: Arg, rhs: Arg, tyl: Option<PlaceTy>, tyr: ArgTy },
+    GetlineCoproc { dest: Reg, lhs: Arg, rhs: Arg, tyl: Option<PlaceTy>, tyr: ArgTy },
 
     // Traps
     Exit { arg: Arg, ty: ArgTy },
@@ -216,6 +216,7 @@ pub enum BuiltInVar {
     Ofmt = var_n(Variable::Ofmt),
     Rstart = var_n(Variable::Rstart),
     Rlength = var_n(Variable::Rlength),
+    Errno = var_n(Variable::Errno),
     Environ = var_n(Variable::Environ),
     Symtab = var_n(Variable::Symtab),
     Functab = var_n(Variable::Functab),
@@ -336,6 +337,7 @@ impl TryFrom<&Variable> for BuiltInVar {
             Variable::Ofmt => Ok(Self::Ofmt),
             Variable::Rstart => Ok(Self::Rstart),
             Variable::Rlength => Ok(Self::Rlength),
+            Variable::Errno => Ok(Self::Errno),
             Variable::Environ => Ok(Self::Environ),
             Variable::Symtab => Ok(Self::Symtab),
             Variable::Functab => Ok(Self::Functab),
@@ -393,6 +395,10 @@ impl Display for Instruction {
             ArgTy::UserVal => write!(f, "{sep}{ty}({})", unsafe { arg.usr }),
             // SAFETY: tag is `BtInVal`, so `sys` holds a valid `BuiltInVar` discriminant.
             ArgTy::BtInVal => write!(f, "{sep}{ty}({})", unsafe { arg.sys }),
+        };
+        let fmt_target = |f: &mut Formatter, arg, ty: &Option<PlaceTy>| match ty {
+            Some(ty) => fmt_arg(f, arg, ty, ", "),
+            None => write!(f, ", $0"),
         };
         match self {
             Self::LoadF { dest, arg, ty }
@@ -518,13 +524,13 @@ impl Display for Instruction {
             }
             Self::GetlineInput { dest, lhs, tyl } => {
                 write!(f, "{op} {dest}")?;
-                fmt_arg(f, lhs, tyl, ", ")
+                fmt_target(f, lhs, tyl)
             }
             Self::GetlineFile { dest, lhs, rhs, tyl, tyr }
             | Self::GetlinePipe { dest, lhs, rhs, tyl, tyr }
             | Self::GetlineCoproc { dest, lhs, rhs, tyl, tyr } => {
                 write!(f, "{op} {dest}")?;
-                fmt_arg(f, lhs, tyl, ", ")?;
+                fmt_target(f, lhs, tyl)?;
                 fmt_arg(f, rhs, tyr, ", ")
             }
         }

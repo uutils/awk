@@ -563,6 +563,32 @@ fn test_parser_getline() {
 }
 
 #[test]
+fn test_parser_getline_operand_precedence() {
+    let source = r#"
+        { getline < "f" "g" }
+        { getline < "f" + 1 }
+        { getline < "f" ++x }
+        { getline < "f" | getline }
+        { getline x + 1 }
+        { getline x "g" }
+        { getline $x ^ 2 }
+        { "cmd" | getline x + 1 }
+    "#;
+    test_parser!(source => {
+        rules: [
+            s![(body (Concat (getline< "f") "g"))],
+            s![(body (getline< (Add "f" 1)))],
+            s![(body (Concat (getline< "f") (IncrementL awk::x)))],
+            s![(body (getline| (getline< "f")))],
+            s![(body (Add (getline awk::x) 1))],
+            s![(body (Concat (getline awk::x) "g"))],
+            s![(body (Raise (getline (Record awk::x)) 2))],
+            s![(body (Add (getline| "cmd" awk::x) 1))],
+        ],
+    });
+}
+
+#[test]
 fn test_parser_printf() {
     let source = r#"
         { printf "%d", 1, 2 }
@@ -755,6 +781,13 @@ fn test_parser_builtin_variables() {
         rules: [
             s![(body NR NF FS RS OFS ORS FILENAME ARGC ARGV SUBSEP FNR OFMT RSTART RLENGTH)]
         ],
+    });
+}
+
+#[test]
+fn test_parser_errno_is_a_builtin_variable() {
+    test_parser!("{ ERRNO; awk::ERRNO }" => {
+        rules: [s![(body ERRNO ERRNO)]],
     });
 }
 

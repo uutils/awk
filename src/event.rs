@@ -4,17 +4,19 @@
 // files that was distributed with this source code.
 
 use std::{
+    collections::HashMap,
     convert::Infallible,
+    ffi::OsStr,
     fs::File,
-    io::{self, BufRead, BufReader, IsTerminal, Read, Result, StdinLock, Write, stderr, stdin},
-    mem::ManuallyDrop,
+    io::{self, ErrorKind, IsTerminal, Read, Result, Stdin, Write, stderr, stdin},
+    mem::{ManuallyDrop, replace},
     path::Path,
-    process::exit,
+    process::{Child, Command, Stdio, exit},
 };
 
 use interpreter::{
     Bytecode, CodeRange, CtrlSig, Interpreter, InterpreterError, Signal, Task,
-    io::{IoRequest, IoResponse, StreamId},
+    io::{FilePath, InputSource, IoRequest, IoResponse, StreamId},
 };
 use parser::DiagnosticStore;
 
@@ -25,15 +27,20 @@ use crate::{
 
 pub struct AwkRt<'a, 'b> {
     intrp: &'b mut Interpreter<'a>,
-    /// The task every rule chunk runs on. Today the driver is sequential, so a
-    /// single task is reused (see [`Task::recycle`]); a concurrent driver
-    /// would keep a set of these instead.
-    task: Task<'a>,
+    /// Finished tasks to reuse (see [`Task::recycle`]). There is more than one
+    /// only if a plain `getline` had to run `BEGINFILE` or `ENDFILE`.
+    tasks: Vec<Task<'a>>,
     // Owned (not `&'a Bytecode<'a>`) so arena-invariant values like
     // `Rc<RefCell<_>>` arrays do not force a self-borrow of a local.
     bc: Bytecode<'a>,
     queue: &'a [ArgQueueItem],
+    reader: Option<ReadSource>,
+    file_rule: Option<&'static str>,
+    exit_code: Option<i32>,
+    ending: bool,
     diagnostics: DiagnosticStore,
+    sources: HashMap<StreamId, ReadSource>,
+    interactive: bool,
 }
 
 impl<'a, 'b> AwkRt<'a, 'b> {
@@ -43,9 +50,21 @@ impl<'a, 'b> AwkRt<'a, 'b> {
         queue: &'a [ArgQueueItem],
         diagnostics: DiagnosticStore,
     ) -> Self {
-        let task = intrp.spawn(CodeRange::default());
-        intrp.set_stdout_tty(stdout().is_terminal());
-        Self { intrp, task, bc, queue, diagnostics }
+        let interactive = stdout().is_terminal();
+        intrp.set_stdout_tty(interactive);
+        Self {
+            intrp,
+            tasks: Vec::new(),
+            bc,
+            queue,
+            reader: None,
+            file_rule: None,
+            exit_code: None,
+            ending: false,
+            diagnostics,
+            sources: HashMap::new(),
+            interactive,
+        }
     }
 
     pub fn main_event_loop(&mut self) -> Result<()> {
@@ -65,19 +84,56 @@ impl<'a, 'b> AwkRt<'a, 'b> {
 
     /// Flushes the output and exits.
     fn finish(&mut self, code: i32) -> ! {
-        match self.flush_streams() {
+        let flushed = self.flush_streams();
+        self.wait_for_commands();
+        match flushed {
             Ok(()) => exit(code),
             Err(err) => exit_err(Some(err), AWK_FATAL_CODE),
         }
     }
 
+    fn wait_for_commands(&mut self) {
+        let mut children = Vec::new();
+        for (_, source) in self.sources.drain() {
+            if let ReadSource::Command(mut child) = source {
+                drop((child.stdin.take(), child.stdout.take()));
+                children.push(child);
+            }
+        }
+        for mut child in children {
+            let _ = child.wait();
+        }
+    }
+
     /// Runs `code` to completion, dispatching I/O signals from the VM.
     fn drive(&mut self, code: CodeRange) -> Result<CtrlSig> {
-        self.task.recycle(code);
+        let mut task = match self.tasks.pop() {
+            Some(task) => task,
+            None => self.intrp.spawn(CodeRange::default()),
+        };
+        task.recycle(code);
+        let res = self.run_task(&mut task);
+        self.tasks.push(task);
+        res
+    }
+
+    fn run_task(&mut self, task: &mut Task<'a>) -> Result<CtrlSig> {
         let mut wake = None;
         loop {
-            match self.intrp.poll(&mut self.task, &self.bc, wake.take()) {
-                Ok(Signal::Suspend(req)) => wake = Some(self.perform_io(&req)),
+            match self.intrp.poll(task, &self.bc, wake.take()) {
+                Ok(Signal::Suspend(IoRequest::NextInput)) => {
+                    if let Some(rule) = self.file_rule {
+                        return Err(EventError::MisplacedCtrlSig { stmt: "getline", rule }.into());
+                    }
+                    wake = Some(self.next_input()?.map(|more| {
+                        if more {
+                            IoResponse::Empty
+                        } else {
+                            IoResponse::EndOfInput
+                        }
+                    }));
+                }
+                Ok(Signal::Suspend(req)) => wake = Some(self.perform_io(req)),
                 Ok(Signal::Terminal(t)) => return Ok(t),
                 Err(err) => return self.report(&err),
             }
@@ -118,7 +174,7 @@ impl<'a, 'b> AwkRt<'a, 'b> {
     ) -> Result<bool> {
         let code = self.bc.begin_file_code();
         let open_res = self.intrp.begin_file_prelude(path, res, !code.is_empty());
-        match self.drive(code)? {
+        match self.drive_file_rule("BEGINFILE", code)? {
             // Like gawk, BEGINFILE may skip a file that didn't open; if it doesn't, that's fatal.
             CtrlSig::NextFile => Ok(true),
             CtrlSig::End => open_res.map(|_| false),
@@ -127,8 +183,15 @@ impl<'a, 'b> AwkRt<'a, 'b> {
         }
     }
 
+    fn drive_file_rule(&mut self, name: &'static str, code: CodeRange) -> Result<CtrlSig> {
+        self.file_rule = Some(name);
+        let sig = self.drive(code);
+        self.file_rule = None;
+        sig
+    }
+
     pub fn end_file_event_loop(&mut self) -> Result<()> {
-        match self.drive(self.bc.end_file_code())? {
+        match self.drive_file_rule("ENDFILE", self.bc.end_file_code())? {
             CtrlSig::End => Ok(()),
             CtrlSig::Exit(code) => self.end_event_loop(code).map(|_| ()),
             sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
@@ -140,13 +203,17 @@ impl<'a, 'b> AwkRt<'a, 'b> {
     /// Runs the END rules and exits. `code` is the status of an earlier `exit`, if any; a bare
     /// `exit` in END keeps it, and with neither the status is 0.
     pub fn end_event_loop(&mut self, code: Option<i32>) -> Result<Infallible> {
-        match self.drive(self.bc.end_code())? {
-            CtrlSig::Exit(end_code) => self.finish(end_code.or(code).unwrap_or(0)),
-            CtrlSig::End => self.finish(code.unwrap_or(0)),
-            sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
-                Err(misplaced_ctrl_sig(&sig, "END").into())
+        self.exit_code = code.or(self.exit_code);
+        if !replace(&mut self.ending, true) {
+            match self.drive(self.bc.end_code())? {
+                CtrlSig::Exit(end_code) => self.exit_code = end_code.or(self.exit_code),
+                CtrlSig::End => {}
+                sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
+                    return Err(misplaced_ctrl_sig(&sig, "END").into());
+                }
             }
         }
+        self.finish(self.exit_code.unwrap_or(0))
     }
 
     /// Executes the user's regular rules. Will consume the arguments queue and dispatch as needed.
@@ -161,45 +228,74 @@ impl<'a, 'b> AwkRt<'a, 'b> {
             return Ok(());
         }
 
-        let mut reader = BufReader::new(ReadSource::None);
+        loop {
+            while !self.intrp.read_record()? {
+                if !self.next_input()?? {
+                    return Ok(());
+                }
+            }
+            match self.drive(range.clone())? {
+                CtrlSig::End | CtrlSig::Next => {} // read next record & run rules
+                CtrlSig::NextFile => {
+                    self.intrp.skip_input();
+                    self.close_input()?;
+                }
+                CtrlSig::Exit(code) => return self.end_event_loop(code).map(|_| ()),
+            }
+        }
+    }
 
+    fn next_input(&mut self) -> Result<Result<bool>> {
+        if !self.intrp.input_ended()
+            && let Some(mut reader) = self.reader.take()
+        {
+            let res = self
+                .prepare_to_block()
+                .and_then(|()| self.intrp.fill_input(&mut reader));
+            self.reader = Some(reader);
+            return Ok(res.map(|()| true));
+        }
+        self.close_input()?;
+        self.open_next_input().map(Ok)
+    }
+
+    fn close_input(&mut self) -> Result<()> {
+        if self.reader.take().is_some() {
+            self.end_file_event_loop()?;
+        }
+        Ok(())
+    }
+
+    fn open_next_input(&mut self) -> Result<bool> {
         while let Some(item) = self.queue.split_off_first() {
             let (path, res) = match item {
                 ArgQueueItem::File(path) => {
                     (Some(path.as_path()), File::open(path).map(ReadSource::File))
                 }
-                ArgQueueItem::Stdio => (None, Ok(ReadSource::Stdin(stdin().lock()))),
+                ArgQueueItem::Stdio => (None, Ok(ReadSource::Stdin(stdin()))),
                 ArgQueueItem::Assignment(KeyValue { .. }) => {
                     // TODO assign variable
                     continue;
                 }
             };
-            let src = match res {
+            let err = match res {
                 Ok(src) => {
-                    if self.begin_file_event_loop(path, None)? {
-                        continue;
-                    }
-                    src
+                    self.reader = Some(src);
+                    None
                 }
-                Err(err) => {
-                    self.begin_file_event_loop(path, Some(err))?;
-                    continue; // it not returning an error here implies `Ok(true)`.
-                }
+                Err(err) => Some(err),
             };
-
-            reader.consume(reader.buffer().len());
-            *reader.get_mut() = src;
-
-            // File event loop: read record, wrap rule event loop, endfile.
-            while self.intrp.read_record(&mut reader)? {
-                match self.drive(range.clone())? {
-                    CtrlSig::End | CtrlSig::Next => {} // read next record & run rules
-                    CtrlSig::NextFile => break,        // clean-up & read next file
-                    CtrlSig::Exit(code) => return self.end_event_loop(code).map(|_| ()),
-                }
+            if !self.begin_file_event_loop(path, err)? {
+                return Ok(true);
             }
-            self.end_file_event_loop()?;
-            *reader.get_mut() = ReadSource::None; // close file before opening next one
+            self.reader = None;
+        }
+        Ok(false)
+    }
+
+    fn prepare_to_block(&mut self) -> Result<()> {
+        if self.interactive {
+            self.flush_streams()?;
         }
         Ok(())
     }
@@ -209,18 +305,30 @@ impl<'a, 'b> AwkRt<'a, 'b> {
         // on a sync driver, draining each stream is less wasteful since it
         // doesn't incur the batched request for io_uring.
         while let Some(req) = self.intrp.flush_one() {
-            self.perform_io(&req)?;
+            self.perform_io(req)?;
         }
         Ok(())
     }
 
-    fn perform_io(&mut self, req: &IoRequest) -> Result<IoResponse> {
+    fn perform_io(&mut self, req: IoRequest) -> Result<IoResponse> {
+        if matches!(req, IoRequest::Open { .. } | IoRequest::Read { .. }) {
+            self.prepare_to_block()?;
+        }
         match req {
+            IoRequest::Open { id, source } => {
+                self.sources.insert(id, ReadSource::open(source)?);
+                Ok(IoResponse::Empty)
+            }
+            IoRequest::Read { id, mut buf } => {
+                let source = self.sources.get_mut(&id).ok_or(ErrorKind::NotFound)?;
+                let n = buf.read_from(source)?;
+                Ok(IoResponse::Read { buf, n })
+            }
             IoRequest::Write { id: StreamId::STDOUT, buf } => {
-                stdout().write_all(buf).map(|()| IoResponse::Empty)
+                stdout().write_all(&buf).map(|()| IoResponse::Empty)
             }
             IoRequest::Write { id: StreamId::STDERR, buf } => {
-                stderr().write_all(buf).map(|()| IoResponse::Empty)
+                stderr().write_all(&buf).map(|()| IoResponse::Empty)
             }
             _ => todo!(),
         }
@@ -266,18 +374,67 @@ const fn misplaced_ctrl_sig(sig: &CtrlSig, rule: &'static str) -> EventError {
     EventError::MisplacedCtrlSig { stmt, rule }
 }
 
-enum ReadSource<'a> {
-    Stdin(StdinLock<'a>),
+enum ReadSource {
+    Stdin(Stdin),
     File(File),
-    None,
+    Command(Child),
 }
 
-impl Read for ReadSource<'_> {
+impl ReadSource {
+    fn open(source: InputSource) -> Result<Self> {
+        let path = match source {
+            InputSource::File(path) => path,
+            InputSource::Command(command) => {
+                let child = shell(&command).stdout(Stdio::piped()).spawn()?;
+                return Ok(Self::Command(child));
+            }
+            InputSource::Coprocess(command) => {
+                let mut command = shell(&command);
+                let child = command.stdin(Stdio::piped()).stdout(Stdio::piped());
+                return Ok(Self::Command(child.spawn()?));
+            }
+        };
+        let file = match path {
+            FilePath::Stdin => return Ok(Self::Stdin(stdin())),
+            FilePath::Stdout => File::open("/dev/stdout"),
+            FilePath::Stderr => File::open("/dev/stderr"),
+            FilePath::Fd(fd) => duplicate_fd(fd.get()),
+            FilePath::Path(path) => File::open(path),
+        };
+        file.map(Self::File)
+    }
+}
+
+fn shell(command: &OsStr) -> Command {
+    let (program, flag) = if cfg!(windows) {
+        ("cmd", "/C")
+    } else {
+        ("/bin/sh", "-c")
+    };
+    let mut shell = Command::new(program);
+    shell.arg(flag).arg(command);
+    shell
+}
+
+#[cfg(unix)]
+fn duplicate_fd(fd: i32) -> Result<File> {
+    use std::os::fd::BorrowedFd;
+    // SAFETY: `fd` is positive, and duplicating it reports an error if it is not open.
+    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+    fd.try_clone_to_owned().map(File::from)
+}
+
+#[cfg(not(unix))]
+fn duplicate_fd(_: i32) -> Result<File> {
+    Err(ErrorKind::Unsupported.into())
+}
+
+impl Read for ReadSource {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
         match self {
             Self::File(f) => f.read(buf),
             Self::Stdin(f) => f.read(buf),
-            Self::None => Ok(0),
+            Self::Command(child) => child.stdout.as_mut().map_or(Ok(0), |f| f.read(buf)),
         }
     }
 }
