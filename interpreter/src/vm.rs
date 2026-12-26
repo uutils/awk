@@ -715,7 +715,6 @@ impl<'a> Interpreter<'a> {
                     ctx.write_reg(dest, val);
                 }
                 Instruction::StoreS { dest, ty_place, var, arg, ty } => {
-                    debug_assert!(matches!(ty_place, PlaceTy::UserVal | PlaceTy::BtInVal));
                     let val = ctx.get_val(arg, ty, metadata, Value::clone)?;
 
                     Place::new(var, ty_place).write(&mut ctx, val.clone(), metadata)?;
@@ -1546,7 +1545,11 @@ impl Place {
         match self.ty {
             PlaceTy::Reg => {
                 // SAFETY: tag is `Reg`, so `arg.reg` is the initialized field.
-                intrp.read_reg_mut(unsafe { self.arg.reg }).set(val);
+                let var = intrp.read_reg_mut(unsafe { self.arg.reg });
+                if var.is_array() {
+                    return Err(intrp.scalar_use_error(metadata));
+                }
+                var.set(val);
                 Ok(())
             }
             PlaceTy::UserVal => {
