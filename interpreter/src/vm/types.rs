@@ -17,12 +17,15 @@ use std::{
 use ahash::RandomState;
 use derive_more::{Debug, Deref, DerefMut, Display, From};
 use hashbrown::HashMap;
-use minrx::{Regex, RegexError};
+use minrx::{Match, Regex, RegexError};
 use parser::{BlobId, StaticInterner};
 use rc_vec::{RcVec, unique_rc::UniqRc};
 use smallvec::SmallVec;
 
-use crate::{ExecMode, vm::regex};
+use crate::{
+    ExecMode,
+    vm::{regex, subst::Groups},
+};
 
 #[inline(always)]
 const fn likely(b: bool) -> bool {
@@ -153,6 +156,8 @@ struct AwkStrNum {
 struct AwkRegex {
     #[debug(skip)]
     automata: [OnceCell<Regex>; 2],
+    #[debug(skip)]
+    after_byte: [OnceCell<Regex>; 2],
     src: Rc<AwkStr>,
 }
 
@@ -206,6 +211,7 @@ impl<'a> Value<'a> {
     pub fn new_regex(vec: RcVec<u8>) -> Self {
         Self(AwkValue::Regex(Rc::new(AwkRegex {
             automata: Default::default(),
+            after_byte: Default::default(),
             src: AwkStr::new_rc(RcVec::into_uniq_slice(vec)).into(),
         })))
     }
@@ -325,6 +331,56 @@ impl<'a> Value<'a> {
         match &self.0 {
             AwkValue::Regex(pattern) => pattern.automaton(mode, icase).map(Some),
             _ => Ok(None),
+        }
+    }
+
+    pub fn first_groups<'s>(
+        &self,
+        subject: &'s [u8],
+        mode: ExecMode,
+        icase: bool,
+    ) -> Result<Option<(Match, Groups<'s>)>, RegexError> {
+        let Some(regex) = self.regex(mode, icase)? else {
+            return Ok(None);
+        };
+        let captures = regex.captures(subject)?.unwrap_or_default();
+        let first = captures.first().copied().flatten();
+        Ok(first.map(|found| (found, groups_from(subject, &captures))))
+    }
+
+    pub fn later_groups<'s>(
+        &self,
+        subject: &'s [u8],
+        found: Match,
+        mode: ExecMode,
+        icase: bool,
+    ) -> Result<Groups<'s>, RegexError> {
+        let AwkValue::Regex(pattern) = &self.0 else {
+            return Ok(Groups::default());
+        };
+        let subject = &subject[found.start - 1..];
+        let captures = pattern.after_byte(mode, icase)?.captures(subject)?;
+        let captures = captures
+            .as_deref()
+            .and_then(|c| c.get(1..))
+            .unwrap_or_default();
+        debug_assert_eq!(
+            captures
+                .first()
+                .copied()
+                .flatten()
+                .map(|m| (m.start, m.end)),
+            Some((1, 1 + found.end - found.start))
+        );
+        Ok(groups_from(subject, captures))
+    }
+
+    pub fn into_text(self) -> Self {
+        match self.0 {
+            AwkValue::Float(_) | AwkValue::Int(_) | AwkValue::Bool(_) | AwkValue::Regex(_) => {
+                Self::new_string(self.to_bytes().as_ref().into())
+            }
+            _ => self,
         }
     }
 
@@ -848,6 +904,16 @@ impl Deref for AwkStr {
     }
 }
 
+fn groups_from<'s>(subject: &'s [u8], captures: &[Option<Match>]) -> Groups<'s> {
+    let mut groups = Groups::default();
+    for (group, capture) in groups.iter_mut().zip(captures) {
+        if let Some(m) = capture {
+            *group = &subject[m.start..m.end];
+        }
+    }
+    groups
+}
+
 impl AwkRegex {
     fn automaton(&self, mode: ExecMode, icase: bool) -> Result<&Regex, RegexError> {
         let slot = &self.automata[usize::from(icase)];
@@ -855,6 +921,15 @@ impl AwkRegex {
             return Ok(re);
         }
         let re = regex::automaton(self, mode, icase)?;
+        Ok(slot.get_or_init(|| re))
+    }
+
+    fn after_byte(&self, mode: ExecMode, icase: bool) -> Result<&Regex, RegexError> {
+        let slot = &self.after_byte[usize::from(icase)];
+        if let Some(re) = slot.get() {
+            return Ok(re);
+        }
+        let re = regex::automaton(&[b"^.(", &**self, b")"].concat(), mode, icase)?;
         Ok(slot.get_or_init(|| re))
     }
 }

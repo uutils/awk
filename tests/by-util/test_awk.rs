@@ -3306,13 +3306,114 @@ fn invalid_sub_calls_fail() {
         r#"a[1][1]; sub(a[1], "b", x)"#,
         "a[1][1]; gsub(/a/, a[1], x)",
         r#"a[1][1]; sub(/a/, "b", a[1])"#,
+        r#"a[1]; print gensub(/a/, "b", "g", a)"#,
+        r#"a[1][1]; print gensub(a[1], "b", "g", "a")"#,
+        r#"a[1][1]; print gensub(/a/, a[1], "g", "a")"#,
+        r#"a[1][1]; print gensub(/a/, "b", a[1], "a")"#,
+        r#"a[1][1]; print gensub(/a/, "b", "g", a[1])"#,
         "sub(/a/)",
         r#"gsub(/a/, "b", x, 1)"#,
+        r#"print gensub(/a/, "b")"#,
     ] {
         ucmd()
             .arg(format!("BEGIN {{ {body} }}"))
             .fails()
             .no_stdout()
             .stderr_does_not_contain("panicked");
+    }
+}
+
+#[test]
+fn gensub_replaces_the_chosen_matches() {
+    for (how, expected) in [
+        (r#""g""#, "XXX"),
+        (r#""Gx""#, "XXX"),
+        ("1", "Xaa"),
+        ("2", "aXa"),
+        ("4", "aaa"),
+        ("2.9", "aXa"),
+        ("0.5", "Xaa"),
+        (r#""2x""#, "aXa"),
+        ("1e30", "aaa"),
+        (r#""+nan""#, "aaa"),
+        (r#""-nan""#, "aaa"),
+    ] {
+        let body = format!(r#"print gensub(/a/, "X", {how}, "aaa")"#);
+        check_begin(&[], &[(&body, expected)]);
+    }
+    check_begin(
+        &[],
+        &[
+            (r#"print gensub(/x*/, "-", 2, "abc")"#, "a-bc"),
+            (r#"print gensub(/x*/, "-", 4, "abc")"#, "abc-"),
+            (r#"print gensub(/b*/, "-", 2, "abc")"#, "a-c"),
+            (r#"print gensub(/b*/, "-", 3, "abc")"#, "ab-c"),
+            (r#"print gensub(/b*/, "-", 4, "abc")"#, "abc-"),
+            (r#"$0 = "aa"; print gensub(/a/, "b", "g"), $0"#, "bb aa"),
+            (
+                r#"$0 = "a b"; $2 = "a"; print gensub(/a/, "b", "g"); print gensub(/z/, "b", "g")"#,
+                "b b\na a",
+            ),
+            (r#"s = "aa"; print gensub("a", "b", "g", s), s"#, "bb aa"),
+            (r#"print typeof(gensub(/z/, "b", "g", 12))"#, "string"),
+            (r#"print typeof(gensub(/z/, "b", "g", @/a/))"#, "string"),
+            (r#"print typeof(gensub(/z/, "b", "g", x))"#, "unassigned"),
+            (
+                r#"IGNORECASE = 1; print gensub(/A/, "q", "g", "aAa")"#,
+                "qqq",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn gensub_replacement_groups_and_backslashes() {
+    check_begin(
+        &[],
+        &[
+            (
+                r#"print gensub(/(a)(b)?/, "[\\1|\\2|\\3|\\0|&]", "g", "abac")"#,
+                "[a|b||ab|ab][a|||a|a]c",
+            ),
+            (
+                r#"print gensub(/([a-z]+) ([a-z]+)/, "\\2 \\1", "g", "a b, c d")"#,
+                "b a, d c",
+            ),
+            (r#"print gensub(/(b)/, "<\\1>", 2, "abcb")"#, "abc<b>"),
+            (r#"print gensub(/(b)/, "<\\1>", "g", "éb")"#, "é<b>"),
+            (
+                r#"print gensub(/x*(b?)/, "<\\1>", "g", "abc")"#,
+                "<>a<b>c<>",
+            ),
+            (r#"print gensub(/a|(b)/, "<\\1>", "g", "ab")"#, "<><b>"),
+            (
+                r#"print gensub(/(\<a)/, "[\\1]", "g", "aaa a")"#,
+                "[a]aa [a]",
+            ),
+            (
+                r#"print gensub(/(\Ba)/, "[\\1]", "g", "aaa a")"#,
+                "a[a][a] a",
+            ),
+            (r#"print gensub(/(^a|b)/, "[\\1]", "g", "aab")"#, "[a]a[b]"),
+            (r#"print gensub(/(a$|b)/, "[\\1]", "g", "aba")"#, "a[b][a]"),
+            (
+                r#"print gensub(/(b)/, "[\\1]", "g", "a\0b\nb")"#,
+                "a\0[b]\n[b]",
+            ),
+        ],
+    );
+    for (repl, expected) in [
+        (r"\&", "a&b"),
+        (r"\\&", r"a\Xb"),
+        (r"\\\&", r"a\&b"),
+        (r"\q", "aqb"),
+        (r"\\q", r"a\qb"),
+        (r"\\1", r"a\1b"),
+        (r"x\", r"ax\b"),
+        (r"\\\", r"a\\b"),
+    ] {
+        let literal = repl.replace('\\', r"\\");
+        let body = format!(r#"print gensub(/X/, "{literal}", "g", "aXb")"#);
+        check_begin(&[], &[(&body, expected)]);
     }
 }

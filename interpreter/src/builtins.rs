@@ -102,14 +102,13 @@ impl<'a> Interpreter<'a> {
                 let v = &require_args(args, 1, 1)?[0];
                 Ok(Value::new_int(v.is_array() as i32))
             }
-            BuiltinFunction::Sub | BuiltinFunction::Gsub => {
-                unreachable!("handled in the VM, since they write to their target")
+            BuiltinFunction::Sub | BuiltinFunction::Gsub | BuiltinFunction::Gensub => {
+                unreachable!("handled in the VM, which has the compiled regexes")
             }
             // Placeholders — call glue and dispatch exist; bodies come later.
             BuiltinFunction::Split
             | BuiltinFunction::Match
             | BuiltinFunction::Sprintf
-            | BuiltinFunction::Gensub
             | BuiltinFunction::Patsplit
             | BuiltinFunction::Close
             | BuiltinFunction::Fflush

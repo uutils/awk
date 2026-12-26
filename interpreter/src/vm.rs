@@ -21,6 +21,7 @@ mod tests;
 pub mod types;
 
 use std::{
+    iter,
     mem::{self, MaybeUninit},
     ops::Range,
     vec::Vec as StdVec,
@@ -28,7 +29,7 @@ use std::{
 
 use bumpalo::{Bump, collections::Vec};
 use hashbrown::HashMap;
-use minrx::RegexError;
+use minrx::{Match, RegexError};
 use parser::{
     AriadneSpan, BuiltinFunction, Command, FileCache, Identifier, MetaId, MetadataStore,
     Redirection, Span, StaticInterner, Variable,
@@ -593,6 +594,10 @@ impl<'a> Interpreter<'a> {
                     };
                     self.write_reg(dest, count as f64);
                 }
+                Instruction::IntrinsicCall { dest, start, end, fun: BuiltinFunction::Gensub } => {
+                    let val = self.gensub(start..end, metadata)?;
+                    self.write_reg(dest, val);
+                }
                 Instruction::PlacingCall { dest, start, end, place, ty, fun } => {
                     self.scalar_args(start..end, 2, 2, metadata)?;
                     let target = self.get_val(place, *ty, metadata, Value::clone)?;
@@ -735,7 +740,7 @@ impl<'a> Interpreter<'a> {
     ) -> Result<(usize, Option<Value<'a>>)> {
         let mut out = RcVec::new();
         let count = self
-            .substitute_into(fun, args, &target.to_bytes(), &mut out)
+            .sub_into(fun, args, &target.to_bytes(), &mut out)
             .map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))?;
         let new = (count > 0).then(|| {
             if target.is_regex() {
@@ -756,7 +761,7 @@ impl<'a> Interpreter<'a> {
         let mut out = mem::take(&mut self.subst_buf);
         out.clear();
         let record = mem::take(&mut self.record);
-        let count = self.substitute_into(fun, args, record.raw(), &mut out);
+        let count = self.sub_into(fun, args, record.raw(), &mut out);
         self.record = record;
         if let Ok(1..) = count {
             self.record.swap_raw(&mut out);
@@ -765,20 +770,43 @@ impl<'a> Interpreter<'a> {
         count.map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))
     }
 
-    fn substitute_into(
+    fn gensub(&mut self, args: Range<Reg>, metadata: &[MetaId]) -> Result<Value<'a>> {
+        let start = args.start;
+        let args = self.scalar_args(args, 3, 4, metadata)?;
+        let how = &args[2];
+        let which = match (how.as_str(), how.to_num()) {
+            (Some([b'g' | b'G', ..]), _) if !how.is_regex() => Which::All,
+            (_, n) if n.is_nan() => Which::Nth(u64::MAX),
+            (_, n) => Which::Nth(n.max(1.) as u64),
+        };
+        let target = args.get(3).cloned();
+
+        let mut out = RcVec::new();
+        let record = mem::take(&mut self.record);
+        let subject = match &target {
+            Some(target) => target.to_bytes(),
+            None => record.raw().into(),
+        };
+        let count = self.substitute_into(start, Escapes::Gensub, which, &subject, &mut out);
+        drop(subject);
+        self.record = record;
+
+        match (count, target) {
+            (Ok(1..), _) => Ok(Value::new_string(out)),
+            (Ok(0), Some(target)) => Ok(target.into_text()),
+            (Ok(0), None) => self.record.get_val(0, &mut self.symbols, self.mode),
+            (Err(e), _) => Err(e),
+        }
+        .map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))
+    }
+
+    fn sub_into(
         &mut self,
         fun: BuiltinFunction,
         args: Reg,
         subject: &[u8],
         out: &mut impl VecAdaptor<u8>,
     ) -> Result<usize, RegexError> {
-        let pattern = self.read_reg(args).clone();
-        let pattern = self.regex_for(pattern);
-        let icase = self.symbols.ignore_case(self.mode);
-        let Some(regex) = pattern.regex(self.mode, icase)? else {
-            unreachable!("`regex_for` returns a regex")
-        };
-
         let escapes = if self.mode == ExecMode::Posix {
             Escapes::Posix
         } else {
@@ -789,9 +817,47 @@ impl<'a> Interpreter<'a> {
         } else {
             Which::All
         };
+        self.substitute_into(args, escapes, which, subject, out)
+    }
+
+    fn substitute_into(
+        &mut self,
+        args: Reg,
+        escapes: Escapes,
+        which: Which,
+        subject: &[u8],
+        out: &mut impl VecAdaptor<u8>,
+    ) -> Result<usize, RegexError> {
+        let pattern = self.read_reg(args).clone();
+        let pattern = self.regex_for(pattern);
+        let mode = self.mode;
+        let icase = self.symbols.ignore_case(mode);
         let replacement = self.read_reg(Reg(args.0 + 1)).to_bytes();
         let replacement = Replacement::parse(&replacement, escapes);
-        Ok(subst::substitute(regex, &replacement, which, subject, out)?)
+
+        let Some(regex) = pattern.regex(mode, icase)? else {
+            unreachable!("`regex_for` returns a regex")
+        };
+        if !replacement.has_groups() {
+            let groups_of = |m: Match| Ok(subst::no_groups(&subject[m.start..m.end]));
+            let matches = regex.find_iter(subject);
+            return subst::substitute(matches, &replacement, which, subject, groups_of, out);
+        }
+
+        let Some((first, groups)) = pattern.first_groups(subject, mode, icase)? else {
+            return Ok(0);
+        };
+        let rest = regex.find_iter(subject);
+        let rest = rest.skip_while(|m| matches!(m, Ok(m) if *m == first));
+        let matches = iter::once(Ok(first)).chain(rest);
+        let groups_of = |m| {
+            if m == first {
+                Ok(groups)
+            } else {
+                pattern.later_groups(subject, m, mode, icase)
+            }
+        };
+        subst::substitute(matches, &replacement, which, subject, groups_of, out)
     }
 
     fn regex_for(&mut self, pattern: Value<'a>) -> Value<'a> {
