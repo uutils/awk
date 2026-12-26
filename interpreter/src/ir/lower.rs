@@ -689,12 +689,7 @@ impl<'a> CodeGen<'a> {
                             TypedPlace::new_var(this, &array.0).into_place()
                         } else {
                             // Copy to-be-tested array into a register.
-                            this.resolve_array_place(dest, array, |this, arg, ty, range| {
-                                let (start, end) = range;
-                                let instr = Instruction::IndexA { dest, arg, start, end, ty };
-                                this.emit(instr);
-                            });
-                            TypedPlace::new_reg(dest).into_place()
+                            this.load_subarray(dest, array).into_place()
                         };
 
                         if let [test] = test.as_slice() {
@@ -882,10 +877,7 @@ impl<'a> CodeGen<'a> {
             let (arg, ty) = TypedPlace::new_var(self, var).into_place();
             self.emit(Instruction::ForInKeys { dest, arg, ty });
         } else {
-            self.resolve_array_place(dest, array, |this, arg, ty, (start, end)| {
-                this.emit(Instruction::IndexA { dest, arg, start, end, ty });
-            });
-            let (arg, ty) = TypedPlace::new_reg(dest).into_place();
+            let (arg, ty) = self.load_subarray(dest, array).into_place();
             self.emit(Instruction::ForInKeys { dest, arg, ty });
         }
     }
@@ -893,6 +885,13 @@ impl<'a> CodeGen<'a> {
     fn load_chained_index(&mut self, dest: Reg, place: &ArrayPlace) -> TypedPlace {
         self.resolve_array_place(dest, place, |this, arg, ty, (start, end)| {
             this.emit(Instruction::IndexS { dest, arg, start, end, ty });
+        });
+        TypedPlace::new_reg(dest)
+    }
+
+    fn load_subarray(&mut self, dest: Reg, place: &ArrayPlace) -> TypedPlace {
+        self.resolve_array_place(dest, place, |this, arg, ty, (start, end)| {
+            this.emit(Instruction::IndexA { dest, arg, start, end, ty });
         });
         TypedPlace::new_reg(dest)
     }
@@ -1147,6 +1146,10 @@ impl<'a> CodeGen<'a> {
                 } else if let (RtType::Regex, Expr::Leaf(Atom::Regex(r), _)) = (rt_ty, arg) {
                     let (arg, ty) = TypedArg::new_cnt(this, Value::new_regex_ref(*r)).into_arg();
                     this.emit(Instruction::CopyS { dest, arg, ty });
+                } else if let (RtType::Array, Expr::Node(node, metadata)) = (rt_ty, arg)
+                    && let ExprNode::ArrayIndex(place) = node.as_ref()
+                {
+                    this.with_metadata(*metadata).load_subarray(dest, place);
                 } else {
                     this.lower_expr_into(arg, dest);
                 }
