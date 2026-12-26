@@ -2998,3 +2998,42 @@ fn invalid_dynamic_regex_fails() {
         .arg(r#"BEGIN { print ("a" ~ "(") }"#)
         .fails_with_code(2);
 }
+
+fn check_begin(options: &[&str], cases: &[(&str, &str)]) {
+    for (body, expected) in cases {
+        ucmd()
+            .args(options)
+            .arg(format!("BEGIN {{ {body} }}"))
+            .succeeds()
+            .stdout_only(format!("{expected}\n"));
+    }
+}
+
+#[test]
+fn ignorecase_applies_to_regex_matching() {
+    check_begin(
+        &[],
+        &[
+            (
+                r#"IGNORECASE = 1; print "ABC" ~ /b/, "ABC" ~ "b", "ABC" !~ /b/"#,
+                "1 1 0",
+            ),
+            (
+                r#"for (i = 0; i < 4; i++) { IGNORECASE = i % 2; printf "%d", "A" ~ /a/ } print """#,
+                "0101",
+            ),
+            (
+                r#"IGNORECASE = "0"; print "A" ~ /a/; IGNORECASE = ""; print "A" ~ /a/"#,
+                "1\n0",
+            ),
+        ],
+    );
+    check_begin(
+        &["-v", "IGNORECASE=0"],
+        &[(r#"print "A" ~ /a/, IGNORECASE"#, "0 0")],
+    );
+    check_begin(
+        &["--traditional"],
+        &[(r#"IGNORECASE = 1; print "A" ~ /a/"#, "0")],
+    );
+}

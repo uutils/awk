@@ -664,8 +664,11 @@ impl<'a> Interpreter<'a> {
         let pattern = self.get_val(rhs, tyr, metadata, Value::clone)?;
         let pattern = self.regex_for(pattern);
         let mode = self.mode;
-        self.get_val(lhs, tyl, metadata, |lhs| lhs.matches_regex(&pattern, mode))?
-            .map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))
+        let icase = self.symbols.ignore_case(mode);
+        self.get_val(lhs, tyl, metadata, |lhs| {
+            lhs.matches_regex(&pattern, mode, icase)
+        })?
+        .map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))
     }
 
     fn regex_for(&mut self, pattern: Value<'a>) -> Value<'a> {
