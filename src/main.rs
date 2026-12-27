@@ -166,15 +166,25 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
                 unimplemented!("Concurrency in wasm is unsupported at the moment!")
             }
             _ => {
-                let dispatch =
-                    event::ReactiveDispatch::new(intrp.stdout_stream(), intrp.stderr_stream())?;
+                let dispatch = event::ReactiveDispatch::new(
+                    intrp.stdin_stream(),
+                    intrp.stdout_stream(),
+                    intrp.stderr_stream(),
+                )?;
                 let driver = event::AsyncDriver::new(dispatch);
                 let mut rt = AwkRt::new(&mut intrp, bc, &args.read_queue, driver, diagnostics);
                 rt.main_event_loop()
             }
         }
     } else {
-        AwkRt::new(&mut intrp, bc, &args.read_queue, SyncDriver, diagnostics).main_event_loop()
+        AwkRt::new(
+            &mut intrp,
+            bc,
+            &args.read_queue,
+            SyncDriver::default(),
+            diagnostics,
+        )
+        .main_event_loop()
     };
 
     if let Err(err) = res {

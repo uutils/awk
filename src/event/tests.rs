@@ -3,7 +3,7 @@
 // For the full copyright and license information, please view the LICENSE
 // files that was distributed with this source code.
 
-use std::{cell::RefCell, collections::VecDeque, io, mem::take, rc::Rc};
+use std::{cell::RefCell, collections::VecDeque, fs::File, io, mem::take, rc::Rc};
 
 use bumpalo::Bump;
 use interpreter::{CodeGen, ExecMode, Interpreter};
@@ -42,6 +42,10 @@ impl MockDispatch {
 }
 
 impl IoDispatch for MockDispatch {
+    fn register_file(&mut self, _id: StreamId, _file: File) {}
+
+    fn unregister(&mut self, _id: StreamId) {}
+
     fn submit(&mut self, req: IoRequest, task: Option<TaskId>) {
         let IoRequest::Write { id, buf } = req else {
             panic!("unexpected request: {req:?}");
