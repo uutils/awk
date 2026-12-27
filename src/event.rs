@@ -8,7 +8,8 @@ use std::{
     convert::Infallible,
     fs::File,
     io::{self, BufRead, BufReader, IsTerminal, Read, Result, StdinLock, Write, stderr, stdin},
-    mem::{self, ManuallyDrop},
+    mem,
+    ops::DerefMut,
     path::Path,
     process::exit,
 };
@@ -60,7 +61,7 @@ impl<'a, 'b> AwkRt<'a, 'b> {
     ) -> Self {
         let spawned = VecDeque::new();
         let main_task = intrp.spawn(CodeRange::default());
-        intrp.set_stdout_tty(stdout().is_terminal());
+        intrp.set_stdout_tty(io::stdout().is_terminal());
         Self { intrp, spawned, main_task, bc, queue, diagnostics }
     }
 
@@ -284,18 +285,56 @@ fn cycle<T>(queue: &mut VecDeque<T>, value: &mut T) {
     }
 }
 
+/// Returns an unbuffered handle to stdout.
 #[inline]
-fn stdout() -> ManuallyDrop<File> {
+fn stdout() -> impl DerefMut<Target: Write + Sized> {
     cfg_select! {
-        windows => {
-            use std::os::windows::io::{AsRawHandle, FromRawHandle};
-            // SAFETY: stdout handle stays open; ManuallyDrop never closes it (assumes it is valid).
-            ManuallyDrop::new(unsafe { File::from_raw_handle(io::stdout().as_raw_handle()) })
-        }
-        _ => {
-            use std::os::fd::{AsRawFd, FromRawFd};
+        any(unix, target_os = "wasi") => {
+            use std::{
+                mem::ManuallyDrop,
+                os::fd::{AsRawFd, FromRawFd},
+            };
+
             // SAFETY: fd 1 stays open; ManuallyDrop never closes it (assumes it was open at start).
             ManuallyDrop::new(unsafe { File::from_raw_fd(io::stdout().as_raw_fd()) })
+        }
+        _ => {
+            use std::ops::Deref;
+
+            struct RawStdout(io::StdoutLock<'static>);
+
+            impl Write for RawStdout {
+                fn write(&mut self, buf: &[u8]) -> Result<usize> {
+                    let n = self.0.write(buf)?;
+                    self.0.flush()?;
+                    Ok(n)
+                }
+
+                fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+                    self.0.write_all(buf)?;
+                    self.0.flush()
+                }
+
+                fn flush(&mut self) -> Result<()> {
+                    self.0.flush()
+                }
+            }
+
+            impl Deref for RawStdout {
+                type Target = Self;
+
+                fn deref(&self) -> &Self {
+                    self
+                }
+            }
+
+            impl DerefMut for RawStdout {
+                fn deref_mut(&mut self) -> &mut Self {
+                    self
+                }
+            }
+
+            RawStdout(io::stdout().lock())
         }
     }
 }
