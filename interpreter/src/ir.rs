@@ -125,6 +125,7 @@ pub enum Instruction {
     GetlineFile { dest: Reg, lhs: Arg, rhs: Arg, tyl: PlaceTy, tyr: ArgTy },
     GetlinePipe { dest: Reg, lhs: Arg, rhs: Arg, tyl: PlaceTy, tyr: ArgTy },
     GetlineCoproc { dest: Reg, lhs: Arg, rhs: Arg, tyl: PlaceTy, tyr: ArgTy },
+    ReadRecord,
 
     // Traps
     Exit { arg: Arg, ty: ArgTy },
@@ -511,7 +512,11 @@ impl Display for Instruction {
             | Self::SpawnUserTask { dest, start, end, name } => {
                 write!(f, "{op} {dest}, {name}, {start}..{end}")
             }
-            Self::Next | Self::NextFile | Self::ReturnUnassigned | Self::ExitKeep => {
+            Self::Next
+            | Self::NextFile
+            | Self::ReturnUnassigned
+            | Self::ExitKeep
+            | Self::ReadRecord => {
                 write!(f, "{op}")
             }
             Self::ForInKeys { dest, arg, ty } => {
@@ -597,6 +602,7 @@ impl Instruction {
             Self::GetlineFile { .. } => "glf",
             Self::GetlinePipe { .. } => "glp",
             Self::GetlineCoproc { .. } => "glc",
+            Self::ReadRecord => "rrec",
         }
     }
 }
