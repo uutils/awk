@@ -15,16 +15,15 @@ use std::{
 
 use bumpalo::{Bump, collections::Vec};
 use parser::{
-    ArrayPlace, Ast, Atom, BinaryOperator, BinaryPlaceOperator, Body, Command, Expr, ExprNode,
-    Function as AstFunction, FunctionTable, Getline, Identifier, MetaId, Place, PlacingFunction,
-    Rule, RulePattern, SimpleStatement, Statement, StaticInterner, UnaryOperator,
+    AriadneSpan, ArrayPlace, Ast, Atom, BinaryOperator, BinaryPlaceOperator, Body, Command, Expr,
+    ExprNode, Function as AstFunction, FunctionTable, Getline, Identifier, MetaId, Place,
+    PlacingFunction, Rule, RulePattern, SimpleStatement, Statement, StaticInterner, UnaryOperator,
     UnaryPlaceOperator, Variable,
 };
 use smallvec::SmallVec;
 
-use crate::LoweringError;
 use crate::{
-    CodeRange,
+    CodeRange, LoweringError,
     ir::{
         Arg, ConstNonLocal, Instruction, IxWidth, Label, PlaceTy, Reg, RegWidth, UserNonLocal,
         lower::utils::{
@@ -34,12 +33,10 @@ use crate::{
     },
     vm::{Consts, Function, SymbolTable, types::Value},
 };
-use parser::AriadneSpan;
 
 #[derive(Debug)]
 pub struct Bytecode<'a> {
     pub code: Vec<'a, Instruction>,
-    pub functions: SymbolTable<'a>,
     pub metadata: StdVec<MetaId>,
     pub(crate) funs_label: Label,
     pub(crate) begin_label: Label,
@@ -1281,7 +1278,6 @@ impl<'a> Bytecode<'a> {
     fn with_capacity_in(cap: usize, arena: &'a Bump) -> Self {
         Self {
             code: Vec::with_capacity_in(cap, arena),
-            functions: SymbolTable::new_in(arena),
             metadata: StdVec::with_capacity(cap),
             begin_label: Label(0),
             begin_file_label: Label(0),
