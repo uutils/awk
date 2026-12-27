@@ -1297,3 +1297,205 @@ fn joining_task_without_explicit_return_value_succeeds() {
         expect_terminal(intrp.poll(main, bc));
     });
 }
+
+fn collect_sans_io_records(
+    intrp: &mut Interpreter,
+    bc: &Bytecode,
+    input: &[u8],
+    chunk_size: usize,
+) -> Vec<(String, String)> {
+    let mut t = intrp.spawn(bc.begin_code());
+    expect_terminal(intrp.poll(t, bc));
+
+    let stdin = intrp.select_stdin().expect("stdin open");
+    let mut chunks = input.chunks(chunk_size.max(1));
+    let mut records = Vec::new();
+    loop {
+        t.recycle(intrp, bc.rules_code());
+        loop {
+            match intrp.poll(t, bc).unwrap() {
+                Signal::Terminal(CtrlSig::End, None) => {
+                    let rec = String::from_utf8(intrp.record.raw().to_vec()).unwrap();
+                    let rt = intrp.symbols.rt.to_string();
+                    records.push((rec, rt));
+                    break;
+                }
+                Signal::Terminal(CtrlSig::NextFile, None) => return records,
+                Signal::Suspend(IoRequest::Read { id, mut buf }) => {
+                    assert_eq!(id, stdin);
+                    assert!(buf.capacity() >= 8 * 1024);
+                    if let Some(chunk) = chunks.next() {
+                        buf.extend_from_slice(chunk);
+                    }
+                    assert_eq!(intrp.complete_read(id, Ok(buf)), Some(t));
+                }
+                other => panic!("unexpected poll signal: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn read_record_splits_across_arbitrary_chunk_boundaries() {
+    for chunk_size in [1, 2, 3, 7, 64] {
+        with_vm(r#"BEGIN { RS = "🤪" } {}"#, |intrp, bc| {
+            let got =
+                collect_sans_io_records(intrp, bc, "alpha🤪beta🤪gamma".as_bytes(), chunk_size);
+            assert_eq!(
+                got,
+                vec![
+                    ("alpha".into(), "🤪".into()),
+                    ("beta".into(), "🤪".into()),
+                    ("gamma".into(), String::new()),
+                ],
+            );
+        });
+
+        with_vm(r#"BEGIN { RS = "\n+" } {}"#, |intrp, bc| {
+            let got = collect_sans_io_records(intrp, bc, b"a\n\n\nb\n\nc", chunk_size);
+            assert_eq!(
+                got,
+                vec![
+                    ("a".into(), "\n\n\n".into()),
+                    ("b".into(), "\n\n".into()),
+                    ("c".into(), String::new()),
+                ],
+            );
+        });
+
+        with_vm(r#"BEGIN { RS = "" } {}"#, |intrp, bc| {
+            let got = collect_sans_io_records(intrp, bc, b"\n\n\na\nb\n\n\nc\n", chunk_size);
+            assert_eq!(
+                got,
+                vec![("a\nb".into(), "\n\n\n".into()), ("c".into(), "\n".into()),],
+            );
+        });
+    }
+}
+
+#[test]
+fn read_record_reuses_and_lends_input_buffer() {
+    with_vm("{}", |intrp, bc| {
+        let stdin = intrp.select_stdin().unwrap();
+        let mut t = intrp.spawn(bc.rules_code());
+
+        let Signal::Suspend(IoRequest::Read { id, mut buf }) = intrp.poll(t, bc).unwrap() else {
+            panic!("expected initial Read");
+        };
+        assert_eq!(id, stdin);
+        let id1 = (buf.as_ptr(), buf.capacity());
+        buf.extend_from_slice(b"only\npart");
+        assert_eq!(intrp.complete_read(id, Ok(buf)), Some(t));
+
+        assert!(matches!(
+            intrp.poll(t, bc).unwrap(),
+            Signal::Terminal(CtrlSig::End, None),
+        ));
+        assert_eq!(intrp.record.raw(), b"only");
+
+        t.recycle(intrp, bc.rules_code());
+        let Signal::Suspend(IoRequest::Read { id, buf: buf2 }) = intrp.poll(t, bc).unwrap() else {
+            panic!("expected second Read");
+        };
+        assert_eq!(id, stdin);
+        assert_eq!((buf2.as_ptr(), buf2.capacity()), id1);
+        assert_eq!(buf2, b"part");
+    });
+}
+
+#[test]
+fn read_record_resets_scan_cursor_when_rs_changes_mid_read() {
+    with_vm("{}", |intrp, bc| {
+        let stdin = intrp.select_stdin().unwrap();
+        let t = intrp.spawn(bc.rules_code());
+
+        let Signal::Suspend(IoRequest::Read { id, mut buf }) = intrp.poll(t, bc).unwrap() else {
+            panic!("expected initial Read");
+        };
+        assert_eq!(id, stdin);
+        buf.extend_from_slice(b"first:second");
+        assert_eq!(intrp.complete_read(id, Ok(buf)), Some(t));
+
+        // No `\n` yet, so the scan cursor advances past `first:second`.
+        let Signal::Suspend(IoRequest::Read { id, buf: buf2 }) = intrp.poll(t, bc).unwrap() else {
+            panic!("expected second Read");
+        };
+
+        // Changing `RS` mid-read must reset the scan cursor and find `:` in the
+        // already-buffered chunk.
+        intrp.symbols.rs = crate::vm::types::Value::new_str(b":");
+        assert_eq!(intrp.complete_read(id, Ok(buf2)), Some(t));
+        assert!(matches!(
+            intrp.poll(t, bc).unwrap(),
+            Signal::Terminal(CtrlSig::End, None),
+        ));
+        assert_eq!(intrp.record.raw(), b"first");
+        assert_eq!(intrp.symbols.rt.to_string(), ":");
+    });
+}
+
+#[test]
+fn stale_read_completion_does_not_land_in_reused_stream_slot() {
+    with_vm("{}", |intrp, bc| {
+        let s1 = intrp.open_input_stream();
+        let mut t = intrp.spawn(bc.rules_code());
+
+        let Signal::Suspend(IoRequest::Read { id, buf: mut buf1 }) = intrp.poll(t, bc).unwrap()
+        else {
+            panic!("expected Read on s1");
+        };
+        assert_eq!(id, s1);
+
+        // Close s1 and open s2, reusing the freed slot with a new generation.
+        t.recycle(intrp, bc.rules_code());
+        intrp.close_input_stream(s1);
+        let s2 = intrp.open_input_stream();
+        assert_eq!(s1.slot(), s2.slot());
+        assert_ne!(s1, s2);
+
+        let Signal::Suspend(IoRequest::Read { id: id2, buf: mut buf2 }) = intrp.poll(t, bc).unwrap()
+        else {
+            panic!("expected Read on s2");
+        };
+        assert_eq!(id2, s2);
+
+        // Late completion for s1 must be ignored and must not wake t or corrupt s2.
+        buf1.extend_from_slice(b"stale\n");
+        assert_eq!(intrp.complete_read(s1, Ok(buf1)), None);
+
+        buf2.extend_from_slice(b"fresh\n");
+        assert_eq!(intrp.complete_read(s2, Ok(buf2)), Some(t));
+        assert!(matches!(
+            intrp.poll(t, bc).unwrap(),
+            Signal::Terminal(CtrlSig::End, None),
+        ));
+        assert_eq!(intrp.record.raw(), b"fresh");
+    });
+}
+
+#[test]
+fn abort_live_tasks_clears_read_waiter() {
+    with_vm("{}", |intrp, bc| {
+        let stdin = intrp.select_stdin().unwrap();
+        let bg = intrp.spawn(bc.rules_code());
+        intrp.tasks[bg.0].state = super::TaskState::Running;
+
+        let Signal::Suspend(IoRequest::Read { id, mut buf }) = intrp.poll(bg, bc).unwrap() else {
+            panic!("expected Read on stdin");
+        };
+        assert_eq!(id, stdin);
+
+        intrp.abort_live_tasks();
+
+        let root = intrp.spawn(bc.rules_code());
+        assert!(matches!(intrp.poll(root, bc).unwrap(), Signal::Wait));
+
+        buf.extend_from_slice(b"ok\n");
+        assert_eq!(intrp.complete_read(stdin, Ok(buf)), Some(root));
+        assert!(matches!(
+            intrp.poll(root, bc).unwrap(),
+            Signal::Terminal(CtrlSig::End, None),
+        ));
+        assert_eq!(intrp.record.raw(), b"ok");
+    });
+}

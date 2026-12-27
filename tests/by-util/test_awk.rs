@@ -3103,3 +3103,232 @@ fn concurrent_eof_join_cycle_deadlocks() {
         .fails_with_code(2)
         .stderr_contains("fatal: all tasks are blocked");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_tasks_progress_while_input_blocks() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::{Command, Stdio},
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
+
+    let prog = r#"
+        function worker(x) {
+            printf "w1:%s%8200s\n", x, ""
+            printf "w2:%s%8200s\n", x, ""
+        }
+        { @concurrent worker($0) }
+    "#;
+
+    let mut child = Command::new(crate::TESTS_BINARY)
+        .arg(prog)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut child_in = child.stdin.take().unwrap();
+    let child_out = child.stdout.take().unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut lines = BufReader::new(child_out).lines();
+        while let Some(Ok(line)) = lines.next() {
+            let tag = line.trim_end().to_string();
+            if tx.send(tag).is_err() {
+                break;
+            }
+        }
+    });
+
+    child_in.write_all(b"rec1\n").unwrap();
+    child_in.flush().unwrap();
+
+    let first = rx.recv_timeout(Duration::from_secs(2));
+    let second = rx.recv_timeout(Duration::from_secs(2));
+    if first.is_err() || second.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "background task stalled while stdin was blocked: first={first:?}, second={second:?}"
+        );
+    }
+    assert_eq!(first.unwrap(), "w1:rec1");
+    assert_eq!(second.unwrap(), "w2:rec1");
+
+    child_in.write_all(b"rec2\n").unwrap();
+    drop(child_in);
+
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "w1:rec2");
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "w2:rec2");
+    assert!(child.wait().unwrap().success());
+    reader.join().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_exit_while_input_blocks_does_not_hang() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
+
+    let prog = r#"
+        function stopper() { yield(); print "stopping"; exit 0 }
+        { @concurrent stopper() }
+    "#;
+
+    let mut child = Command::new(crate::TESTS_BINARY)
+        .arg(prog)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut child_in = child.stdin.take().unwrap();
+    child_in.write_all(b"trigger\n").unwrap();
+    child_in.flush().unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let waiter = thread::spawn(move || {
+        let out = child.wait_with_output().unwrap();
+        let _ = tx.send(out);
+    });
+
+    let Ok(out) = rx.recv_timeout(Duration::from_secs(2)) else {
+        panic!("child hung waiting on open stdin after concurrent exit");
+    };
+    drop(child_in);
+    waiter.join().unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"stopping\n");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_end_deadlock_while_input_blocks_does_not_hang() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
+
+    let prog = r"
+        function stop() { yield(); exit 0 }
+        function a() { return join(tb) }
+        function b() { return join(ta) }
+        { @concurrent stop() }
+        END {
+            ta = @concurrent a()
+            tb = @concurrent b()
+        }
+    ";
+
+    let mut child = Command::new(crate::TESTS_BINARY)
+        .arg(prog)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut child_in = child.stdin.take().unwrap();
+    child_in.write_all(b"trigger\n").unwrap();
+    child_in.flush().unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let waiter = thread::spawn(move || {
+        let out = child.wait_with_output().unwrap();
+        let _ = tx.send(out);
+    });
+
+    let Ok(out) = rx.recv_timeout(Duration::from_secs(2)) else {
+        drop(child_in);
+        let _ = waiter.join();
+        panic!("child hung on END join cycle while abandoned stdin read was blocked");
+    };
+    drop(child_in);
+    waiter.join().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("fatal: all tasks are blocked"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn repeated_stdin_operand_is_eof_after_first() {
+    let ts = uutests::util::TestScenario::new("awk");
+    ts.fixtures.write("mid.txt", "1\n2\n");
+    let mut stdin_data = String::from("a\n");
+    stdin_data.push_str(&"x\n".repeat(5000));
+    ts.cmd(crate::TESTS_BINARY)
+        .args(&[
+            r#"NR == 1 { print "first:", $0; nextfile } { print FILENAME, NR, FNR, $0 }"#,
+            "-",
+            "mid.txt",
+            "-",
+        ])
+        .pipe_in(stdin_data)
+        .succeeds()
+        .stdout_only("first: a\nmid.txt 2 1 1\nmid.txt 3 2 2\n");
+}
+
+#[test]
+fn rs_empty_newline_only_input_keeps_nr_and_rt() {
+    ucmd()
+        .arg(r#"BEGIN { RS = "" } END { print NR, FNR, "[" $0 "]", length(RT) }"#)
+        .pipe_in("\n\n\n")
+        .succeeds()
+        .stdout_only("0 0 [] 0\n");
+
+    let ts = uutests::util::TestScenario::new("awk");
+    ts.fixtures.write("f1.txt", "a\n\n\n");
+    ts.fixtures.write("f2.txt", "");
+    ts.cmd(crate::TESTS_BINARY)
+        .args(&[
+            r#"BEGIN { RS = "" } END { print NR, FNR, "[" $0 "]", length(RT) }"#,
+            "f1.txt",
+            "f2.txt",
+        ])
+        .succeeds()
+        .stdout_only("1 0 [a] 3\n");
+}
+
+/// An empty `@//` is paragraph mode, like `RS = ""`.
+#[test]
+fn rs_empty_strong_regex_is_paragraph_mode() {
+    ucmd()
+        .arg(r#"BEGIN { RS = @// } { printf "%d[%s]", NR, $0 }"#)
+        .pipe_in("a\nb\n\nc\n")
+        .succeeds()
+        .stdout_only("1[a\nb]2[c]");
+}
+
+#[test]
+fn read_record_error_reports_without_synthetic_span() {
+    let ts = uutests::util::TestScenario::new("awk");
+    ts.fixtures.write("prog.awk", "{}");
+    ts.cmd(crate::TESTS_BINARY)
+        .args(&["-f", "prog.awk", "-v", "RS=[["])
+        .pipe_in("hello\n")
+        .fails_with_code(2)
+        .stderr_contains("unbalanced [")
+        .stderr_does_not_contain("Internal error while preparing diagnostics");
+
+    ucmd()
+        .args(&["-v", "RS=[[", "BEGIN { x = 1 } {}"])
+        .pipe_in("hello\n")
+        .fails_with_code(2)
+        .stderr_contains("unbalanced [")
+        .stderr_does_not_contain("BEGIN { x = 1 }");
+}

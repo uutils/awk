@@ -16,6 +16,9 @@ struct MockState {
     submitted: Vec<Vec<u8>>,
     submitted_bufs: Vec<(usize, usize)>,
     pending: VecDeque<(StreamId, Vec<u8>, Option<TaskId>)>,
+    pending_reads: VecDeque<(StreamId, Vec<u8>)>,
+    input_chunks: VecDeque<Vec<u8>>,
+    delayed_input: Option<(usize, Vec<u8>)>,
     ready: VecDeque<Completion>,
     fail_kind: Option<io::ErrorKind>,
 }
@@ -39,6 +42,17 @@ impl MockDispatch {
             });
         }
     }
+
+    fn push_input(&self, chunk: &[u8]) {
+        let mut st = self.0.borrow_mut();
+        if let Some((stream, mut buf)) = st.pending_reads.pop_front() {
+            buf.extend_from_slice(chunk);
+            st.ready
+                .push_back(Completion::Read { stream, res: Ok(buf) });
+        } else {
+            st.input_chunks.push_back(chunk.to_vec());
+        }
+    }
 }
 
 impl IoDispatch for MockDispatch {
@@ -47,14 +61,25 @@ impl IoDispatch for MockDispatch {
     fn unregister(&mut self, _id: StreamId) {}
 
     fn submit(&mut self, req: IoRequest, task: Option<TaskId>) {
-        let IoRequest::Write { id, buf } = req else {
-            panic!("unexpected request: {req:?}");
-        };
         let mut st = self.0.borrow_mut();
-        st.submitted.push(buf.clone());
-        st.submitted_bufs
-            .push((buf.as_ptr() as usize, buf.capacity()));
-        st.pending.push_back((id, buf, task));
+        match req {
+            IoRequest::Write { id, buf } => {
+                st.submitted.push(buf.clone());
+                st.submitted_bufs
+                    .push((buf.as_ptr() as usize, buf.capacity()));
+                st.pending.push_back((id, buf, task));
+            }
+            IoRequest::Read { id, mut buf } => {
+                if let Some(chunk) = st.input_chunks.pop_front() {
+                    buf.extend_from_slice(&chunk);
+                    st.ready
+                        .push_back(Completion::Read { stream: id, res: Ok(buf) });
+                } else {
+                    st.pending_reads.push_back((id, buf));
+                }
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
     }
 
     fn complete(&mut self) -> Result<Option<Completion>> {
@@ -62,15 +87,29 @@ impl IoDispatch for MockDispatch {
         if let Some(done) = st.ready.pop_front() {
             return Ok(Some(done));
         }
-        let Some((stream, buf, task)) = st.pending.pop_front() else {
-            return Ok(None);
-        };
-        let fail = st.fail_kind;
-        Ok(Some(Completion::Write {
-            stream,
-            task,
-            res: Self::make_write_result(fail, buf),
-        }))
+        if let Some((stream, buf, task)) = st.pending.pop_front() {
+            let fail = st.fail_kind;
+            return Ok(Some(Completion::Write {
+                stream,
+                task,
+                res: Self::make_write_result(fail, buf),
+            }));
+        }
+        if st
+            .delayed_input
+            .as_ref()
+            .is_some_and(|(n, _)| st.submitted.len() >= *n)
+            && let Some((_, chunk)) = st.delayed_input.take()
+        {
+            st.input_chunks.push_back(chunk);
+        }
+        if let Some((stream, mut buf)) = st.pending_reads.pop_front()
+            && let Some(chunk) = st.input_chunks.pop_front()
+        {
+            buf.extend_from_slice(&chunk);
+            return Ok(Some(Completion::Read { stream, res: Ok(buf) }));
+        }
+        Ok(None)
     }
 
     fn try_complete(&mut self) -> Result<Option<Completion>> {
@@ -78,9 +117,10 @@ impl IoDispatch for MockDispatch {
     }
 }
 
-fn with_async_rt(
+fn with_async_rt_queue(
     source: &str,
     tty: bool,
+    queue: &[ArgQueueItem],
     dispatch: MockDispatch,
     f: impl FnOnce(&mut AwkRt<'_, '_, AsyncDriver<MockDispatch>>, &MockDispatch),
 ) {
@@ -96,9 +136,18 @@ fn with_async_rt(
     let bc = cg.bytecode();
     let mut intrp = Interpreter::new(ExecMode::Uu, cg, metadata);
     let driver = AsyncDriver::new(dispatch.clone());
-    let mut rt = AwkRt::new(&mut intrp, bc, &[], driver, diagnostics);
+    let mut rt = AwkRt::new(&mut intrp, bc, queue, driver, diagnostics);
     rt.intrp.set_stdout_tty(tty);
     f(&mut rt, &dispatch);
+}
+
+fn with_async_rt(
+    source: &str,
+    tty: bool,
+    dispatch: MockDispatch,
+    f: impl FnOnce(&mut AwkRt<'_, '_, AsyncDriver<MockDispatch>>, &MockDispatch),
+) {
+    with_async_rt_queue(source, tty, &[], dispatch, f);
 }
 
 #[test]
@@ -471,5 +520,100 @@ fn async_driver_reuses_returned_write_buffers() {
         assert!(bufs[0].1 >= 301);
         assert_eq!(bufs[1], bufs[0]);
         assert_eq!(bufs[2], bufs[0]);
+    });
+}
+
+#[test]
+fn background_tasks_advance_while_input_read_is_pending() {
+    let src = r#"
+            function worker(x) {
+                print "w1:" x
+                print "w2:" x
+            }
+            { @concurrent worker($0); print "rule:" $0 }
+        "#;
+    let dispatch = MockDispatch::default();
+    dispatch.push_input(b"rec1\n");
+    // Deliver `"rec2\n"` only after `rule:rec1`, `w1:rec1`, and `w2:rec1` have
+    // all been submitted, proving `worker("rec1")` completes while the second
+    // input read is still blocked.
+    dispatch.0.borrow_mut().delayed_input = Some((3, b"rec2\n".to_vec()));
+    with_async_rt(src, true, dispatch, |rt, dispatch| {
+        rt.intrp.select_stdin();
+        assert_eq!(rt.drive(rt.bc.rules_code()).unwrap(), CtrlSig::End);
+        assert_eq!(
+            submitted_strings(dispatch),
+            vec!["rule:rec1\n", "w1:rec1\n"],
+        );
+
+        assert_eq!(rt.drive(rt.bc.rules_code()).unwrap(), CtrlSig::End);
+        assert_eq!(
+            submitted_strings(dispatch),
+            vec![
+                "rule:rec1\n",
+                "w1:rec1\n",
+                "w2:rec1\n",
+                "rule:rec2\n",
+                "w1:rec2\n",
+            ],
+        );
+    });
+}
+
+#[test]
+fn concurrent_next_reuses_inflight_input_read() {
+    let src = r#"
+            function nudge() {
+                print "nudge"
+                next
+            }
+            NR == 1 { @concurrent nudge() }
+            { print "rec:" $0 }
+        "#;
+    let dispatch = MockDispatch::default();
+    dispatch.push_input(b"one\n");
+    // Deliver `"two\n"` only after `rec:one` and `nudge` have been submitted;
+    // `nudge` calls `next` while the second read is in flight, so the next
+    // `ReadRecord` must wait on the existing read instead of submitting another.
+    dispatch.0.borrow_mut().delayed_input = Some((2, b"two\n".to_vec()));
+    with_async_rt(src, true, dispatch, |rt, dispatch| {
+        rt.intrp.select_stdin();
+        assert_eq!(rt.drive(rt.bc.rules_code()).unwrap(), CtrlSig::End);
+        assert_eq!(rt.drive(rt.bc.rules_code()).unwrap(), CtrlSig::Next);
+        assert_eq!(dispatch.0.borrow().pending_reads.len(), 1);
+        assert_eq!(rt.drive(rt.bc.rules_code()).unwrap(), CtrlSig::End);
+        assert_eq!(
+            submitted_strings(dispatch),
+            vec!["rec:one\n", "nudge\n", "rec:two\n"],
+        );
+    });
+}
+
+#[test]
+fn concurrent_nextfile_aborts_pending_input_read_and_ignores_stale_completion() {
+    let src = r#"
+            function skip_later() {
+                print "bg_step1"
+                nextfile
+            }
+            { @concurrent skip_later() }
+            ENDFILE { print "endfile_ran" }
+        "#;
+    let dispatch = MockDispatch::default();
+    dispatch.push_input(b"rec1\n");
+    let queue = [ArgQueueItem::Stdio];
+    with_async_rt_queue(src, true, &queue, dispatch, |rt, dispatch| {
+        rt.rule_event_loop().unwrap();
+        assert_eq!(
+            submitted_strings(dispatch),
+            vec!["bg_step1\n", "endfile_ran\n"],
+        );
+        assert_eq!(dispatch.0.borrow().pending_reads.len(), 1);
+
+        // Late arrival of the abandoned stdin read must be dropped harmlessly.
+        dispatch.push_input(b"stale\n");
+        rt.poll_completions().unwrap();
+        assert!(dispatch.0.borrow().ready.is_empty());
+        assert!(rt.driver.ready.is_empty());
     });
 }
