@@ -318,13 +318,13 @@ where
         Ok(())
     }
 
-    fn perform_blocking_io(&mut self, req: &IoRequest) -> Result<IoResponse> {
+    fn perform_blocking_io(&mut self, req: IoRequest) -> Result<IoResponse> {
         match req {
             IoRequest::Write { id: StreamId::STDOUT, buf } => {
-                stdout().write_all(buf).map(|()| IoResponse::Empty)
+                stdout().write_all(&buf).map(|()| IoResponse::Write(buf))
             }
             IoRequest::Write { id: StreamId::STDERR, buf } => {
-                stderr().write_all(buf).map(|()| IoResponse::Empty)
+                stderr().write_all(&buf).map(|()| IoResponse::Write(buf))
             }
             _ => todo!(),
         }
@@ -338,7 +338,7 @@ impl TaskDriver for AwkRt<'_, '_, SyncDriver> {
         let mut wake = None;
         loop {
             match self.intrp.poll(self.main_task, &self.bc, wake.take()) {
-                Ok(Signal::Suspend(req)) => wake = Some(self.perform_blocking_io(&req)),
+                Ok(Signal::Suspend(req)) => wake = Some(self.perform_blocking_io(req)),
                 Ok(Signal::Terminal(t, None)) => return Ok(t),
                 Ok(Signal::Yield) => {} // no-op
                 Err(err) => return self.report(&err),
@@ -359,7 +359,7 @@ impl TaskDriver for AwkRt<'_, '_, SyncDriver> {
 
     fn flush_streams(&mut self) -> Result<()> {
         while let Some(req) = self.intrp.flush_one() {
-            self.perform_blocking_io(&req)?;
+            self.perform_blocking_io(req)?;
         }
         Ok(())
     }

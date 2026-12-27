@@ -14,7 +14,8 @@ use super::*;
 #[derive(Default)]
 struct MockState {
     submitted: Vec<Vec<u8>>,
-    pending: VecDeque<Option<TaskId>>,
+    submitted_bufs: Vec<(usize, usize)>,
+    pending: VecDeque<(Vec<u8>, Option<TaskId>)>,
     ready: VecDeque<(Result<IoResponse>, Option<TaskId>)>,
     fail_kind: Option<io::ErrorKind>,
 }
@@ -23,15 +24,15 @@ struct MockState {
 struct MockDispatch(Rc<RefCell<MockState>>);
 
 impl MockDispatch {
-    fn make_result(fail_kind: Option<io::ErrorKind>) -> Result<IoResponse> {
-        fail_kind.map_or(Ok(IoResponse::Empty), |k| Err(io::Error::from(k)))
+    fn make_result(fail_kind: Option<io::ErrorKind>, buf: Vec<u8>) -> Result<IoResponse> {
+        fail_kind.map_or(Ok(IoResponse::Write(buf)), |k| Err(io::Error::from(k)))
     }
 
     fn flush_pending_to_ready(&self) {
         let mut st = self.0.borrow_mut();
         let fail = st.fail_kind;
-        while let Some(id) = st.pending.pop_front() {
-            st.ready.push_back((Self::make_result(fail), id));
+        while let Some((buf, id)) = st.pending.pop_front() {
+            st.ready.push_back((Self::make_result(fail, buf), id));
         }
     }
 }
@@ -42,8 +43,10 @@ impl IoDispatch for MockDispatch {
             panic!("unexpected request: {req:?}");
         };
         let mut st = self.0.borrow_mut();
-        st.submitted.push(buf);
-        st.pending.push_back(user_data);
+        st.submitted.push(buf.clone());
+        st.submitted_bufs
+            .push((buf.as_ptr() as usize, buf.capacity()));
+        st.pending.push_back((buf, user_data));
     }
 
     fn complete(&mut self) -> Result<Option<Completion>> {
@@ -51,10 +54,10 @@ impl IoDispatch for MockDispatch {
         if let Some(done) = st.ready.pop_front() {
             return Ok(Some(done));
         }
-        let Some(id) = st.pending.pop_front() else {
+        let Some((buf, id)) = st.pending.pop_front() else {
             return Ok(None);
         };
-        Ok(Some((Self::make_result(st.fail_kind), id)))
+        Ok(Some((Self::make_result(st.fail_kind, buf), id)))
     }
 
     fn try_complete(&mut self) -> Result<Option<Completion>> {
@@ -435,5 +438,25 @@ fn eof_join_cycle_returns_deadlock() {
         rt.begin_event_loop().unwrap();
         let err = rt.run_end(EndCause::Eof).unwrap_err();
         assert!(err.to_string().contains("fatal: all tasks are blocked"));
+    });
+}
+
+#[test]
+fn async_driver_reuses_returned_write_buffers() {
+    let long = "a".repeat(300);
+    let src = format!(
+        r#"
+            BEGIN {{ print "{long}"; print "second" }}
+            ENDFILE {{ print "third" }}
+        "#
+    );
+    with_async_rt(&src, true, MockDispatch::default(), |rt, dispatch| {
+        rt.begin_event_loop().unwrap();
+        rt.end_file_event_loop().unwrap();
+        let bufs = &dispatch.0.borrow().submitted_bufs;
+        assert_eq!(bufs.len(), 3);
+        assert!(bufs[0].1 >= 301);
+        assert_eq!(bufs[1], bufs[0]);
+        assert_eq!(bufs[2], bufs[0]);
     });
 }
