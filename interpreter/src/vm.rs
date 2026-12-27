@@ -350,6 +350,17 @@ impl<'a> Interpreter<'a> {
         TaskId(self.tasks.insert(task))
     }
 
+    pub fn has_live_tasks(&self) -> bool {
+        self.tasks
+            .iter()
+            .any(|(_, task)| matches!(task.state, TaskState::Running | TaskState::Awaited(_)))
+    }
+
+    pub fn abort_live_tasks(&mut self) {
+        self.tasks
+            .retain(|_, task| !matches!(task.state, TaskState::Running | TaskState::Awaited(_)));
+    }
+
     /// Creates a valid [`Task`] from a user routine.
     fn spawn_fun(&mut self, code: CodeRange, args: Range<Reg>, hwm_regs: u8) -> TaskId {
         let args = self.read_reg_range(args);

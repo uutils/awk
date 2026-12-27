@@ -3011,3 +3011,95 @@ fn invalid_dynamic_regex_fails() {
         .stderr_contains("unbalanced (")
         .stderr_does_not_contain("panicked");
 }
+
+#[test]
+fn concurrent_eof_drains_tasks_before_end() {
+    ucmd()
+        .arg(
+            r"
+            function agg(v) { yield(); yield(); sum += v }
+            { @concurrent agg($1) }
+            END { print sum }
+            ",
+        )
+        .pipe_in("10\n20\n30\n")
+        .succeeds()
+        .stdout_only("60\n");
+
+    ucmd()
+        .arg(
+            r#"
+            function bg() { yield(); print "done" }
+            BEGIN { @concurrent bg() }
+            "#,
+        )
+        .succeeds()
+        .stdout_only("done\n");
+}
+
+#[test]
+fn concurrent_end_drains_spawned_tasks_before_exit() {
+    ucmd()
+        .arg(
+            r#"
+            function finish_up() { yield(); print "from_end_task" }
+            END { @concurrent finish_up(); print "end_main" }
+            "#,
+        )
+        .pipe_in("")
+        .succeeds()
+        .stdout_only("end_main\nfrom_end_task\n");
+}
+
+#[test]
+fn concurrent_bare_exit_aborts_tasks_before_end() {
+    ucmd()
+        .arg(
+            r#"
+            function bg() { x = "ran"; print "bg" }
+            BEGIN { @concurrent bg(); exit }
+            END { yield(); print "end:" x }
+            "#,
+        )
+        .succeeds()
+        .stdout_only("end:\n");
+}
+
+#[test]
+fn concurrent_exit_in_end_aborts_end_tasks() {
+    ucmd()
+        .arg(
+            r#"
+            function bg() { print "bg" }
+            END { @concurrent bg(); exit 3 }
+            "#,
+        )
+        .pipe_in("")
+        .fails_with_code(3)
+        .stdout_is("");
+
+    ucmd()
+        .arg(
+            r#"
+            function bg() { print "bg" }
+            BEGIN { exit 4 }
+            END { @concurrent bg(); exit }
+            "#,
+        )
+        .fails_with_code(4)
+        .stdout_is("");
+}
+
+#[test]
+fn concurrent_eof_join_cycle_deadlocks() {
+    ucmd()
+        .arg(
+            r"
+            function a() { return join(tb) }
+            function b() { return join(ta) }
+            BEGIN { ta = @concurrent a(); tb = @concurrent b() }
+            ",
+        )
+        .fails_with_code(2)
+        .stderr_contains("fatal: all tasks are blocked");
+}
