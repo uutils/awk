@@ -67,6 +67,12 @@ pub trait TaskDriver {
     /// Drives `self.main_task` to completion. Returns the first [`CtrlSig`] on success.
     fn drive_task(&mut self) -> Result<CtrlSig>;
 
+    /// Drives all remaining spawned tasks to completion.
+    fn join_tasks(&mut self) -> Result<CtrlSig>;
+
+    /// Drops all unfinished spawned tasks without polling them further.
+    fn abort_tasks(&mut self);
+
     /// Flushes all the buffered I/O operations.
     fn flush_streams(&mut self) -> Result<()>;
 }
@@ -89,6 +95,13 @@ pub struct AsyncDriver<E: IoDispatch> {
 struct ReadyTask {
     inner: TaskId,
     resume: Option<Result<IoResponse>>,
+}
+
+/// Why execution is entering the `END` phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndCause {
+    Eof,
+    Exit(Option<i32>),
 }
 
 /// The common code for all VM drivers. This encodes the runtime logic; that is,
@@ -121,7 +134,7 @@ where
     fn run_phases(&mut self) -> Result<()> {
         self.begin_event_loop()?;
         self.rule_event_loop()?;
-        match self.end_event_loop(None)? {}
+        self.end_event_loop(EndCause::Eof)?;
     }
 
     /// Flushes the output and exits.
@@ -155,7 +168,7 @@ where
     pub fn begin_event_loop(&mut self) -> Result<()> {
         match self.drive(self.bc.begin_code())? {
             CtrlSig::End => Ok(()),
-            CtrlSig::Exit(code) => self.end_event_loop(code).map(|_| ()),
+            CtrlSig::Exit(code) => self.end_event_loop(EndCause::Exit(code))?,
             sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
                 Err(misplaced_ctrl_sig(&sig, "BEGIN").into())
             }
@@ -176,7 +189,7 @@ where
             // Like gawk, BEGINFILE may skip a file that didn't open; if it doesn't, that's fatal.
             CtrlSig::NextFile => Ok(true),
             CtrlSig::End => open_res.map(|_| false),
-            CtrlSig::Exit(code) => self.end_event_loop(code).map(|_| false),
+            CtrlSig::Exit(code) => self.end_event_loop(EndCause::Exit(code)).map(|_| false),
             sig @ CtrlSig::Next => Err(misplaced_ctrl_sig(&sig, "BEGINFILE").into()),
         }
     }
@@ -184,26 +197,68 @@ where
     pub fn end_file_event_loop(&mut self) -> Result<()> {
         match self.drive(self.bc.end_file_code())? {
             CtrlSig::End => Ok(()),
-            CtrlSig::Exit(code) => self.end_event_loop(code).map(|_| ()),
+            CtrlSig::Exit(code) => self.end_event_loop(EndCause::Exit(code))?,
             sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
                 Err(misplaced_ctrl_sig(&sig, "ENDFILE").into())
             }
         }
     }
 
-    /// Runs the END rules and exits. `code` is the status of an earlier `exit`, if any; a bare
-    /// `exit` in END keeps it, and with neither the status is 0.
-    pub fn end_event_loop(&mut self, mut code: Option<i32>) -> Result<Infallible> {
-        // FIXME: join all running tasks here.
-        match self.drive(self.bc.end_code())? {
-            CtrlSig::Exit(end_code) => code = end_code.or(code),
-            CtrlSig::End => {}
+    fn run_end(&mut self, cause: EndCause) -> Result<i32> {
+        let mut code = match cause {
+            EndCause::Eof => match self.join_tasks()? {
+                CtrlSig::End => None,
+                CtrlSig::Exit(exit_code) => {
+                    self.abort_tasks();
+                    exit_code
+                }
+                sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
+                    self.abort_tasks();
+                    return Err(misplaced_ctrl_sig(&sig, "END").into());
+                }
+            },
+            EndCause::Exit(exit_code) => {
+                self.abort_tasks();
+                exit_code
+            }
+        };
+
+        let end_exited = match self.drive(self.bc.end_code())? {
+            CtrlSig::Exit(end_code) => {
+                code = end_code.or(code);
+                true
+            }
+            CtrlSig::End => false,
             sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
+                self.abort_tasks();
                 return Err(misplaced_ctrl_sig(&sig, "END").into());
             }
+        };
+
+        if end_exited {
+            self.abort_tasks();
+        } else {
+            match self.join_tasks()? {
+                CtrlSig::End => {}
+                CtrlSig::Exit(end_code) => {
+                    self.abort_tasks();
+                    code = end_code.or(code);
+                }
+                sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
+                    self.abort_tasks();
+                    return Err(misplaced_ctrl_sig(&sig, "END").into());
+                }
+            }
         }
-        // FIXME: join all running tasks here.
-        self.finish(code.unwrap_or(0))
+
+        Ok(code.unwrap_or(0))
+    }
+
+    /// Runs the END rules and exits. Normal EOF drains prior tasks first; explicit `exit`
+    /// aborts them and preserves its status unless overridden in END.
+    pub fn end_event_loop(&mut self, cause: EndCause) -> Result<Infallible> {
+        let code = self.run_end(cause)?;
+        self.finish(code)
     }
 
     /// Executes the user's regular rules. Will consume the arguments queue and dispatch as needed.
@@ -252,7 +307,9 @@ where
                 match self.drive(range.clone())? {
                     CtrlSig::End | CtrlSig::Next => {} // read next record & run rules
                     CtrlSig::NextFile => break,        // clean-up & read next file
-                    CtrlSig::Exit(code) => return self.end_event_loop(code).map(|_| ()),
+                    CtrlSig::Exit(code) => {
+                        self.end_event_loop(EndCause::Exit(code))?;
+                    }
                 }
             }
             self.end_file_event_loop()?;
@@ -291,6 +348,14 @@ impl TaskDriver for AwkRt<'_, '_, SyncDriver> {
             }
         }
     }
+
+    #[inline]
+    fn join_tasks(&mut self) -> Result<CtrlSig> {
+        Ok(CtrlSig::End)
+    }
+
+    #[inline]
+    fn abort_tasks(&mut self) {}
 
     fn flush_streams(&mut self) -> Result<()> {
         while let Some(req) = self.intrp.flush_one() {
@@ -365,6 +430,43 @@ impl<E: IoDispatch> TaskDriver for AwkRt<'_, '_, AsyncDriver<E>> {
         }
     }
 
+    fn join_tasks(&mut self) -> Result<CtrlSig> {
+        while let Some(mut task) = self.next_live_task()? {
+            loop {
+                let sig = match self.intrp.poll(task.inner, &self.bc, task.resume.take()) {
+                    Ok(sig) => sig,
+                    Err(err) => return self.report(&err),
+                };
+                self.poll_completions()?;
+
+                match sig {
+                    Signal::Suspend(req) => self.driver.submit(req, Some(task.inner)),
+                    Signal::Spawn(child) => {
+                        self.driver.ready.push_back(ReadyTask::new(child, None));
+                        continue;
+                    }
+                    Signal::Join => {}
+                    Signal::Yield => self.driver.ready.push_back(task),
+                    Signal::Terminal(sig, woken) => {
+                        if let Some(waiter) = woken {
+                            self.driver.ready.push_back(ReadyTask::new(waiter, None));
+                        }
+                        if !matches!(sig, CtrlSig::End) {
+                            return Ok(sig);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        Ok(CtrlSig::End)
+    }
+
+    fn abort_tasks(&mut self) {
+        self.driver.ready.clear();
+        self.intrp.abort_live_tasks();
+    }
+
     fn flush_streams(&mut self) -> Result<()> {
         // Wait for all in-flight ops. Errors of tasks still waiting are kept
         // for them; driver-owned errors are surfaced, and dropped tasks are ignored.
@@ -427,6 +529,27 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
         };
         *turns = rem;
         Ok(self.driver.ready.pop_front())
+    }
+
+    /// Takes the next runnable task while draining background tasks, blocking on
+    /// I/O if needed. Returns `None` once no unfinished tasks remain. This is
+    /// similar to the `poll_next`/`poll_progress` design.
+    fn next_live_task(&mut self) -> Result<Option<ReadyTask>> {
+        loop {
+            if let Some(task) = self.driver.ready.pop_front() {
+                return Ok(Some(task));
+            }
+            if !self.intrp.has_live_tasks() {
+                return Ok(None);
+            }
+            if self.driver.inflight == 0 {
+                return Err(EventError::Deadlock.into());
+            }
+            let Some((res, id)) = self.driver.dispatch.complete()? else {
+                return Err(EventError::Deadlock.into());
+            };
+            self.accept(res, id)?;
+        }
     }
 
     /// Takes the next runnable task, blocking on I/O if there is none.

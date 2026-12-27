@@ -297,3 +297,143 @@ fn sibling_waiter_receives_unassigned_after_nextfile() {
         assert_eq!(dispatch.0.borrow().submitted, vec![b"w:[]\n".to_vec()]);
     });
 }
+
+fn submitted_strings(dispatch: &MockDispatch) -> Vec<String> {
+    dispatch
+        .0
+        .borrow()
+        .submitted
+        .iter()
+        .map(|b| String::from_utf8(b.clone()).unwrap())
+        .collect()
+}
+
+#[test]
+fn eof_drains_inflight_tasks_before_and_after_end() {
+    let src = r#"
+            function pre() { print "pre_1"; print "pre_2"; return 42 }
+            function post() { print "post_1"; print "post_2" }
+            BEGIN { t = @concurrent pre() }
+            END {
+                print "end:" join(t)
+                @concurrent post()
+            }
+        "#;
+    with_async_rt(src, true, MockDispatch::default(), |rt, dispatch| {
+        rt.begin_event_loop().unwrap();
+        assert_eq!(submitted_strings(dispatch), vec!["pre_1\n"]);
+        assert_eq!(rt.driver.inflight, 1);
+
+        let code = rt.run_end(EndCause::Eof).unwrap();
+        assert_eq!(code, 0);
+        rt.flush_streams().unwrap();
+        assert_eq!(rt.driver.inflight, 0);
+        assert_eq!(
+            submitted_strings(dispatch),
+            vec!["pre_1\n", "pre_2\n", "end:42\n", "post_1\n", "post_2\n"],
+        );
+    });
+}
+
+#[test]
+fn bare_exit_aborts_inflight_and_ready_tasks_before_end() {
+    let src = r#"
+            function io_bg() { print "io_1"; print "io_2" }
+            function ready_bg() { yield(); print "ready" }
+            BEGIN {
+                @concurrent io_bg()
+                @concurrent ready_bg()
+            }
+            END {
+                yield()
+                print "end"
+            }
+        "#;
+    with_async_rt(src, true, MockDispatch::default(), |rt, dispatch| {
+        rt.begin_event_loop().unwrap();
+        assert_eq!(rt.driver.inflight, 1);
+        assert_eq!(rt.driver.ready.len(), 1);
+
+        let code = rt.run_end(EndCause::Exit(None)).unwrap();
+        assert_eq!(code, 0);
+        rt.flush_streams().unwrap();
+        assert_eq!(rt.driver.inflight, 0);
+        assert!(rt.driver.ready.is_empty());
+        assert_eq!(submitted_strings(dispatch), vec!["io_1\n", "end\n"]);
+    });
+}
+
+#[test]
+fn pre_end_drain_task_exit_aborts_siblings_and_sets_status() {
+    let src = r#"
+            function exiter() { yield(); exit 7 }
+            function sibling() { yield(); yield(); print "sibling" }
+            BEGIN {
+                @concurrent exiter()
+                @concurrent sibling()
+            }
+            END { print "end" }
+        "#;
+    with_async_rt(src, true, MockDispatch::default(), |rt, dispatch| {
+        rt.begin_event_loop().unwrap();
+        let code = rt.run_end(EndCause::Eof).unwrap();
+        assert_eq!(code, 7);
+        rt.flush_streams().unwrap();
+        assert_eq!(submitted_strings(dispatch), vec!["end\n"]);
+    });
+}
+
+#[test]
+fn post_end_drain_task_exit_aborts_siblings_and_respects_status() {
+    let src_keep = r#"
+            function exiter() { yield(); exit }
+            function sibling() { yield(); yield(); print "sibling" }
+            END {
+                @concurrent exiter()
+                @concurrent sibling()
+            }
+        "#;
+    with_async_rt(src_keep, true, MockDispatch::default(), |rt, dispatch| {
+        let code = rt.run_end(EndCause::Exit(Some(4))).unwrap();
+        assert_eq!(code, 4);
+        rt.flush_streams().unwrap();
+        assert_eq!(submitted_strings(dispatch), Vec::<String>::new());
+    });
+
+    let src_override = r#"
+            function exiter() { yield(); exit 9 }
+            function sibling() { yield(); yield(); print "sibling" }
+            END {
+                @concurrent exiter()
+                @concurrent sibling()
+            }
+        "#;
+    with_async_rt(
+        src_override,
+        true,
+        MockDispatch::default(),
+        |rt, dispatch| {
+            let code = rt.run_end(EndCause::Exit(Some(4))).unwrap();
+            assert_eq!(code, 9);
+            rt.flush_streams().unwrap();
+            assert_eq!(submitted_strings(dispatch), Vec::<String>::new());
+        },
+    );
+}
+
+#[test]
+fn eof_join_cycle_returns_deadlock() {
+    let src = r"
+            function a() { return join(tb) }
+            function b() { return join(ta) }
+            BEGIN {
+                ta = @concurrent a()
+                tb = @concurrent b()
+            }
+        ";
+    with_async_rt(src, true, MockDispatch::default(), |rt, _| {
+        rt.begin_event_loop().unwrap();
+        let err = rt.run_end(EndCause::Eof).unwrap_err();
+        assert!(err.to_string().contains("fatal: all tasks are blocked"));
+    });
+}
