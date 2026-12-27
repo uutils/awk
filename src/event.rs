@@ -3,8 +3,11 @@
 // For the full copyright and license information, please view the LICENSE
 // files that was distributed with this source code.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod reactor;
 #[cfg(test)]
 mod tests;
+// mod proactor;
 
 use std::{
     collections::VecDeque,
@@ -21,6 +24,8 @@ use interpreter::{
     io::{IoRequest, IoResponse, StreamId},
 };
 use parser::DiagnosticStore;
+#[cfg(not(target_arch = "wasm32"))]
+pub use reactor::ReactiveDispatch;
 
 use crate::{
     cli::{ArgQueueItem, KeyValue},
