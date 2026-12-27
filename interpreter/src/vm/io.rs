@@ -42,6 +42,7 @@ pub enum IoRequest {
 #[derive(Debug)]
 pub enum IoResponse {
     Empty,
+    Write(Vec<u8>),
 }
 
 /// Identifies a stream in the VM's [`IoTable`]. The first three are stdio and
@@ -57,6 +58,9 @@ impl StreamId {
 
 /// Default buffer size for block-buffered streams.
 const DEFAULT_BLOCK_SIZE: usize = 8 * 1024;
+const DEFAULT_LINE_SIZE: usize = 128;
+// Drop oversized buffers on recycle so one huge write does not pin memory.
+const MAX_RETAINED_BUF_CAP: usize = 64 * 1024;
 
 /// It is a bit unfortunate that the VM has to own the flushing logic IMO.
 /// Unfortunately, it's the only sensible way to keep a fast path for buffered
@@ -90,6 +94,14 @@ impl Stream {
         Self { out: Vec::new(), flush }
     }
 
+    #[inline]
+    const fn default_cap(&self) -> usize {
+        match self.flush {
+            FlushBehavior::Block(n) => n,
+            FlushBehavior::Line | FlushBehavior::Unbuffered => DEFAULT_LINE_SIZE,
+        }
+    }
+
     /// Enables write access to the inner buffer; returns the inner buffer if it
     /// needs flushing. What `f` wrote is dropped if it fails.
     #[inline]
@@ -97,12 +109,15 @@ impl Stream {
         &mut self,
         f: impl FnOnce(&mut Vec<u8>) -> Result<(), E>,
     ) -> Result<Option<Vec<u8>>, E> {
+        if self.out.capacity() == 0 {
+            self.out.reserve(self.default_cap());
+        }
         let mid = self.out.len();
         f(&mut self.out).inspect_err(|_| self.out.truncate(mid))?;
         Ok(self.flush_new(mid))
     }
 
-    /// Applies the flush flushing after `out[mid..]` was appended, and
+    /// Applies the flush policy after `out[mid..]` was appended, and
     /// returns the bytes to send to the driver, if any.
     fn flush_new(&mut self, mid: usize) -> Option<Vec<u8>> {
         match self.flush {
@@ -122,16 +137,18 @@ impl Stream {
         }
     }
 
-    /// Replaces the inner buffer with a fresh one if it is not empty.
+    /// Takes the inner buffer if it is not empty.
     pub(crate) fn take(&mut self) -> Option<Vec<u8>> {
-        if self.out.is_empty() {
-            return None;
+        (!self.out.is_empty()).then(|| mem::take(&mut self.out))
+    }
+
+    pub(crate) fn recycle(&mut self, mut buf: Vec<u8>) {
+        let cap = buf.capacity();
+        let max_cap = MAX_RETAINED_BUF_CAP.max(self.default_cap().saturating_mul(2));
+        if self.out.is_empty() && cap > self.out.capacity() && cap <= max_cap {
+            buf.clear();
+            self.out = buf;
         }
-        let cap = match self.flush {
-            FlushBehavior::Block(n) => n,
-            FlushBehavior::Line | FlushBehavior::Unbuffered => 128,
-        };
-        Some(mem::replace(&mut self.out, Vec::with_capacity(cap)))
     }
 }
 
@@ -175,6 +192,12 @@ impl IoTable {
             s.take()
                 .map(|buf| IoRequest::Write { id: StreamId(i), buf })
         })
+    }
+
+    pub(crate) fn recycle(&mut self, id: StreamId, buf: Vec<u8>) {
+        if let Some(stream) = self.slots.get_mut(id.0) {
+            stream.recycle(buf);
+        }
     }
 }
 

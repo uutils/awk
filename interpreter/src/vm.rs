@@ -161,7 +161,7 @@ impl TaskId {
         task.registers.reserve(n_regs);
         task.unwind();
         match pending {
-            Some(Pending::Io) => {
+            Some(Pending::Io(_)) => {
                 let task = intrp.tasks.remove(self.0).unwrap();
                 *self = Self(intrp.tasks.insert(task));
             }
@@ -178,7 +178,7 @@ impl TaskId {
         intrp
             .tasks
             .get(self.0)
-            .is_some_and(|task| matches!(task.pending, Some(Pending::Io)))
+            .is_some_and(|task| matches!(task.pending, Some(Pending::Io(_))))
     }
 }
 
@@ -186,7 +186,7 @@ impl TaskId {
 #[derive(Clone, Copy, Debug)]
 enum Pending {
     /// Waiting on an [`IoResponse`] from the driver.
-    Io,
+    Io(StreamId),
     /// Waiting on `target` to finish and write its return value into `dest`.
     Join { target: TaskId, dest: Reg },
 }
@@ -462,18 +462,21 @@ impl<'a> Interpreter<'a> {
     ) -> Result<()> {
         match (self.ctx.pending.take(), wake) {
             (None, None) => Ok(()),
-            (Some(Pending::Io), Some(Ok(_))) => {
+            (Some(Pending::Io(id)), Some(Ok(resp))) => {
+                if let IoResponse::Write(buf) = resp {
+                    self.io.recycle(id, buf);
+                }
                 self.ctx.program_counter += 1;
                 Ok(())
             }
-            (Some(Pending::Io), Some(Err(e))) => {
+            (Some(Pending::Io(_)), Some(Err(e))) => {
                 Err(InterpreterError::Io(self.get_span(metadata), e))
             }
             (Some(Pending::Join { .. }), _) => {
                 panic!("a task waiting on join cannot be polled before its target finishes")
             }
             (None, Some(_)) => panic!("completion delivered to a task that is not suspended"),
-            (Some(Pending::Io), None) => {
+            (Some(Pending::Io(_)), None) => {
                 panic!("a suspended task must be polled with its completion")
             }
         }
@@ -743,7 +746,10 @@ impl<'a> Interpreter<'a> {
                 }
                 Instruction::OutputCall { start, end, cmd, redir } => {
                     if let Some(req) = self.print_req(start, end, cmd, redir, metadata)? {
-                        self.ctx.pending = Some(Pending::Io);
+                        let IoRequest::Write { id, .. } = req else {
+                            unreachable!()
+                        };
+                        self.ctx.pending = Some(Pending::Io(id));
                         return Ok(Signal::Suspend(req));
                     }
                 }
