@@ -95,10 +95,9 @@ pub enum InterpreterError {
     #[error("{1}")]
     Printf(AriadneSpan, FormatError),
     #[error("{1}")]
-    Regex(AriadneSpan, RegexError),
-    /// The driver failed to perform an I/O request (e.g. a write error).
+    Regex(Option<AriadneSpan>, RegexError),
     #[error("I/O error: {1}")]
-    Io(AriadneSpan, std::io::Error),
+    Io(Option<AriadneSpan>, std::io::Error),
     #[error("Attempted to join a task from within itself!")]
     SelfJoin(AriadneSpan),
     #[error("Attempted to join an invalid or already joined task!")]
@@ -106,11 +105,11 @@ pub enum InterpreterError {
 }
 
 impl InterpreterError {
-    pub fn emit_diagnostic(&self, store: &mut DiagnosticStore) {
+    pub fn emit_diagnostic(&self, store: &mut DiagnosticStore) -> bool {
         match self {
-            Self::Regex(span, _)
+            Self::Regex(Some(span), _)
+            | Self::Io(Some(span), _)
             | Self::Printf(span, _)
-            | Self::Io(span, _)
             | Self::SelfJoin(span)
             | Self::InvalidTask(span)
             | Self::ArrayUseOfScalar(span)
@@ -125,7 +124,9 @@ impl InterpreterError {
             | Self::NegativeField(span, _)
             | Self::NegativeBitwiseOperand(span, _) => {
                 self.add_diagnostic_cached(store, span.clone());
+                true
             }
+            Self::Regex(None, _) | Self::Io(None, _) => false,
         }
     }
 }
@@ -136,9 +137,9 @@ impl Diagnostic for InterpreterError {
     }
     fn span(&self) -> Option<Span> {
         match self {
-            &Self::Regex(AriadneSpan(_, span), _)
+            &Self::Regex(Some(AriadneSpan(_, span)), _)
+            | &Self::Io(Some(AriadneSpan(_, span)), _)
             | &Self::Printf(AriadneSpan(_, span), _)
-            | &Self::Io(AriadneSpan(_, span), _)
             | &Self::SelfJoin(AriadneSpan(_, span))
             | &Self::InvalidTask(AriadneSpan(_, span))
             | &Self::ArrayUseOfScalar(AriadneSpan(_, span))
@@ -152,6 +153,7 @@ impl Diagnostic for InterpreterError {
             | &Self::NegativeNf(AriadneSpan(_, span), _)
             | &Self::NegativeField(AriadneSpan(_, span), _)
             | &Self::NegativeBitwiseOperand(AriadneSpan(_, span), _) => Some(span),
+            Self::Regex(None, _) | Self::Io(None, _) => None,
         }
     }
     fn add_labels(&self, span: AriadneSpan, report: &mut ReportBuilder<AriadneSpan>) {

@@ -458,7 +458,7 @@ impl<'a> Interpreter<'a> {
     fn complete_pending(
         &mut self,
         wake: Option<std::io::Result<IoResponse>>,
-        metadata: &[MetaId],
+        metadata: &[Option<MetaId>],
     ) -> Result<()> {
         match (self.ctx.pending.take(), wake) {
             (None, None) => Ok(()),
@@ -470,7 +470,7 @@ impl<'a> Interpreter<'a> {
                 Ok(())
             }
             (Some(Pending::Io(_)), Some(Err(e))) => {
-                Err(InterpreterError::Io(self.get_span(metadata), e))
+                Err(InterpreterError::Io(self.get_span_opt(metadata), e))
             }
             (Some(Pending::Join { .. }), _) => {
                 panic!("a task waiting on join cannot be polled before its target finishes")
@@ -491,7 +491,7 @@ impl<'a> Interpreter<'a> {
         &mut self,
         current: TaskId,
         bytecode: &[Instruction],
-        metadata: &[MetaId],
+        metadata: &[Option<MetaId>],
     ) -> Result<Signal> {
         while let Some(&instr) = bytecode.get(self.ctx.program_counter as usize)
             && self.ctx.program_counter < self.ctx.code_end
@@ -504,7 +504,9 @@ impl<'a> Interpreter<'a> {
                     })?;
                     let val = match self.record.get_val(place, &mut self.symbols, self.mode) {
                         Ok(val) => val,
-                        Err(e) => return Err(InterpreterError::Regex(self.get_span(metadata), e)),
+                        Err(e) => {
+                            return Err(InterpreterError::Regex(self.get_span_opt(metadata), e));
+                        }
                     };
                     self.write_reg(dest, val);
                 }
@@ -674,7 +676,7 @@ impl<'a> Interpreter<'a> {
 
                     self.record
                         .write_field(val.clone(), place, &mut self.symbols, self.mode)
-                        .map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))?;
+                        .map_err(|e| InterpreterError::Regex(self.get_span_opt(metadata), e))?;
 
                     self.write_reg(dest, val);
                 }
@@ -879,7 +881,7 @@ impl<'a> Interpreter<'a> {
         &mut self,
         arg: Arg,
         ty: ArgTy,
-        metadata: &[MetaId],
+        metadata: &[Option<MetaId>],
         f: impl FnOnce(&Value<'a>) -> T,
     ) -> Result<T> {
         match arg.get_val(ty, self, &mut MaybeUninit::uninit()) {
@@ -894,13 +896,13 @@ impl<'a> Interpreter<'a> {
         tyl: ArgTy,
         rhs: Arg,
         tyr: ArgTy,
-        metadata: &[MetaId],
+        metadata: &[Option<MetaId>],
     ) -> Result<bool> {
         let pattern = self.get_val(rhs, tyr, metadata, Value::clone)?;
         let pattern = self.regex_for(&pattern);
         let mode = self.mode;
         self.get_val(lhs, tyl, metadata, |lhs| lhs.matches_regex(&pattern, mode))?
-            .map_err(|e| InterpreterError::Regex(self.get_span(metadata), e))
+            .map_err(|e| InterpreterError::Regex(self.get_span_opt(metadata), e))
     }
 
     fn regex_for(&mut self, pattern: &Value<'a>) -> Rc<AwkRegex> {
@@ -929,7 +931,7 @@ impl<'a> Interpreter<'a> {
         tyl: ArgTy,
         rhs: Arg,
         tyr: ArgTy,
-        metadata: &[MetaId],
+        metadata: &[Option<MetaId>],
         f: impl FnOnce(&Value<'a>, &Value<'a>) -> T,
     ) -> Result<T> {
         match Arg::get_val2(lhs, tyl, rhs, tyr, self, f) {
@@ -938,11 +940,10 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    fn read_error(&self, err: ReadError, metadata: &[MetaId]) -> InterpreterError {
-        let span = self.get_span(metadata);
+    fn read_error(&self, err: ReadError, metadata: &[Option<MetaId>]) -> InterpreterError {
         match err {
-            ReadError::NotScalar => InterpreterError::ScalarUseOfArrary(span),
-            ReadError::Regex(e) => InterpreterError::Regex(span, e),
+            ReadError::NotScalar => InterpreterError::ScalarUseOfArrary(self.get_span(metadata)),
+            ReadError::Regex(e) => InterpreterError::Regex(self.get_span_opt(metadata), e),
         }
     }
 
@@ -995,7 +996,7 @@ impl<'a> Interpreter<'a> {
         ) {
             self.record
                 .nf(&mut self.symbols, self.mode)
-                .map_err(|e| InterpreterError::Regex(span.clone(), e))?;
+                .map_err(|e| InterpreterError::Regex(Some(span.clone()), e))?;
         }
         // Apply side effects before writing the value
         match sys {
@@ -1008,7 +1009,7 @@ impl<'a> Interpreter<'a> {
                     .map_err(|_| InterpreterError::NegativeNf(span.clone(), nf))?;
                 self.record
                     .resize(n, &mut self.symbols, self.mode)
-                    .map_err(|e| InterpreterError::Regex(span, e))?;
+                    .map_err(|e| InterpreterError::Regex(Some(span), e))?;
                 return Ok(()); // auto-updated
             }
             BuiltInVar::Fs => {
@@ -1031,7 +1032,7 @@ impl<'a> Interpreter<'a> {
     fn get_array<T>(
         &mut self,
         place: Place,
-        metadata: &[MetaId],
+        metadata: &[Option<MetaId>],
         f: impl FnOnce(&mut Value<'a>) -> Option<T>,
     ) -> Result<T> {
         place
@@ -1090,7 +1091,7 @@ impl<'a> Interpreter<'a> {
         end: Reg,
         fun: Command,
         redir: Option<Redirection>,
-        metadata: &[MetaId],
+        metadata: &[Option<MetaId>],
     ) -> Result<Option<IoRequest>> {
         let None = redir else { todo!() };
         let offset = self.ctx.reg_offset;
@@ -1142,7 +1143,7 @@ impl<'a> Interpreter<'a> {
     fn get_user_fun(
         &mut self,
         name: UserNonLocal,
-        metadata: &[MetaId],
+        metadata: &[Option<MetaId>],
         call_arity: u8,
     ) -> Result<Function> {
         let Some(&Some(ref fun @ Function { arity, .. })) = self.symbols.functions.get_index(name)
@@ -1166,7 +1167,7 @@ impl<'a> Interpreter<'a> {
         start: Reg,
         end: Reg,
         name: UserNonLocal,
-        metadata: &[MetaId],
+        metadata: &[Option<MetaId>],
     ) -> Result<()> {
         let reg_offset = start.0 as IxWidth + self.ctx.reg_offset;
         let call_arity = end.0 - start.0;
@@ -1197,8 +1198,14 @@ impl<'a> Interpreter<'a> {
         Ok(())
     }
 
-    fn get_span(&self, metadata: &[MetaId]) -> AriadneSpan {
-        self.metadata[metadata[self.ctx.program_counter as usize]].clone()
+    pub(crate) fn get_span_opt(&self, metadata: &[Option<MetaId>]) -> Option<AriadneSpan> {
+        let id = metadata[self.ctx.program_counter as usize]?;
+        self.metadata.get(id).map(|(_, span)| span.clone())
+    }
+
+    fn get_span(&self, metadata: &[Option<MetaId>]) -> AriadneSpan {
+        self.get_span_opt(metadata)
+            .unwrap_or_else(|| AriadneSpan(FileCache::Cli(0), Span::default()))
     }
 }
 

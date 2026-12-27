@@ -105,7 +105,7 @@ fn failed_write_is_an_error_with_a_span() {
         expect_write(intrp.poll(t, bc, None));
         let failed = Err(io::Error::from(io::ErrorKind::BrokenPipe));
         match intrp.poll(t, bc, Some(failed)) {
-            Err(InterpreterError::Io(_, err)) => {
+            Err(InterpreterError::Io(Some(_), err)) => {
                 assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
             }
             other => panic!("expected an I/O error, got {other:?}"),

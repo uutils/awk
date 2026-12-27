@@ -157,10 +157,13 @@ where
     fn report(&mut self, err: &InterpreterError) -> Result<CtrlSig> {
         // Keep stdout and stderr in program order.
         let _ = self.flush_streams();
-        err.emit_diagnostic(&mut self.diagnostics);
-        self.diagnostics.flush()?;
-        if self.diagnostics.is_unrecoverable() {
-            exit_err(Option::<io::Error>::None, AWK_FATAL_CODE);
+        if err.emit_diagnostic(&mut self.diagnostics) {
+            self.diagnostics.flush()?;
+            if self.diagnostics.is_unrecoverable() {
+                exit_err(Option::<io::Error>::None, AWK_FATAL_CODE);
+            }
+        } else {
+            exit_err(Some(format!("awk: fatal: {err}")), AWK_FATAL_CODE);
         }
         Ok(CtrlSig::End)
     }
