@@ -120,11 +120,13 @@ pub enum Instruction {
     Jump { to: Label },
     Branch { then_label: Label, else_label: Label, condition: Reg },
 
-    // Various getline incarnations; TODO: consider variants for `$0` target.
+    // Various getline incantations; TODO: consider variants for `$0` target.
     GetlineInput { dest: Reg, lhs: Arg, tyl: PlaceTy },
     GetlineFile { dest: Reg, lhs: Arg, rhs: Arg, tyl: PlaceTy, tyr: ArgTy },
     GetlinePipe { dest: Reg, lhs: Arg, rhs: Arg, tyl: PlaceTy, tyr: ArgTy },
     GetlineCoproc { dest: Reg, lhs: Arg, rhs: Arg, tyl: PlaceTy, tyr: ArgTy },
+    /// Internal instruction, but essentially [`Self::GetlineInput`] with `$0`
+    /// destination. Raises [`crate::CtrlSig::NextFile`] on EOF or no input.
     ReadRecord,
 
     // Traps

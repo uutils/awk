@@ -46,6 +46,8 @@ pub struct AwkRt<'a, 'b, D> {
     diagnostics: DiagnosticStore,
 }
 
+/// An I/O completion event. Reads are stream-scoped, while writes are scoped
+/// to the `task` that requested them or the driver.
 pub(super) enum Completion {
     Read { stream: StreamId, res: Result<Vec<u8>> },
     Write { stream: StreamId, task: Option<TaskId>, res: Result<Vec<u8>> },
@@ -61,6 +63,7 @@ pub(super) trait IoDispatch {
     fn unregister(&mut self, id: StreamId);
 
     /// Enqueues an I/O operation, from a task or from the driver itself.
+    /// Do note reads are stream-scoped.
     fn submit(&mut self, req: IoRequest, task: Option<TaskId>);
 
     /// Blocks on available I/O completion.
@@ -488,6 +491,10 @@ impl<E: IoDispatch> TaskDriver for AwkRt<'_, '_, AsyncDriver<E>> {
 }
 
 impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
+    /// Runs a task for one execution turn, until it parks, yields, or ends.
+    /// Returning [`ControlFlow::Continue`] means we should keep running; the
+    /// task parked, yielded, or ended normally with [`CtrlSig::End`], whereas
+    /// [`ControlFlow::Break`] means a terminating control signal or an error.
     fn step_task(
         &mut self,
         task: TaskId,
@@ -541,6 +548,9 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
         Ok(ControlFlow::Break(sig))
     }
 
+    /// Processes an I/O [`Completion`]; this is handed to the VM so it can
+    /// store the relevant data for the task until we re-schedule it.
+    /// Re-queues woken tasks and returns errors from driver writes.
     fn accept(&mut self, completion: Completion) -> Result<()> {
         match completion {
             Completion::Write { stream, task, res } => {
@@ -620,6 +630,7 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
         }
     }
 
+    /// Clears the main task's inner data and de-queues it.
     fn abandon(&mut self) {
         let old = self.main_task;
         self.driver.ready.retain(|&task| task != old);
@@ -649,6 +660,10 @@ impl<E: IoDispatch> AsyncDriver<E> {
     }
 }
 
+/// Performs a blocking read of at most [`DEFAULT_BLOCK_SIZE`] bytes into `buf`
+/// from `reader`, and returns the buf back. This appends to the buffer and
+/// requires there is some available space.
+#[inline]
 pub(super) fn read_chunk(reader: &mut impl Read, mut buf: Vec<u8>) -> Result<Vec<u8>> {
     let start = buf.len();
     let target = buf.capacity().min(start + DEFAULT_BLOCK_SIZE);
