@@ -272,18 +272,19 @@ impl ReactiveDispatch {
                     self.ready.extend(
                         items
                             .drain(..)
-                            .map(|(_, user_data)| (Ok(IoResponse::Empty), user_data)),
+                            .map(|(buf, user_data)| (Ok(IoResponse::Write(buf)), user_data)),
                     );
                 } else {
                     let mut errs = errs.into_iter().peekable();
-                    self.ready
-                        .extend(items.drain(..).enumerate().map(|(idx, (_, user_data))| {
+                    self.ready.extend(items.drain(..).enumerate().map(
+                        |(idx, (buf, user_data))| {
                             let res = match errs.next_if(|&(err_idx, _)| err_idx == idx) {
                                 Some((_, err)) => Err(err),
-                                None => Ok(IoResponse::Empty),
+                                None => Ok(IoResponse::Write(buf)),
                             };
                             (res, user_data)
-                        }));
+                        },
+                    ));
                     debug_assert!(errs.next().is_none());
                 }
                 Some(items)
@@ -304,7 +305,7 @@ impl ReactiveDispatch {
 fn write_stdio_batch(writer: &mut impl Write, batch: WriteBatch) -> WriteCompletion {
     match batch {
         WriteBatch::One((buf, user_data)) => {
-            let res = writer.write_all(&buf).map(|()| IoResponse::Empty);
+            let res = writer.write_all(&buf).map(|()| IoResponse::Write(buf));
             WriteCompletion::One((res, user_data))
         }
         WriteBatch::Many(mut items) => {
@@ -316,9 +317,8 @@ fn write_stdio_batch(writer: &mut impl Write, batch: WriteBatch) -> WriteComplet
             // worth the extra bookkeeping (tracking per-task buffer boundaries
             // on partial writes or errors). It's also not vectored on Windows.
             for (idx, (buf, _)) in items.iter_mut().enumerate() {
-                // this ensures the buffer is freed by the worker thread.
-                let payload = mem::take(buf);
-                if let Err(err) = writer.write_all(&payload) {
+                if let Err(err) = writer.write_all(buf) {
+                    drop(mem::take(buf));
                     errs.push((idx, err));
                 }
             }
@@ -390,5 +390,76 @@ impl IoDispatch for ReactiveDispatch {
         }
         self.wait_reactor(Some(Duration::ZERO))?;
         Ok(self.ready.pop_front())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailOnSecond {
+        writes: usize,
+        out: Vec<u8>,
+    }
+
+    impl Write for FailOnSecond {
+        fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            self.writes += 1;
+            if self.writes == 2 {
+                return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            }
+            self.out.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_stdio_batch_one_returns_same_buffer() {
+        let mut sink = Vec::new();
+        let mut buf = Vec::with_capacity(256);
+        buf.extend_from_slice(b"hello\n");
+        let expected = (buf.as_ptr(), buf.capacity());
+
+        let WriteCompletion::One((Ok(IoResponse::Write(buf)), None)) =
+            write_stdio_batch(&mut sink, WriteBatch::One((buf, None)))
+        else {
+            panic!("expected Ok(IoResponse::Write)");
+        };
+        assert_eq!((buf.as_ptr(), buf.capacity()), expected);
+        assert_eq!(sink, b"hello\n");
+    }
+
+    #[test]
+    fn write_stdio_batch_many_keeps_ok_buffers_and_drops_failed_ones() {
+        let mut sink = FailOnSecond { writes: 0, out: Vec::new() };
+        let mut b1 = Vec::with_capacity(200);
+        b1.extend_from_slice(b"one\n");
+        let id1 = (b1.as_ptr(), b1.capacity());
+
+        let mut b2 = Vec::with_capacity(200);
+        b2.extend_from_slice(b"two\n");
+
+        let mut b3 = Vec::with_capacity(200);
+        b3.extend_from_slice(b"three\n");
+        let id3 = (b3.as_ptr(), b3.capacity());
+
+        let WriteCompletion::Many { items, errs } = write_stdio_batch(
+            &mut sink,
+            WriteBatch::Many(vec![(b1, None), (b2, None), (b3, None)]),
+        ) else {
+            panic!("expected WriteCompletion::Many");
+        };
+
+        assert_eq!(sink.out, b"one\nthree\n");
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].0, 1);
+        assert_eq!(errs[0].1.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!((items[0].0.as_ptr(), items[0].0.capacity()), id1);
+        assert_eq!(items[1].0.capacity(), 0);
+        assert_eq!((items[2].0.as_ptr(), items[2].0.capacity()), id3);
     }
 }
