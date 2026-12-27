@@ -165,6 +165,7 @@ impl TaskId {
                 let task = intrp.tasks.remove(self.0).unwrap();
                 *self = Self(intrp.tasks.insert(task));
             }
+            Some(Pending::Read(stream)) => intrp.io.clear_read_waiter(stream, *self),
             Some(Pending::Join { target, .. }) => intrp.tasks[target.0].state = TaskState::Running,
             Some(Pending::WriteErr(_)) | None => {}
         }
@@ -175,6 +176,7 @@ impl TaskId {
 pub(crate) enum Pending {
     Write(StreamId),
     WriteErr(std::io::Error),
+    Read(StreamId),
     Join { target: TaskId, dest: Reg },
 }
 
@@ -220,8 +222,8 @@ pub struct CallFrame {
 /// I/O APIs, and concurrency is essentially given for free.
 #[derive(Debug)]
 pub enum Signal {
-    /// The task is parked awaiting an [`Interpreter::complete_write`] before
-    /// polling again.
+    /// The task is parked awaiting an [`Interpreter::complete_read`] or
+    /// [`Interpreter::complete_write`] before polling again.
     Suspend(IoRequest),
     /// The task finished with [`CtrlSig`], optionally waking a joiner whose
     /// `join()` on this task was resolved eagerly.
@@ -229,9 +231,9 @@ pub enum Signal {
     /// The user has spawned a new concurrent task, with the given [`TaskId`].
     /// The driver _should_ give it an execution turn to avoid starvation.
     Spawn(TaskId),
-    /// The task has joined another one, and must be parked until woken by a
-    /// [`Self::Terminal`] with the [`TaskId`] of this task.
-    Join,
+    /// The task is waiting on another task or a stream read that is already in
+    /// flight (woken by [`Interpreter::complete_read`]).
+    Wait,
     /// The task has forfeited its execution turn. The driver may park another
     /// one, or keep polling this if there are no other ready tasks.
     Yield,
@@ -345,12 +347,17 @@ impl<'a> Interpreter<'a> {
     pub fn has_pending_io(&self) -> bool {
         self.tasks
             .iter()
-            .any(|(_, task)| matches!(task.pending, Some(Pending::Write(_))))
+            .any(|(_, task)| matches!(task.pending, Some(Pending::Write(_) | Pending::Read(_))))
     }
 
     pub fn abort_live_tasks(&mut self) {
-        self.tasks
-            .retain(|_, task| !matches!(task.state, TaskState::Running | TaskState::Awaited(_)));
+        self.tasks.retain(|idx, task| {
+            let live = matches!(task.state, TaskState::Running | TaskState::Awaited(_));
+            if live && let Some(Pending::Read(stream)) = &task.pending {
+                self.io.clear_read_waiter(*stream, TaskId(idx));
+            }
+            !live
+        });
     }
 
     /// Creates a valid [`Task`] from a user routine.
@@ -446,6 +453,9 @@ impl<'a> Interpreter<'a> {
             Some(Pending::WriteErr(e)) => Err(InterpreterError::Io(self.get_span_opt(metadata), e)),
             Some(Pending::Write(_)) => {
                 panic!("a task waiting on a write cannot be polled before it completes")
+            }
+            Some(Pending::Read(_)) => {
+                panic!("a task waiting on a read cannot be polled before its stream completes")
             }
             Some(Pending::Join { .. }) => {
                 panic!("a task waiting on join cannot be polled before its target finishes")
@@ -775,7 +785,7 @@ impl<'a> Interpreter<'a> {
                         TaskState::Running => {
                             target.state = TaskState::Awaited(current);
                             self.ctx.pending = Some(Pending::Join { target: target_id, dest });
-                            return Ok(Signal::Join);
+                            return Ok(Signal::Wait);
                         }
                         TaskState::Root | TaskState::Awaited(_) => {
                             return Err(InterpreterError::InvalidTask(self.get_span(metadata)));
@@ -834,6 +844,11 @@ impl<'a> Interpreter<'a> {
                 }
                 Instruction::NextFile => {
                     return Ok(self.finish(current, CtrlSig::NextFile, Value::new_unassigned()));
+                }
+                Instruction::ReadRecord => {
+                    if let Some(sig) = self.step_read_record(current, metadata)? {
+                        return Ok(sig);
+                    }
                 }
                 Instruction::GetlineInput { .. } => todo!(),
                 Instruction::GetlineFile { .. } => todo!(),

@@ -346,7 +346,7 @@ impl TaskDriver for AwkRt<'_, '_, SyncDriver> {
                 Ok(Signal::Terminal(t, None)) => return Ok(t),
                 Ok(Signal::Yield) => {} // no-op
                 Err(err) => return self.report(&err),
-                Ok(Signal::Spawn(_) | Signal::Join | Signal::Terminal(_, Some(_))) => {
+                Ok(Signal::Spawn(_) | Signal::Wait | Signal::Terminal(_, Some(_))) => {
                     unreachable!()
                 }
             }
@@ -447,8 +447,8 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
                     self.driver.ready.push_back(child);
                     continue;
                 }
-                // Parked inside the VM until its target finishes and wakes it via `Terminal`.
-                Signal::Join => {}
+                // Parked inside the VM until its target finishes or its stream read completes.
+                Signal::Wait => {}
                 Signal::Yield => self.driver.ready.push_back(task),
                 Signal::Terminal(sig, woken) => {
                     let woke_waiter = woken.is_some();

@@ -1187,7 +1187,7 @@ fn concurrent_duplicate_join_returns_invalid_task_error() {
         expect_terminal(intrp.poll(main, bc));
 
         // First waiter parks on `worker`, marking it awaited.
-        assert!(matches!(intrp.poll(w1, bc), Ok(Signal::Join)));
+        assert!(matches!(intrp.poll(w1, bc), Ok(Signal::Wait)));
         // Second concurrent waiter fails immediately instead of parking.
         assert!(matches!(
             intrp.poll(w2, bc),
@@ -1229,7 +1229,7 @@ fn eager_join_in_nested_call_respects_register_offset() {
         let Ok(Signal::Spawn(worker)) = intrp.poll(main, bc) else {
             panic!("expected worker spawn");
         };
-        assert!(matches!(intrp.poll(main, bc), Ok(Signal::Join)));
+        assert!(matches!(intrp.poll(main, bc), Ok(Signal::Wait)));
         expect_yield(intrp.poll(worker, bc));
         assert!(matches!(
             intrp.poll(worker, bc),
@@ -1274,7 +1274,7 @@ fn polling_task_waiting_on_join_panics() {
         let Ok(Signal::Spawn(_)) = intrp.poll(main, bc) else {
             panic!("expected worker spawn");
         };
-        assert!(matches!(intrp.poll(main, bc), Ok(Signal::Join)));
+        assert!(matches!(intrp.poll(main, bc), Ok(Signal::Wait)));
         let _ = intrp.poll(main, bc);
     });
 }
