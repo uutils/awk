@@ -1,0 +1,394 @@
+// This file is part of the uutils awk package.
+//
+// For the full copyright and license information, please view the LICENSE
+// files that was distributed with this source code.
+
+//! This module implemens a small I/O engine with a reactive layer and a thread
+//! pool fallback. It is very similar to what `smol` or `tokio` do (using the
+//! former's low-level crates!), but we own the implementation here for two main
+//! reasons:
+//!   - We already have a runtime, and we don't need to encapsulate and bridge
+//!     another one.
+//!   - We don't actually need a whole async executor, just the I/O bits.
+//!
+//! This is also a great learning exercise :)
+
+use std::{
+    collections::VecDeque,
+    io::{self, Write, stderr},
+    mem::{self, DropGuard},
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+
+use interpreter::{
+    TaskId,
+    io::{IoRequest, IoResponse, StreamId},
+};
+use parking_lot::Mutex;
+use polling::{Events, Poller};
+
+use crate::event::{Completion, IoDispatch, Result, stdout};
+
+type QueuedWrite = (Vec<u8>, Option<TaskId>);
+
+const INITIAL_EVENTS_CAPACITY: NonZeroUsize = NonZeroUsize::new(64).unwrap();
+const MAX_SPARE_QUEUE_CAPACITY: usize = 256;
+
+/// An I/O engine based on the `smol` ecosystem's crates, with a reactive layer
+/// and a thread pool as a fallback. This is selected at runtime when `io_uring`
+/// is unavailable (or unimplemented).
+pub struct ReactiveDispatch {
+    wake: Arc<ReactorWake>,
+    events: Events,
+    reactor_in_flight: usize,
+    ready: VecDeque<Completion>,
+    blocking_buf: Vec<BlockingCompletion>,
+    /// Per-stream write queues so concurrent writes to stdout/stderr preserve
+    /// submission order while running off-thread on `blocking`.
+    stdout_writes: WriteQueue,
+    stderr_writes: WriteQueue,
+}
+
+/// Coordinates sleeping in [`ReactiveDispatch::complete`] with completions from
+/// `blocking` workers. This makes ops _"check empty + mark waiting"_ and _"push
+/// completion + check waiting"_ atomic, avoiding lost wakeups and coalescing
+/// concurrent completions into a single [`Poller::notify`] call.
+struct ReactorWake {
+    reactor: Poller,
+    blocking: Mutex<BlockingState>,
+    /// Tracks whether any blocking op completed (or panicked) for lock-free
+    /// checks in non-blocking polls. [`Relaxed`] accesses are enough.
+    has_completed: AtomicBool,
+}
+
+impl ReactorWake {
+    /// Updates the blocking state & notifies the reactor if currently waiting,
+    /// clearing `waiting` under the lock so concurrent completions coalesce
+    /// into a single wakeup.
+    fn complete_blocking(&self, update: impl FnOnce(&mut BlockingState)) {
+        let notify = {
+            let mut state = self.blocking.lock();
+            update(&mut state);
+            self.has_completed.store(true, Relaxed);
+            mem::replace(&mut state.waiting, false)
+        };
+        if notify {
+            // this can only fail on OOM in kqueue/IOCP systems.
+            self.reactor.notify().unwrap();
+        }
+    }
+}
+
+enum BlockingCompletion {
+    StdioWrite { out: StdioOut, result: WriteCompletion },
+}
+
+enum WriteCompletion {
+    One(Completion),
+    Many { items: Vec<QueuedWrite>, errs: Vec<(usize, io::Error)> },
+}
+
+enum WriteBatch {
+    One(QueuedWrite),
+    Many(Vec<QueuedWrite>),
+}
+
+/// Subset of [`StreamId`].
+#[derive(Clone, Copy)]
+enum StdioOut {
+    Stdout = 1,
+    Stderr = 2,
+}
+
+#[derive(Default)]
+struct BlockingState {
+    completed: Vec<BlockingCompletion>,
+    waiting: bool,
+    panicked: bool,
+}
+
+#[derive(Default)]
+struct WriteQueue {
+    in_flight: bool,
+    queued: Vec<QueuedWrite>,
+    spare: Vec<QueuedWrite>,
+}
+
+impl WriteQueue {
+    #[inline]
+    const fn is_in_flight(&self) -> bool {
+        self.in_flight
+    }
+
+    fn enqueue(&mut self, item: QueuedWrite) -> Option<WriteBatch> {
+        if self.in_flight {
+            self.queued.push(item);
+            None
+        } else {
+            self.in_flight = true;
+            Some(WriteBatch::One(item))
+        }
+    }
+
+    fn finish(&mut self, recycled: Option<Vec<QueuedWrite>>) -> Option<WriteBatch> {
+        debug_assert!(self.in_flight);
+        if let Some(spare) = recycled {
+            debug_assert_eq!(spare.len(), 0);
+            if spare.capacity() <= MAX_SPARE_QUEUE_CAPACITY {
+                self.spare = spare;
+            }
+        }
+        let next = match self.queued.len() {
+            0 => {
+                self.in_flight = false;
+                None
+            }
+            1 => self.queued.pop().map(WriteBatch::One),
+            _ => {
+                let spare = mem::take(&mut self.spare);
+                return Some(WriteBatch::Many(mem::replace(&mut self.queued, spare)));
+            }
+        };
+        if self.spare.capacity() > self.queued.capacity() {
+            mem::swap(&mut self.queued, &mut self.spare);
+        }
+        next
+    }
+}
+
+impl ReactiveDispatch {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            wake: Arc::new(ReactorWake {
+                reactor: Poller::new()?,
+                blocking: Mutex::new(BlockingState::default()),
+                has_completed: AtomicBool::new(false),
+            }),
+            events: Events::with_capacity(INITIAL_EVENTS_CAPACITY),
+            reactor_in_flight: 0,
+            ready: VecDeque::new(),
+            blocking_buf: Vec::new(),
+            stdout_writes: WriteQueue::default(),
+            stderr_writes: WriteQueue::default(),
+        })
+    }
+
+    const fn stdio_queue_mut(&mut self, out: StdioOut) -> &mut WriteQueue {
+        match out {
+            StdioOut::Stdout => &mut self.stdout_writes,
+            StdioOut::Stderr => &mut self.stderr_writes,
+        }
+    }
+
+    #[inline]
+    const fn has_blocking_in_flight(&self) -> bool {
+        self.stdout_writes.is_in_flight() || self.stderr_writes.is_in_flight()
+    }
+
+    #[inline]
+    const fn has_in_flight(&self) -> bool {
+        self.reactor_in_flight > 0 || self.has_blocking_in_flight()
+    }
+
+    /// Submits a stdio write to the `blocking` pool rather than registering the
+    /// fd with `polling`: stdout/stderr may be redirected to a regular file
+    /// (where `epoll` returns `EPERM`), may be non-socket handles on Windows,
+    /// and must not have `O_NONBLOCK` toggled on inherited open file descriptions.
+    fn submit_stdio_write(&mut self, out: StdioOut, buf: Vec<u8>, user_data: Option<TaskId>) {
+        if let Some(batch) = self.stdio_queue_mut(out).enqueue((buf, user_data)) {
+            self.spawn_stdio_writes(out, batch);
+        }
+    }
+
+    fn spawn_stdio_writes(&self, out: StdioOut, batch: WriteBatch) {
+        let wake = Arc::clone(&self.wake);
+        blocking::unblock(move || {
+            let guard = DropGuard::new(&wake, |wake| {
+                wake.complete_blocking(|state| state.panicked = true);
+            });
+            let result = match out {
+                StdioOut::Stdout => write_stdio_batch(&mut *stdout(), batch),
+                StdioOut::Stderr => write_stdio_batch(&mut stderr().lock(), batch),
+            };
+            wake.complete_blocking(|state| {
+                state
+                    .completed
+                    .push(BlockingCompletion::StdioWrite { out, result });
+            });
+            DropGuard::dismiss(guard);
+        })
+        .detach();
+    }
+
+    /// Lock-free fast path for [`Self::drain_blocking`] when not arming or
+    /// disarming `waiting`.
+    fn try_drain_blocking(&mut self) {
+        if self.wake.has_completed.load(Relaxed) {
+            self.drain_blocking(false);
+        }
+    }
+
+    /// Drains completed blocking ops into `self.ready` and spawns any follow-up
+    /// batches. Under the same lock, sets `waiting` to `sleep_if_empty` when
+    /// empty (and clears it when draining), returning `true` iff the caller
+    /// should sleep in [`Self::wait_reactor`].
+    fn drain_blocking(&mut self, sleep_if_empty: bool) -> bool {
+        let mut completed = {
+            let mut state = self.wake.blocking.lock();
+            assert!(!state.panicked, "I/O worker panicked!");
+            if state.completed.is_empty() {
+                state.waiting = sleep_if_empty;
+                return sleep_if_empty;
+            }
+            self.wake.has_completed.store(false, Relaxed);
+            state.waiting = false;
+            mem::replace(&mut state.completed, mem::take(&mut self.blocking_buf))
+        };
+        for completion in completed.drain(..) {
+            match completion {
+                BlockingCompletion::StdioWrite { out, result } => {
+                    self.complete_stdio_write(out, result);
+                }
+            }
+        }
+        self.blocking_buf = completed;
+        false
+    }
+
+    fn complete_stdio_write(&mut self, out: StdioOut, result: WriteCompletion) {
+        let recycled = match result {
+            WriteCompletion::One(done) => {
+                self.ready.push_back(done);
+                None
+            }
+            WriteCompletion::Many { mut items, errs } => {
+                self.ready.reserve(items.len());
+                if errs.is_empty() {
+                    self.ready.extend(
+                        items
+                            .drain(..)
+                            .map(|(_, user_data)| (Ok(IoResponse::Empty), user_data)),
+                    );
+                } else {
+                    let mut errs = errs.into_iter().peekable();
+                    self.ready
+                        .extend(items.drain(..).enumerate().map(|(idx, (_, user_data))| {
+                            let res = match errs.next_if(|&(err_idx, _)| err_idx == idx) {
+                                Some((_, err)) => Err(err),
+                                None => Ok(IoResponse::Empty),
+                            };
+                            (res, user_data)
+                        }));
+                    debug_assert!(errs.next().is_none());
+                }
+                Some(items)
+            }
+        };
+        if let Some(batch) = self.stdio_queue_mut(out).finish(recycled) {
+            self.spawn_stdio_writes(out, batch);
+        }
+    }
+
+    fn wait_reactor(&mut self, timeout: Option<Duration>) -> Result<()> {
+        self.events.clear();
+        self.wake.reactor.wait(&mut self.events, timeout)?;
+        Ok(())
+    }
+}
+
+fn write_stdio_batch(writer: &mut impl Write, batch: WriteBatch) -> WriteCompletion {
+    match batch {
+        WriteBatch::One((buf, user_data)) => {
+            let res = writer.write_all(&buf).map(|()| IoResponse::Empty);
+            WriteCompletion::One((res, user_data))
+        }
+        WriteBatch::Many(mut items) => {
+            // we aggregate errors instead of short-circuiting on the first one
+            // because of `PROCINFO["NONFATAL"]`.
+            let mut errs = Vec::new();
+            // We don't use `write_vectored` because batching and buffering
+            // already amortize the costs in the typical case, and it isn't
+            // worth the extra bookkeeping (tracking per-task buffer boundaries
+            // on partial writes or errors). It's also not vectored on Windows.
+            for (idx, (buf, _)) in items.iter_mut().enumerate() {
+                // this ensures the buffer is freed by the worker thread.
+                let payload = mem::take(buf);
+                if let Err(err) = writer.write_all(&payload) {
+                    errs.push((idx, err));
+                }
+            }
+            WriteCompletion::Many { items, errs }
+        }
+    }
+}
+
+impl IoDispatch for ReactiveDispatch {
+    fn submit(&mut self, req: IoRequest, user_data: Option<TaskId>) {
+        match req {
+            IoRequest::Read { .. } => todo!(),
+            IoRequest::Write { id: StreamId::STDOUT, buf } => {
+                self.submit_stdio_write(StdioOut::Stdout, buf, user_data);
+            }
+            IoRequest::Write { id: StreamId::STDERR, buf } => {
+                self.submit_stdio_write(StdioOut::Stderr, buf, user_data);
+            }
+            IoRequest::Write { .. } => todo!(),
+            IoRequest::Dependent(..) => todo!(),
+            IoRequest::Batched(..) => todo!(),
+        }
+    }
+
+    fn complete(&mut self) -> Result<Option<Completion>> {
+        loop {
+            if let Some(done) = self.ready.pop_front() {
+                return Ok(Some(done));
+            }
+            if !self.has_in_flight() {
+                return Ok(None);
+            }
+            if !self.has_blocking_in_flight() {
+                self.wait_reactor(None)?;
+                continue;
+            }
+            if self.drain_blocking(true) {
+                // Disarm `waiting` before returning; if `ready` is still empty,
+                // the next iteration re-enters `drain_blocking(true)`, which
+                // clears or re-arms `waiting` under the same lock.
+                match self.wait_reactor(None) {
+                    Err(err) => {
+                        self.wake.blocking.lock().waiting = false;
+                        return Err(err);
+                    }
+                    Ok(()) if !self.ready.is_empty() => {
+                        self.drain_blocking(false);
+                    }
+                    Ok(()) => {}
+                }
+            }
+        }
+    }
+
+    fn try_complete(&mut self) -> Result<Option<Completion>> {
+        // fast path
+        if let Some(done) = self.ready.pop_front() {
+            return Ok(Some(done));
+        }
+
+        if self.has_blocking_in_flight() {
+            self.try_drain_blocking();
+            if let Some(done) = self.ready.pop_front() {
+                return Ok(Some(done));
+            }
+        }
+        if self.reactor_in_flight == 0 {
+            return Ok(None);
+        }
+        self.wait_reactor(Some(Duration::ZERO))?;
+        Ok(self.ready.pop_front())
+    }
+}

@@ -159,8 +159,21 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
             .chain(args.operands.iter().map(OsString::as_os_str))
             .map(OsStr::as_encoded_bytes),
     );
-    let res =
-        AwkRt::new(&mut intrp, bc, &args.read_queue, SyncDriver, diagnostics).main_event_loop();
+
+    let res = if bc.needs_concurrency {
+        cfg_select! {
+            target_arch = "wasm32" => {
+                unimplemented!("Concurrency in wasm is unsupported at the moment!")
+            }
+            _ => {
+                let driver = event::AsyncDriver::new(event::ReactiveDispatch::new()?);
+                let mut rt = AwkRt::new(&mut intrp, bc, &args.read_queue, driver, diagnostics);
+                rt.main_event_loop()
+            }
+        }
+    } else {
+        AwkRt::new(&mut intrp, bc, &args.read_queue, SyncDriver, diagnostics).main_event_loop()
+    };
 
     if let Err(err) = res {
         exit_err(Some(err), AWK_FATAL_CODE);

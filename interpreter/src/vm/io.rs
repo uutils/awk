@@ -47,7 +47,7 @@ pub enum IoResponse {
 /// Identifies a stream in the VM's [`IoTable`]. The first three are stdio and
 /// registered when the table is created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StreamId(usize);
+pub struct StreamId(pub usize);
 
 impl StreamId {
     pub const STDIN: Self = Self(0);
