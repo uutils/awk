@@ -44,6 +44,7 @@ pub struct Bytecode<'a> {
     pub(crate) end_file_label: Label,
     pub(crate) end_label: Label,
     pub(crate) rules_label: Label,
+    pub needs_concurrency: bool,
 }
 
 pub struct CodeGen<'a> {
@@ -741,6 +742,7 @@ impl<'a> CodeGen<'a> {
                                 name.literal.to_string(),
                             ));
                         }
+                        this.bc.needs_concurrency = true;
                         let name = this.symbols.get_user_fun(name);
                         let range = this.gen_call_convention(RtType::Any, args);
                         let (start, end) = range.as_range();
@@ -1285,6 +1287,7 @@ impl<'a> Bytecode<'a> {
             end_label: Label(0),
             rules_label: Label(0),
             funs_label: Label(0),
+            needs_concurrency: false,
         }
     }
 
