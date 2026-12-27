@@ -13,7 +13,7 @@ use std::{
     collections::VecDeque,
     convert::Infallible,
     fs::File,
-    io::{self, BufRead, BufReader, IsTerminal, Read, Result, StdinLock, Write, stderr, stdin},
+    io::{self, IsTerminal, Read, Result, Write, stderr},
     ops::{ControlFlow, DerefMut},
     path::Path,
     process::exit,
@@ -21,7 +21,7 @@ use std::{
 
 use interpreter::{
     Bytecode, CodeRange, CtrlSig, Interpreter, InterpreterError, Signal, TaskId,
-    io::{IoRequest, StreamId},
+    io::{DEFAULT_BLOCK_SIZE, IoRequest, StreamId},
 };
 use parser::DiagnosticStore;
 #[cfg(not(target_arch = "wasm32"))]
@@ -47,12 +47,19 @@ pub struct AwkRt<'a, 'b, D> {
 }
 
 pub(super) enum Completion {
+    Read { stream: StreamId, res: Result<Vec<u8>> },
     Write { stream: StreamId, task: Option<TaskId>, res: Result<Vec<u8>> },
 }
 
 /// A common I/O interface for io_uring-esque interfaces, but it is also
 /// adaptable to reactive I/O APIs.
 pub(super) trait IoDispatch {
+    /// Registers an opened file stream under `id`.
+    fn register_file(&mut self, id: StreamId, file: File);
+
+    /// Unregisters `id` and drops its file handle once no longer in flight.
+    fn unregister(&mut self, id: StreamId);
+
     /// Enqueues an I/O operation, from a task or from the driver itself.
     fn submit(&mut self, req: IoRequest, task: Option<TaskId>);
 
@@ -69,6 +76,12 @@ pub trait TaskDriver {
     /// Drives `self.main_task` to completion. Returns the first [`CtrlSig`] on success.
     fn drive_task(&mut self) -> Result<CtrlSig>;
 
+    /// Hands an opened input file over to the driver.
+    fn register_file(&mut self, id: StreamId, file: File);
+
+    /// Drops the driver's handle on an input stream, if it has one.
+    fn unregister(&mut self, id: StreamId);
+
     /// Drives all remaining spawned tasks to completion.
     fn join_tasks(&mut self) -> Result<CtrlSig>;
 
@@ -79,9 +92,12 @@ pub trait TaskDriver {
     fn flush_streams(&mut self) -> Result<()>;
 }
 
-/// An (empty) driver that encodes the basic logic needed to run regular,
-/// non-concurrent awk code.
-pub struct SyncDriver;
+/// A driver that encodes the basic logic needed to run regular, non-concurrent
+/// awk code with direct blocking I/O.
+#[derive(Default)]
+pub struct SyncDriver {
+    input_file: Option<(StreamId, File)>,
+}
 
 /// A VM driver that supports scheduling concurrent tasks. The I/O interface is
 /// injected in [`Self::dispatch`].
@@ -115,6 +131,24 @@ where
         let main_task = intrp.spawn(CodeRange::default());
         intrp.set_stdout_tty(io::stdout().is_terminal());
         Self { intrp, bc, queue, main_task, driver, diagnostics }
+    }
+
+    fn open_input_file(&mut self, file: File) {
+        let id = self.intrp.open_input_stream();
+        self.register_file(id, file);
+    }
+
+    fn close_current_input(&mut self) {
+        if let Some(stream) = self.intrp.current_input_stream() {
+            self.unregister(stream);
+            self.intrp.close_input_stream(stream);
+        }
+    }
+
+    fn close_stdin(&mut self) {
+        if let Some(id) = self.intrp.stdin_stream() {
+            self.intrp.close_input_stream(id);
+        }
     }
 
     pub fn main_event_loop(&mut self) -> Result<()> {
@@ -262,62 +296,67 @@ where
     /// Executes the user's regular rules. Will consume the arguments queue and dispatch as needed.
     pub fn rule_event_loop(&mut self) -> Result<()> {
         let range = self.bc.rules_code();
-        // Input is read unless the program has only BEGIN rules
-        if range.is_empty()
-            && self.bc.end_code().is_empty()
-            && self.bc.begin_file_code().is_empty()
-            && self.bc.end_file_code().is_empty()
-        {
+        // Input is read unless the program has only BEGIN rules.
+        if range.is_empty() {
             return Ok(());
         }
 
-        let mut reader = BufReader::new(ReadSource::None);
-
         while let Some(item) = self.queue.split_off_first() {
-            let (path, res) = match item {
-                ArgQueueItem::File(path) => {
-                    (Some(path.as_path()), File::open(path).map(ReadSource::File))
+            match item {
+                ArgQueueItem::File(path) => match File::open(path) {
+                    Ok(file) => {
+                        if self.begin_file_event_loop(Some(path), None)? {
+                            continue;
+                        }
+                        self.open_input_file(file);
+                    }
+                    Err(err) => {
+                        self.begin_file_event_loop(Some(path), Some(err))?;
+                        continue; // it not returning an error here implies `Ok(true)`.
+                    }
+                },
+                ArgQueueItem::Stdio => {
+                    if self.begin_file_event_loop(None, None)? {
+                        self.close_stdin();
+                        continue;
+                    }
+                    self.intrp.select_stdin();
                 }
-                ArgQueueItem::Stdio => (None, Ok(ReadSource::Stdin(stdin().lock()))),
                 ArgQueueItem::Assignment(KeyValue { .. }) => {
                     // TODO assign variable
                     continue;
                 }
-            };
-            let src = match res {
-                Ok(src) => {
-                    if self.begin_file_event_loop(path, None)? {
-                        continue;
-                    }
-                    src
-                }
-                Err(err) => {
-                    self.begin_file_event_loop(path, Some(err))?;
-                    continue; // it not returning an error here implies `Ok(true)`.
-                }
-            };
+            }
 
-            reader.consume(reader.buffer().len());
-            *reader.get_mut() = src;
-
-            // File event loop: read record, wrap rule event loop, endfile.
-            while self.intrp.read_record(&mut reader)? {
+            loop {
                 match self.drive(range.clone())? {
                     CtrlSig::End | CtrlSig::Next => {} // read next record & run rules
                     CtrlSig::NextFile => break,        // clean-up & read next file
                     CtrlSig::Exit(code) => {
+                        self.close_current_input();
                         self.end_event_loop(EndCause::Exit(code))?;
                     }
                 }
             }
+            self.close_current_input(); // close file before ENDFILE and opening next one
             self.end_file_event_loop()?;
-            *reader.get_mut() = ReadSource::None; // close file before opening next one
         }
         Ok(())
     }
 }
 
 impl AwkRt<'_, '_, SyncDriver> {
+    fn perform_blocking_read(&mut self, id: StreamId, buf: Vec<u8>) -> Result<Vec<u8>> {
+        if Some(id) == self.intrp.stdin_stream() {
+            return read_chunk(&mut stdin(), buf);
+        }
+        let Some((active_id, ref mut file)) = self.driver.input_file else {
+            unreachable!("read on unregistered input stream {id:?}");
+        };
+        debug_assert_eq!(id, active_id);
+        read_chunk(file, buf)
+    }
+
     fn perform_blocking_write(&mut self, id: StreamId, buf: Vec<u8>) -> Result<Vec<u8>> {
         if id == self.intrp.stdout_stream() {
             stdout().write_all(&buf).map(|()| buf)
@@ -336,6 +375,11 @@ impl TaskDriver for AwkRt<'_, '_, SyncDriver> {
         loop {
             match self.intrp.poll(self.main_task, &self.bc) {
                 Ok(Signal::Suspend(req)) => match req {
+                    IoRequest::Read { id, buf } => {
+                        let res = self.perform_blocking_read(id, buf);
+                        let woken = self.intrp.complete_read(id, res);
+                        debug_assert_eq!(woken, Some(self.main_task));
+                    }
                     IoRequest::Write { id, buf } => {
                         let res = self.perform_blocking_write(id, buf);
                         let woken = self.intrp.complete_write(Some(self.main_task), id, res);
@@ -351,6 +395,14 @@ impl TaskDriver for AwkRt<'_, '_, SyncDriver> {
                 }
             }
         }
+    }
+
+    fn register_file(&mut self, id: StreamId, file: File) {
+        self.driver.input_file = Some((id, file));
+    }
+
+    fn unregister(&mut self, id: StreamId) {
+        self.driver.input_file.take_if(|&mut (open, _)| open == id);
     }
 
     #[inline]
@@ -395,6 +447,14 @@ impl<E: IoDispatch> TaskDriver for AwkRt<'_, '_, AsyncDriver<E>> {
             };
             task = next;
         }
+    }
+
+    fn register_file(&mut self, id: StreamId, file: File) {
+        self.driver.dispatch.register_file(id, file);
+    }
+
+    fn unregister(&mut self, id: StreamId) {
+        self.driver.dispatch.unregister(id);
     }
 
     fn join_tasks(&mut self) -> Result<CtrlSig> {
@@ -488,6 +548,11 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
                 let res = if task.is_none() { Ok(res?) } else { res };
                 if let Some(woken) = self.intrp.complete_write(task, stream, res) {
                     self.driver.ready.push_back(woken);
+                }
+            }
+            Completion::Read { stream, res } => {
+                if let Some(waiter) = self.intrp.complete_read(stream, res) {
+                    self.driver.ready.push_back(waiter);
                 }
             }
         }
@@ -584,6 +649,50 @@ impl<E: IoDispatch> AsyncDriver<E> {
     }
 }
 
+pub(super) fn read_chunk(reader: &mut impl Read, mut buf: Vec<u8>) -> Result<Vec<u8>> {
+    let start = buf.len();
+    let target = buf.capacity().min(start + DEFAULT_BLOCK_SIZE);
+    debug_assert!(target > start);
+    buf.resize(target, 0);
+    loop {
+        match reader.read(&mut buf[start..]) {
+            Ok(n) => {
+                buf.truncate(start + n);
+                return Ok(buf);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Returns an unbuffered handle to stdin.
+#[inline]
+pub(super) fn stdin() -> impl Read {
+    cfg_select! {
+        any(unix, target_os = "wasi") => {
+            use std::{
+                mem::ManuallyDrop,
+                os::fd::{AsRawFd, FromRawFd},
+            };
+
+            struct RawStdin(ManuallyDrop<File>);
+
+            impl Read for RawStdin {
+                fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                    self.0.read(buf)
+                }
+            }
+
+            // SAFETY: fd 0 stays open; ManuallyDrop never closes it (assumes it was open at start).
+            RawStdin(ManuallyDrop::new(unsafe {
+                File::from_raw_fd(io::stdin().as_raw_fd())
+            }))
+        }
+        _ => io::stdin().lock(),
+    }
+}
+
 /// Returns an unbuffered handle to stdout.
 #[inline]
 fn stdout() -> impl DerefMut<Target: Write + Sized> {
@@ -662,20 +771,4 @@ const fn misplaced_ctrl_sig(sig: &CtrlSig, rule: &'static str) -> EventError {
         "nextfile"
     };
     EventError::MisplacedCtrlSig { stmt, rule }
-}
-
-enum ReadSource<'a> {
-    Stdin(StdinLock<'a>),
-    File(File),
-    None,
-}
-
-impl Read for ReadSource<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        match self {
-            Self::File(f) => f.read(buf),
-            Self::Stdin(f) => f.read(buf),
-            Self::None => Ok(0),
-        }
-    }
 }

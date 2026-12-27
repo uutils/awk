@@ -95,8 +95,6 @@ pub struct Interpreter<'a> {
     global_reg_hwm: RegWidth,
     pub(crate) symbols: SymbolTable<'a>,
     pub(crate) record: Record,
-    /// Unconsumed input left after a regexp `RS` match; cleared on each new file.
-    rs_leftover: StdVec<u8>,
     /// Cached regexp `Value` for multi-character `RS`; invalidated when `RS` changes.
     rs_regex_cache: Option<Value<'a>>,
     dynamic_regex_cache: HashMap<StdVec<u8>, Rc<AwkRegex>>,
@@ -294,7 +292,6 @@ impl<'a> Interpreter<'a> {
             global_reg_hwm: code.regs.hwm,
             symbols: code.symbols,
             record: Record::new(),
-            rs_leftover: StdVec::new(),
             rs_regex_cache: None,
             dynamic_regex_cache: HashMap::new(),
             consts: code.consts,
@@ -383,8 +380,8 @@ impl<'a> Interpreter<'a> {
     }
 
     /// This is the entry point the VM offers to the runtime for execution. It
-    /// advances `task` until it finishes or suspends. The `complete_*` methods
-    /// for the last [`IoRequest`] must be called first if applicable. The VM
+    /// advances `task` until it finishes or suspends. The  `complete_*` methods
+    /// for the last [`IoRequest`] must be called first if it applicable. The VM
     /// handles the error handling logic and applies the result onto the state.
     ///
     /// # Panics

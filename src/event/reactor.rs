@@ -15,6 +15,7 @@
 
 use std::{
     collections::VecDeque,
+    fs::File,
     io::{self, Write, stderr},
     mem::{self, DropGuard},
     num::NonZeroUsize,
@@ -32,7 +33,7 @@ use interpreter::{
 use parking_lot::Mutex;
 use polling::{Events, Poller};
 
-use crate::event::{Completion, IoDispatch, Result, stdout};
+use crate::event::{Completion, IoDispatch, Result, read_chunk, stdin, stdout};
 
 type QueuedWrite = (Vec<u8>, Option<TaskId>);
 
@@ -46,8 +47,12 @@ pub struct ReactiveDispatch {
     wake: Arc<ReactorWake>,
     events: Events,
     reactor_in_flight: usize,
+    blocking_reads_in_flight: usize,
     ready: VecDeque<Completion>,
     blocking_buf: Vec<BlockingCompletion>,
+    /// Indexed by [`StreamId::slot`]. Workers hold a clone, so closing mid-read is safe.
+    stream_files: Vec<Option<(StreamId, Arc<File>)>>,
+    stdin: Option<StreamId>,
     stdout: StreamId,
     stderr: StreamId,
     /// Per-stream write queues so concurrent writes to stdout/stderr preserve
@@ -87,6 +92,7 @@ impl ReactorWake {
 }
 
 enum BlockingCompletion {
+    Read { stream: StreamId, res: Result<Vec<u8>> },
     StdioWrite { out: StdioOut, result: WriteCompletion },
 }
 
@@ -163,7 +169,7 @@ impl WriteQueue {
 }
 
 impl ReactiveDispatch {
-    pub fn new(stdout: StreamId, stderr: StreamId) -> Result<Self> {
+    pub fn new(stdin: Option<StreamId>, stdout: StreamId, stderr: StreamId) -> Result<Self> {
         Ok(Self {
             wake: Arc::new(ReactorWake {
                 reactor: Poller::new()?,
@@ -172,8 +178,11 @@ impl ReactiveDispatch {
             }),
             events: Events::with_capacity(INITIAL_EVENTS_CAPACITY),
             reactor_in_flight: 0,
+            blocking_reads_in_flight: 0,
             ready: VecDeque::new(),
             blocking_buf: Vec::new(),
+            stream_files: Vec::new(),
+            stdin,
             stdout,
             stderr,
             stdout_writes: WriteQueue::default(),
@@ -197,12 +206,51 @@ impl ReactiveDispatch {
 
     #[inline]
     const fn has_blocking_in_flight(&self) -> bool {
-        self.stdout_writes.is_in_flight() || self.stderr_writes.is_in_flight()
+        self.stdout_writes.is_in_flight()
+            || self.stderr_writes.is_in_flight()
+            || self.blocking_reads_in_flight > 0
     }
 
     #[inline]
     const fn has_in_flight(&self) -> bool {
         self.reactor_in_flight > 0 || self.has_blocking_in_flight()
+    }
+
+    fn spawn_blocking(&self, f: impl FnOnce() -> BlockingCompletion + Send + 'static) {
+        let wake = Arc::clone(&self.wake);
+        blocking::unblock(move || {
+            let guard = DropGuard::new(&wake, |wake| {
+                wake.complete_blocking(|state| state.panicked = true);
+            });
+            let completion = f();
+            wake.complete_blocking(|state| state.completed.push(completion));
+            DropGuard::dismiss(guard);
+        })
+        .detach();
+    }
+
+    fn submit_read(&mut self, id: StreamId, buf: Vec<u8>) {
+        self.blocking_reads_in_flight += 1;
+        let file = if self.stdin == Some(id) {
+            None
+        } else {
+            let Some((_, file)) = self
+                .stream_files
+                .get(id.slot())
+                .and_then(|entry| entry.as_ref())
+                .filter(|(open, _)| *open == id)
+            else {
+                unreachable!("read on unregistered input stream {id:?}");
+            };
+            Some(Arc::clone(file))
+        };
+        self.spawn_blocking(move || {
+            let res = match file {
+                Some(file) => read_chunk(&mut &*file, buf),
+                None => read_chunk(&mut stdin(), buf),
+            };
+            BlockingCompletion::Read { stream: id, res }
+        });
     }
 
     /// Submits a stdio write to the `blocking` pool rather than registering the
@@ -216,23 +264,13 @@ impl ReactiveDispatch {
     }
 
     fn spawn_stdio_writes(&self, out: StdioOut, batch: WriteBatch) {
-        let wake = Arc::clone(&self.wake);
-        blocking::unblock(move || {
-            let guard = DropGuard::new(&wake, |wake| {
-                wake.complete_blocking(|state| state.panicked = true);
-            });
+        self.spawn_blocking(move || {
             let result = match out {
                 StdioOut::Stdout => write_stdio_batch(&mut *stdout(), batch),
                 StdioOut::Stderr => write_stdio_batch(&mut stderr().lock(), batch),
             };
-            wake.complete_blocking(|state| {
-                state
-                    .completed
-                    .push(BlockingCompletion::StdioWrite { out, result });
-            });
-            DropGuard::dismiss(guard);
-        })
-        .detach();
+            BlockingCompletion::StdioWrite { out, result }
+        });
     }
 
     /// Lock-free fast path for [`Self::drain_blocking`] when not arming or
@@ -261,6 +299,10 @@ impl ReactiveDispatch {
         };
         for completion in completed.drain(..) {
             match completion {
+                BlockingCompletion::Read { stream, res } => {
+                    self.blocking_reads_in_flight -= 1;
+                    self.ready.push_back(Completion::Read { stream, res });
+                }
                 BlockingCompletion::StdioWrite { out, result } => {
                     self.complete_stdio_write(out, result);
                 }
@@ -342,9 +384,24 @@ fn write_stdio_batch(writer: &mut impl Write, batch: WriteBatch) -> WriteComplet
 }
 
 impl IoDispatch for ReactiveDispatch {
+    fn register_file(&mut self, id: StreamId, file: File) {
+        let slot = id.slot();
+        if self.stream_files.len() <= slot {
+            self.stream_files.resize_with(slot + 1, || None);
+        }
+        debug_assert!(self.stream_files[slot].is_none());
+        self.stream_files[slot] = Some((id, Arc::new(file)));
+    }
+
+    fn unregister(&mut self, id: StreamId) {
+        if let Some(slot) = self.stream_files.get_mut(id.slot()) {
+            slot.take_if(|(open, _)| *open == id);
+        }
+    }
+
     fn submit(&mut self, req: IoRequest, task: Option<TaskId>) {
         match req {
-            IoRequest::Read { .. } => todo!(),
+            IoRequest::Read { id, buf } => self.submit_read(id, buf),
             IoRequest::Write { id, buf } if id == self.stdout => {
                 self.submit_stdio_write(StdioOut::Stdout, buf, task);
             }

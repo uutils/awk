@@ -98,9 +98,15 @@ impl<'a> CodeGen<'a> {
         self.bc.end_file_label = self.lower_special_rules(&ast.end_file);
         self.bc.end_label = self.lower_special_rules(&ast.end);
         self.bc.rules_label = Label(self.bc.len());
-
-        for rule in &ast.rules {
-            self.lower_rule(rule);
+        let reads_input = !ast.rules.is_empty()
+            || !ast.begin_file.is_empty()
+            || !ast.end_file.is_empty()
+            || !ast.end.is_empty();
+        if reads_input {
+            self.emit(Instruction::ReadRecord);
+            for rule in &ast.rules {
+                self.lower_rule(rule);
+            }
         }
 
         if let Some((meta, err)) = self.lowering_error.take() {
