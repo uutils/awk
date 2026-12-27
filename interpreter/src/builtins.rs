@@ -14,6 +14,7 @@
 //! documentation. Non-trivial builtins are stubbed with `todo!` until implemented.
 
 use parser::{AriadneSpan, BuiltinFunction};
+use rc_vec::RcVec as Vec;
 
 use crate::{
     InterpreterError,
@@ -22,8 +23,6 @@ use crate::{
         types::{Value, str_to_num},
     },
 };
-
-use rc_vec::RcVec as Vec;
 
 /// Bit width used by gawk bitwise ops on ordinary (non-MPFR) numbers.
 const BIT_MASK: u64 = (1u64 << 53) - 1;

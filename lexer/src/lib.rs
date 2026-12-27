@@ -12,13 +12,12 @@ mod locale_encoding;
 use core::str;
 use std::{borrow::Cow, ops::Range, range::Range as NewRange, slice::SliceIndex};
 
+pub use blob::{BlobId, IdentId, StaticInterner};
 pub use locale_encoding::LocaleEncoding;
 pub use logos::SpannedIter;
 use logos::{Logos, Skip};
 use memchr::{memchr, memchr3};
 use thiserror::Error;
-
-pub use blob::{BlobId, IdentId, StaticInterner};
 
 pub type Lexer<'a> = logos::Lexer<'a, Token>;
 pub type Result<T, E = LexingError> = std::result::Result<T, E>;
