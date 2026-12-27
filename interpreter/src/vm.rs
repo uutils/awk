@@ -1097,7 +1097,8 @@ impl<'a> Interpreter<'a> {
         let offset = self.ctx.reg_offset;
         let range = self.ctx.registers.get_range(start..end, offset);
 
-        let stream = self.io.get_mut(StreamId::STDOUT);
+        let stdout = self.io.stdout();
+        let stream = self.io.get_mut(stdout);
         let flush = stream.fill_with(|buf| {
             if matches!(fun, Command::Printf) {
                 let (fmt, args) = range.split_first().ok_or(FormatError::NoFormat)?;
@@ -1122,7 +1123,7 @@ impl<'a> Interpreter<'a> {
             Ok(())
         });
         match flush {
-            Ok(flush) => Ok(flush.map(|buf| IoRequest::Write { id: StreamId::STDOUT, buf })),
+            Ok(flush) => Ok(flush.map(|buf| IoRequest::Write { id: stdout, buf })),
             Err(err) => Err(InterpreterError::Printf(self.get_span(metadata), err)),
         }
     }

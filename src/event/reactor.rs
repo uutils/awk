@@ -48,6 +48,8 @@ pub struct ReactiveDispatch {
     reactor_in_flight: usize,
     ready: VecDeque<Completion>,
     blocking_buf: Vec<BlockingCompletion>,
+    stdout: StreamId,
+    stderr: StreamId,
     /// Per-stream write queues so concurrent writes to stdout/stderr preserve
     /// submission order while running off-thread on `blocking`.
     stdout_writes: WriteQueue,
@@ -98,11 +100,10 @@ enum WriteBatch {
     Many(Vec<QueuedWrite>),
 }
 
-/// Subset of [`StreamId`].
 #[derive(Clone, Copy)]
 enum StdioOut {
-    Stdout = 1,
-    Stderr = 2,
+    Stdout,
+    Stderr,
 }
 
 #[derive(Default)]
@@ -162,7 +163,7 @@ impl WriteQueue {
 }
 
 impl ReactiveDispatch {
-    pub fn new() -> Result<Self> {
+    pub fn new(stdout: StreamId, stderr: StreamId) -> Result<Self> {
         Ok(Self {
             wake: Arc::new(ReactorWake {
                 reactor: Poller::new()?,
@@ -173,6 +174,8 @@ impl ReactiveDispatch {
             reactor_in_flight: 0,
             ready: VecDeque::new(),
             blocking_buf: Vec::new(),
+            stdout,
+            stderr,
             stdout_writes: WriteQueue::default(),
             stderr_writes: WriteQueue::default(),
         })
@@ -331,10 +334,10 @@ impl IoDispatch for ReactiveDispatch {
     fn submit(&mut self, req: IoRequest, user_data: Option<TaskId>) {
         match req {
             IoRequest::Read { .. } => todo!(),
-            IoRequest::Write { id: StreamId::STDOUT, buf } => {
+            IoRequest::Write { id, buf } if id == self.stdout => {
                 self.submit_stdio_write(StdioOut::Stdout, buf, user_data);
             }
-            IoRequest::Write { id: StreamId::STDERR, buf } => {
+            IoRequest::Write { id, buf } if id == self.stderr => {
                 self.submit_stdio_write(StdioOut::Stderr, buf, user_data);
             }
             IoRequest::Write { .. } => todo!(),
