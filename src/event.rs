@@ -21,7 +21,7 @@ use std::{
 
 use interpreter::{
     Bytecode, CodeRange, CtrlSig, Interpreter, InterpreterError, Signal, TaskId,
-    io::{IoRequest, IoResponse, StreamId},
+    io::{IoRequest, IoResponse},
 };
 use parser::DiagnosticStore;
 #[cfg(not(target_arch = "wasm32"))]
@@ -323,10 +323,10 @@ where
 
     fn perform_blocking_io(&mut self, req: IoRequest) -> Result<IoResponse> {
         match req {
-            IoRequest::Write { id: StreamId::STDOUT, buf } => {
+            IoRequest::Write { id, buf } if id == self.intrp.stdout_stream() => {
                 stdout().write_all(&buf).map(|()| IoResponse::Write(buf))
             }
-            IoRequest::Write { id: StreamId::STDERR, buf } => {
+            IoRequest::Write { id, buf } if id == self.intrp.stderr_stream() => {
                 stderr().write_all(&buf).map(|()| IoResponse::Write(buf))
             }
             _ => todo!(),

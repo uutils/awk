@@ -15,8 +15,8 @@ use std::{
 use atoi::atoi;
 use hashbrown::HashMap;
 use memchr::memmem;
-use slab::Slab;
 use smallvec::SmallVec;
+use thunderdome::Arena as Thunderdome;
 
 use super::ExecMode;
 use crate::{Interpreter, exactly_one_char, first_char, vm::types::Value};
@@ -45,15 +45,16 @@ pub enum IoResponse {
     Write(Vec<u8>),
 }
 
-/// Identifies a stream in the VM's [`IoTable`]. The first three are stdio and
-/// registered when the table is created.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StreamId(pub usize);
+/// Generational handle to a stream in the VM's [`IoTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct StreamId(thunderdome::Index);
 
 impl StreamId {
-    pub const STDIN: Self = Self(0);
-    pub const STDOUT: Self = Self(1);
-    pub const STDERR: Self = Self(2);
+    #[inline]
+    pub const fn slot(self) -> usize {
+        self.0.slot() as usize
+    }
 }
 
 /// Default buffer size for block-buffered streams.
@@ -76,7 +77,10 @@ pub(crate) enum FlushBehavior {
 pub(crate) struct IoTable {
     // bikeshed: there might be a read and write stream.
     _by_name: HashMap<Box<[u8]>, SmallVec<[StreamId; 2]>>,
-    slots: Slab<Stream>,
+    slots: Thunderdome<Stream>,
+    stdin: Option<StreamId>,
+    stdout: StreamId,
+    stderr: StreamId,
 }
 
 pub(crate) struct Stream {
@@ -154,19 +158,33 @@ impl Stream {
 
 impl IoTable {
     pub fn new() -> Self {
-        let mut slots = Slab::new();
-        for flush in [
-            FlushBehavior::Unbuffered, // stdin: never written to
-            FlushBehavior::Line,       // stdout: the driver sets it by tty-ness
-            FlushBehavior::Unbuffered, // stderr
-        ] {
-            slots.insert(Stream::new(flush));
+        let mut slots = Thunderdome::new();
+        let stdin = StreamId(slots.insert(Stream::new(FlushBehavior::Unbuffered)));
+        let stdout = StreamId(slots.insert(Stream::new(FlushBehavior::Line)));
+        let stderr = StreamId(slots.insert(Stream::new(FlushBehavior::Unbuffered)));
+        Self {
+            _by_name: HashMap::new(),
+            slots,
+            stdin: Some(stdin),
+            stdout,
+            stderr,
         }
-        Self { _by_name: HashMap::new(), slots }
     }
 
     pub(crate) fn get_mut(&mut self, id: StreamId) -> &mut Stream {
         &mut self.slots[id.0]
+    }
+
+    pub(crate) const fn stdin(&self) -> Option<StreamId> {
+        self.stdin
+    }
+
+    pub(crate) const fn stdout(&self) -> StreamId {
+        self.stdout
+    }
+
+    pub(crate) const fn stderr(&self) -> StreamId {
+        self.stderr
     }
 
     pub(crate) fn set_flush(&mut self, id: StreamId, flush: FlushBehavior) {
@@ -242,7 +260,20 @@ impl Interpreter<'_> {
         } else {
             FlushBehavior::Block(DEFAULT_BLOCK_SIZE)
         };
-        self.io.set_flush(StreamId::STDOUT, flush);
+        let stdout = self.io.stdout();
+        self.io.set_flush(stdout, flush);
+    }
+
+    pub const fn stdin_stream(&self) -> Option<StreamId> {
+        self.io.stdin()
+    }
+
+    pub const fn stdout_stream(&self) -> StreamId {
+        self.io.stdout()
+    }
+
+    pub const fn stderr_stream(&self) -> StreamId {
+        self.io.stderr()
     }
 
     pub fn flush_one(&mut self) -> Option<IoRequest> {
