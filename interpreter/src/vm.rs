@@ -28,7 +28,6 @@ use std::{
 
 use bumpalo::{Bump, collections::Vec};
 use hashbrown::HashMap;
-use itertools::Itertools;
 use minrx::RegexError;
 use parser::{
     AriadneSpan, Command, FileCache, Identifier, MetaId, MetadataStore, Redirection, Span,
@@ -85,6 +84,12 @@ pub enum ExecMode {
 /// take into account that variables can change across I/O boundaries with
 /// side-effects, and user code must be aware that globals can suffer from
 /// spooky action at a distance in concurrent code.
+///
+/// Do also note that the VM owns the concurrent tasks bookkeeping for pure
+/// convenience. Earlier revisions, to my delight, made this fully external,
+/// but passing around 100-bytes-long structs that then are moved to the heap
+/// is not really the path to fast context switches, so we own the task arena
+/// here and give the driver [`u64`]-sized [`TaskId`] handles.
 pub struct Interpreter<'a> {
     ctx: Task<'a>,
     global_reg_hwm: RegWidth,
@@ -104,47 +109,86 @@ pub struct Interpreter<'a> {
 
 const DYNAMIC_REGEX_CACHE_LIMIT: usize = 256;
 
-/// An independent flow of execution. These are created by the VM's
-/// [`Interpreter::spawn`] and can coexist.
 #[derive(Debug)]
-pub struct Task<'a> {
+enum TaskState<'a> {
+    /// Driver-owned task ([`Interpreter::spawn`]); cannot be passed to `join()`.
+    Root,
+    /// User-spawned `@concurrent` task currently executing with no joiner.
+    Running,
+    /// User-spawned task currently executing with a waiter parked in `join()`.
+    Awaited(TaskId),
+    /// Finished user-spawned task holding its return value until joined.
+    Done(Value<'a>),
+}
+
+/// An independent flow of execution. These are created by the VM's
+/// [`Interpreter::spawn`] & [`Interpreter::spawn_fun`].
+#[derive(Debug)]
+struct Task<'a> {
     frames: StdVec<CallFrame>,
     program_counter: IxWidth,
     code_end: IxWidth,
     registers: Registers<'a>,
     reg_offset: IxWidth,
     pending: Option<Pending>,
+    state: TaskState<'a>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A cheap handle to a task. Internally, this is a [`thunderdome::Index`],
+/// a [`u64`]-sized index into the generational arena. This is the only way the
+/// driver has to speak of tasks, since they are owned by the [`Interpreter`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct TaskId(thunderdome::Index);
 
 impl TaskId {
-    /// Points a finished task at a new chunk of code, keeping its allocations.
+    /// Points a root task at a new chunk of code, keeping its allocations.
     /// This is what a driver that runs the same rules for every record should
     /// use rather than spawning a new task each time.
+    ///
+    /// If the task was abandoned with an I/O request in flight, re-slots it in
+    /// the generational arena so any late completion carrying the old
+    /// [`TaskId`] is ignored.
     #[inline]
-    pub fn recycle(self, intrp: &mut Interpreter, code: CodeRange) {
+    pub fn recycle(&mut self, intrp: &mut Interpreter, code: CodeRange) {
         let n_regs = IxWidth::from(intrp.global_reg_hwm) + 1;
         let task = &mut intrp.tasks[self.0];
-        task.recycle(code);
+        let pending = task.pending.take();
+        task.program_counter = code.0.start;
+        task.code_end = code.0.end;
+        task.state = TaskState::Root;
+        task.registers.0.fill(Value::new_untyped());
         task.registers.reserve(n_regs);
+        task.unwind();
+        match pending {
+            Some(Pending::Io) => {
+                let task = intrp.tasks.remove(self.0).unwrap();
+                *self = Self(intrp.tasks.insert(task));
+            }
+            Some(Pending::Join { target, .. }) => intrp.tasks[target.0].state = TaskState::Running,
+            None => {}
+        }
     }
 
-    /// Whether the task is suspended and waiting for an [`IoResponse`].
+    /// Whether the task is live and currently waiting for a completion (an
+    /// [`IoResponse`] or for a task to finish).
     #[inline]
+    #[must_use]
     pub fn is_suspended(self, intrp: &Interpreter) -> bool {
-        intrp.tasks[self.0].is_suspended()
+        intrp
+            .tasks
+            .get(self.0)
+            .is_some_and(|task| matches!(task.pending, Some(Pending::Io)))
     }
 }
 
-/// Some information about the state the VM needs to update after an I/O
-/// operation.
+/// Suspension state for a parked task.
 #[derive(Clone, Copy, Debug)]
 enum Pending {
-    /// Any request that does not need further processing.
-    Generic,
+    /// Waiting on an [`IoResponse`] from the driver.
+    Io,
+    /// Waiting on `target` to finish and write its return value into `dest`.
+    Join { target: TaskId, dest: Reg },
 }
 
 impl Task<'_> {
@@ -157,24 +201,8 @@ impl Task<'_> {
             registers: Registers(StdVec::new()),
             reg_offset: 0,
             pending: None,
+            state: TaskState::Root,
         }
-    }
-
-    /// Points a finished task at a new chunk of code, keeping its allocations.
-    /// This is what a driver that runs the same rules for every record should
-    /// use rather than spawning a new task each time.
-    #[inline]
-    pub fn recycle(&mut self, code: CodeRange) {
-        self.program_counter = code.0.start;
-        self.code_end = code.0.end;
-        self.pending = None;
-        self.unwind();
-    }
-
-    /// Whether the task is suspended and waiting for an [`IoResponse`].
-    #[inline]
-    pub const fn is_suspended(&self) -> bool {
-        self.pending.is_some()
     }
 
     #[inline]
@@ -205,26 +233,44 @@ pub struct CallFrame {
 /// I/O APIs, and concurrency is essentially given for free.
 #[derive(Debug)]
 pub enum Signal {
+    /// The task is parked on [`Pending::Io`]; it is a logic error to wake it
+    /// without providing the respective [`IoResponse`]. Do note the program
+    /// counter of the task is advanced on resume.
     Suspend(IoRequest),
-    Terminal(CtrlSig),
+    /// The task finished with [`CtrlSig`], optionally waking a joiner whose
+    /// `join()` on this task was resolved eagerly.
+    Terminal(CtrlSig, Option<TaskId>),
+    /// The user has spawned a new concurrent task, with the given [`TaskId`].
+    /// The driver _should_ give it an execution turn to avoid starvation.
     Spawn(TaskId),
-    Joined(TaskId),
+    /// The task has joined another one, and must be parked until woken by a
+    /// [`Self::Terminal`] with the [`TaskId`] of this task.
+    Join,
+    /// The task has forfeited its execution turn. The driver may park another
+    /// one, or keep polling this if there are no other ready tasks.
     Yield,
 }
 
 /// These are the different signals emitted by the VM that cause a control flow
 /// change. These must handled diffently according to the type of rule and other
 /// considerations, so it is convenient to design the driver with different
-/// states and event loops.
+/// states and event loops. Do note that any task may emit any of these.
 #[derive(Debug)]
 pub enum CtrlSig {
+    /// The task has completed its execution. A root task has specific driver
+    /// implications; a spawned one is completed and may be joined or dropped.
     End,
+    /// Next record; the root task must be reset to the start of the rules by
+    /// the driver. If this is a spawned task, it is immediately completed.
     Next,
+    /// Next file; the root task must be reset to the start of the rules by
+    /// the driver. If this is a spawned task, it is immediately completed.
     NextFile,
     /// `None` for an `exit` without a status.
     Exit(Option<i32>),
 }
 
+/// Register array, allocating based on statically-analyzed space on-demand.
 #[derive(Debug)]
 pub struct Registers<'a>(StdVec<Value<'a>>);
 
@@ -289,7 +335,7 @@ impl<'a> Consts<'a> {
 
 impl<'a> Interpreter<'a> {
     /// Allocates a new task that can execute code independently. This is not
-    /// necessary to call if a finished task can be [`Task::recycle`]d.
+    /// necessary to call if a finished task can be [`TaskId::recycle`]d.
     pub fn spawn(&mut self, code: CodeRange) -> TaskId {
         let n_regs = self.global_reg_hwm as usize + 1;
         let task = Task {
@@ -299,6 +345,7 @@ impl<'a> Interpreter<'a> {
             registers: Registers(vec![Value::new_untyped(); n_regs]),
             reg_offset: 0,
             pending: None,
+            state: TaskState::Root,
         };
         TaskId(self.tasks.insert(task))
     }
@@ -320,6 +367,7 @@ impl<'a> Interpreter<'a> {
             }),
             reg_offset: 0,
             pending: None,
+            state: TaskState::Running,
         };
         TaskId(self.tasks.insert(task))
     }
@@ -329,6 +377,11 @@ impl<'a> Interpreter<'a> {
     /// a task has not suspended, and otherwise the last emitted [`IoResponse`]
     /// of the last [`IoRequest`]. The VM handles the error handling logic and
     /// applies the result onto the program state.
+    ///
+    /// # Panics
+    ///
+    /// If `task` is invalid or removed, parked on an `join()` whose task hasn't
+    /// completed, or if `wake` is mismatched for the pending operation.
     pub fn poll(
         &mut self,
         task: TaskId,
@@ -336,19 +389,58 @@ impl<'a> Interpreter<'a> {
         wake: Option<std::io::Result<IoResponse>>,
     ) -> Result<Signal> {
         mem::swap(&mut self.ctx, &mut self.tasks[task.0]);
+        assert!(
+            !matches!(self.ctx.state, TaskState::Done(_)),
+            "cannot poll a finished task",
+        );
         let res = self
             .complete_pending(wake, &bc.metadata)
-            .and_then(|()| self.run_chunk(&bc.code, &bc.metadata));
-        mem::swap(&mut self.tasks[task.0], &mut self.ctx);
+            .and_then(|()| self.eval_loop(task, &bc.code, &bc.metadata));
+        match res {
+            Ok(Signal::Terminal(..)) => {}
+            Ok(_) => mem::swap(&mut self.tasks[task.0], &mut self.ctx),
+            Err(_) => {
+                self.finish_task(task, Value::new_unassigned());
+            }
+        }
         res
     }
 
-    fn run_chunk(&mut self, bytecode: &[Instruction], metadata: &[MetaId]) -> Result<Signal> {
-        let sig = self.eval_loop(bytecode, metadata);
-        if let Ok(Signal::Terminal(_)) = sig {
-            self.ctx.unwind();
+    #[inline]
+    fn finish(&mut self, task: TaskId, ctrl: CtrlSig, val: Value<'a>) -> Signal {
+        Signal::Terminal(ctrl, self.finish_task(task, val))
+    }
+
+    /// Finalizes `self.ctx` after termination, delivering `val` straight into
+    /// any parked joiner's destination register and removing awaited tasks
+    /// immediately.
+    fn finish_task(&mut self, task: TaskId, val: Value<'a>) -> Option<TaskId> {
+        match self.ctx.state {
+            TaskState::Root => {
+                self.ctx.pending = None;
+                self.ctx.registers.0.fill(Value::new_untyped());
+                self.ctx.unwind();
+                mem::swap(&mut self.tasks[task.0], &mut self.ctx);
+                None
+            }
+            TaskState::Running => {
+                self.ctx = Task::empty();
+                self.tasks[task.0].state = TaskState::Done(val);
+                None
+            }
+            TaskState::Awaited(waiter) => {
+                self.ctx = Task::empty();
+                self.tasks.remove(task.0);
+                let w = &mut self.tasks[waiter.0];
+                let Some(Pending::Join { dest, .. }) = w.pending.take() else {
+                    unreachable!("awaited task's waiter must be parked on join");
+                };
+                w.registers.write(dest, w.reg_offset, val);
+                w.program_counter += 1;
+                Some(waiter)
+            }
+            TaskState::Done(_) => unreachable!(),
         }
-        sig
     }
 
     /// Applies the answer to the installed task's pending request, if any.
@@ -359,13 +451,20 @@ impl<'a> Interpreter<'a> {
     ) -> Result<()> {
         match (self.ctx.pending.take(), wake) {
             (None, None) => Ok(()),
-            (Some(Pending::Generic), Some(Ok(_))) => {
+            (Some(Pending::Io), Some(Ok(_))) => {
                 self.ctx.program_counter += 1;
                 Ok(())
             }
-            (Some(_), Some(Err(e))) => Err(InterpreterError::Io(self.get_span(metadata), e)),
+            (Some(Pending::Io), Some(Err(e))) => {
+                Err(InterpreterError::Io(self.get_span(metadata), e))
+            }
+            (Some(Pending::Join { .. }), _) => {
+                panic!("a task waiting on join cannot be polled before its target finishes")
+            }
             (None, Some(_)) => panic!("completion delivered to a task that is not suspended"),
-            (Some(_), None) => panic!("a suspended task must be polled with its completion"),
+            (Some(Pending::Io), None) => {
+                panic!("a suspended task must be polled with its completion")
+            }
         }
     }
 
@@ -374,7 +473,12 @@ impl<'a> Interpreter<'a> {
     /// all instruction handlers. We really want to move this to computed goto
     /// by using tail-calls into a handler table, but the feature is yet to be
     /// finished.
-    fn eval_loop(&mut self, bytecode: &[Instruction], metadata: &[MetaId]) -> Result<Signal> {
+    fn eval_loop(
+        &mut self,
+        current: TaskId,
+        bytecode: &[Instruction],
+        metadata: &[MetaId],
+    ) -> Result<Signal> {
         while let Some(&instr) = bytecode.get(self.ctx.program_counter as usize)
             && self.ctx.program_counter < self.ctx.code_end
         {
@@ -628,7 +732,7 @@ impl<'a> Interpreter<'a> {
                 }
                 Instruction::OutputCall { start, end, cmd, redir } => {
                     if let Some(req) = self.print_req(start, end, cmd, redir, metadata)? {
-                        self.ctx.pending = Some(Pending::Generic);
+                        self.ctx.pending = Some(Pending::Io);
                         return Ok(Signal::Suspend(req));
                     }
                 }
@@ -667,36 +771,32 @@ impl<'a> Interpreter<'a> {
                 Instruction::JoinTask { dest, arg, ty } => {
                     // this is a bit hacky lol
                     let val = self.get_val(arg, ty, metadata, |x| x.to_num().to_bits())?;
-                    let id = thunderdome::Index::from_bits(val).unwrap(); // TODO: error handle
-                    let mut task = self.tasks.remove(id).unwrap(); // TODO: error handle
-
-                    // The idea is simple: rebase the task's call stack and
-                    // register buffer on top of this one, adding a virtual
-                    // frame so on return it jumps past this join instruction,
-                    // while magically storing the return value in `dest`.
-                    let base_offset = self.ctx.registers.0.len() as IxWidth;
-                    self.ctx.frames.reserve_exact(1 + task.frames.len());
-                    self.ctx.frames.push(CallFrame {
-                        ret_addr: self.ctx.program_counter + 1,
-                        ret_dest: dest,
-                        prev_code_end: self.ctx.code_end,
-                        prev_reg_offset: self.ctx.reg_offset,
-                    });
-                    self.ctx.frames.extend(
-                        task.frames
-                            .drain(..)
-                            .update(|frame| frame.prev_reg_offset += base_offset),
-                    );
-                    self.ctx.registers.0.append(&mut task.registers.0);
-
-                    self.ctx.program_counter = task.program_counter;
-                    self.ctx.code_end = task.code_end;
-                    self.ctx.reg_offset = task.reg_offset + base_offset;
-                    self.ctx.pending = task.pending;
-
-                    // We must notify the driver so it moves any I/O in flight
-                    // from the old task to this one, and stops scheduling it.
-                    return Ok(Signal::Joined(TaskId(id)));
+                    let Some(id) = thunderdome::Index::from_bits(val) else {
+                        return Err(InterpreterError::InvalidTask(self.get_span(metadata)));
+                    };
+                    let target_id = TaskId(id);
+                    if target_id == current {
+                        return Err(InterpreterError::SelfJoin(self.get_span(metadata)));
+                    }
+                    let Some(target) = self.tasks.get_mut(id) else {
+                        return Err(InterpreterError::InvalidTask(self.get_span(metadata)));
+                    };
+                    match target.state {
+                        TaskState::Running => {
+                            target.state = TaskState::Awaited(current);
+                            self.ctx.pending = Some(Pending::Join { target: target_id, dest });
+                            return Ok(Signal::Join);
+                        }
+                        TaskState::Root | TaskState::Awaited(_) => {
+                            return Err(InterpreterError::InvalidTask(self.get_span(metadata)));
+                        }
+                        TaskState::Done(_) => {
+                            let TaskState::Done(val) = self.tasks.remove(id).unwrap().state else {
+                                unreachable!()
+                            };
+                            self.write_reg(dest, val);
+                        }
+                    }
                 }
                 Instruction::Yield { dest } => {
                     self.write_reg(dest, Value::new_unassigned());
@@ -717,24 +817,34 @@ impl<'a> Interpreter<'a> {
                 }
                 Instruction::Exit { arg, ty } => {
                     let val = self.get_val(arg, ty, metadata, Value::to_int)?;
-                    return Ok(Signal::Terminal(CtrlSig::Exit(Some(val))));
+                    return Ok(self.finish(
+                        current,
+                        CtrlSig::Exit(Some(val)),
+                        Value::new_unassigned(),
+                    ));
                 }
-                Instruction::ExitKeep => return Ok(Signal::Terminal(CtrlSig::Exit(None))),
+                Instruction::ExitKeep => {
+                    return Ok(self.finish(current, CtrlSig::Exit(None), Value::new_unassigned()));
+                }
                 Instruction::Return { arg, ty } => {
                     let val = self.get_val(arg, ty, metadata, Value::clone)?;
-                    if self.ret(val) {
+                    let Some(val) = self.ret(val) else {
                         continue;
-                    }
-                    return Ok(Signal::Terminal(CtrlSig::End));
+                    };
+                    return Ok(self.finish(current, CtrlSig::End, val));
                 }
                 Instruction::ReturnUnassigned => {
-                    if self.ret(Value::new_unassigned()) {
+                    if self.ret(Value::new_unassigned()).is_none() {
                         continue;
                     }
-                    return Ok(Signal::Terminal(CtrlSig::End));
+                    return Ok(self.finish(current, CtrlSig::End, Value::new_unassigned()));
                 }
-                Instruction::Next => return Ok(Signal::Terminal(CtrlSig::Next)),
-                Instruction::NextFile => return Ok(Signal::Terminal(CtrlSig::NextFile)),
+                Instruction::Next => {
+                    return Ok(self.finish(current, CtrlSig::Next, Value::new_unassigned()));
+                }
+                Instruction::NextFile => {
+                    return Ok(self.finish(current, CtrlSig::NextFile, Value::new_unassigned()));
+                }
                 Instruction::GetlineInput { .. } => todo!(),
                 Instruction::GetlineFile { .. } => todo!(),
                 Instruction::GetlinePipe { .. } => todo!(),
@@ -743,7 +853,7 @@ impl<'a> Interpreter<'a> {
             }
             self.ctx.program_counter += 1;
         }
-        Ok(Signal::Terminal(CtrlSig::End))
+        Ok(self.finish(current, CtrlSig::End, Value::new_unassigned()))
     }
 
     /// Convenience wrapper to add errors from context metadata.
@@ -939,21 +1049,20 @@ impl<'a> Interpreter<'a> {
         self.ctx.registers.get_range(src, self.ctx.reg_offset)
     }
 
-    fn ret(&mut self, val: Value<'a>) -> bool {
+    fn ret(&mut self, val: Value<'a>) -> Option<Value<'a>> {
         let Some(CallFrame { ret_addr, ret_dest, prev_code_end, prev_reg_offset }) =
             self.ctx.frames.pop()
         else {
             // Only reachable when a user-spawned task returns, since they are
             // regular functions at the top level.
-            debug_assert_eq!(self.ctx.reg_offset, 0);
-            return false;
+            return Some(val);
         };
 
         self.ctx.registers.write(ret_dest, prev_reg_offset, val);
         self.ctx.program_counter = ret_addr;
         self.ctx.code_end = prev_code_end;
         self.ctx.reg_offset = prev_reg_offset;
-        true
+        None
     }
 
     /// Formats a `print` or `printf` straight into the stream's buffer and returns
