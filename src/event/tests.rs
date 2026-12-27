@@ -1,0 +1,299 @@
+// This file is part of the uutils awk package.
+//
+// For the full copyright and license information, please view the LICENSE
+// files that was distributed with this source code.
+
+use std::{cell::RefCell, collections::VecDeque, io, mem::take, rc::Rc};
+
+use bumpalo::Bump;
+use interpreter::{CodeGen, ExecMode, Interpreter};
+use parser::{FileCache, Parser};
+
+use super::*;
+
+#[derive(Default)]
+struct MockState {
+    submitted: Vec<Vec<u8>>,
+    pending: VecDeque<Option<TaskId>>,
+    ready: VecDeque<(Result<IoResponse>, Option<TaskId>)>,
+    fail_kind: Option<io::ErrorKind>,
+}
+
+#[derive(Clone, Default)]
+struct MockDispatch(Rc<RefCell<MockState>>);
+
+impl MockDispatch {
+    fn make_result(fail_kind: Option<io::ErrorKind>) -> Result<IoResponse> {
+        fail_kind.map_or(Ok(IoResponse::Empty), |k| Err(io::Error::from(k)))
+    }
+
+    fn flush_pending_to_ready(&self) {
+        let mut st = self.0.borrow_mut();
+        let fail = st.fail_kind;
+        while let Some(id) = st.pending.pop_front() {
+            st.ready.push_back((Self::make_result(fail), id));
+        }
+    }
+}
+
+impl IoDispatch for MockDispatch {
+    fn submit(&mut self, req: IoRequest, user_data: Option<TaskId>) {
+        let IoRequest::Write { buf, .. } = req else {
+            panic!("unexpected request: {req:?}");
+        };
+        let mut st = self.0.borrow_mut();
+        st.submitted.push(buf);
+        st.pending.push_back(user_data);
+    }
+
+    fn complete(&mut self) -> Result<Option<Completion>> {
+        let mut st = self.0.borrow_mut();
+        if let Some(done) = st.ready.pop_front() {
+            return Ok(Some(done));
+        }
+        let Some(id) = st.pending.pop_front() else {
+            return Ok(None);
+        };
+        Ok(Some((Self::make_result(st.fail_kind), id)))
+    }
+
+    fn try_complete(&mut self) -> Result<Option<Completion>> {
+        Ok(self.0.borrow_mut().ready.pop_front())
+    }
+}
+
+fn with_async_rt(
+    source: &str,
+    tty: bool,
+    dispatch: MockDispatch,
+    f: impl FnOnce(&mut AwkRt<'_, '_, AsyncDriver<MockDispatch>>, &MockDispatch),
+) {
+    let arena = Bump::new();
+    let mut parser = Parser::new(&arena, false);
+    let ast = parser
+        .parse(FileCache::Cli(0), source.as_bytes())
+        .expect("parse");
+    let mut cg = CodeGen::new(&arena);
+    cg.lower_ast(ast).expect("lower");
+    let metadata = take(&mut ast.loc_metadata);
+    let diagnostics = take(&mut ast.diagnostics);
+    let bc = cg.bytecode();
+    let mut intrp = Interpreter::new(ExecMode::Uu, cg, metadata);
+    let driver = AsyncDriver::new(dispatch.clone());
+    let mut rt = AwkRt::new(&mut intrp, bc, &[], driver, diagnostics);
+    rt.intrp.set_stdout_tty(tty);
+    f(&mut rt, &dispatch);
+}
+
+#[test]
+fn spawned_task_submits_io_before_chunk_returns() {
+    let src = r#"
+            function bg() { print "bg" }
+            BEGIN { @concurrent bg() }
+        "#;
+    with_async_rt(src, true, MockDispatch::default(), |rt, dispatch| {
+        rt.begin_event_loop().unwrap();
+        {
+            let st = dispatch.0.borrow();
+            assert_eq!(st.submitted, vec![b"bg\n".to_vec()]);
+            assert_eq!(
+                st.pending.len(),
+                1,
+                "I/O should be in flight, not blocked on",
+            );
+        }
+        rt.flush_streams().unwrap();
+        assert!(dispatch.0.borrow().pending.is_empty());
+    });
+}
+
+#[test]
+fn recursive_spawn_post_root_turn_is_bounded() {
+    let src = r"
+            function f() { @concurrent f() }
+            BEGIN { @concurrent f() }
+        ";
+    with_async_rt(src, true, MockDispatch::default(), |rt, _| {
+        rt.begin_event_loop().unwrap();
+        assert_eq!(rt.driver.ready.len(), 1);
+    });
+}
+
+#[test]
+fn yield_drains_multiple_completions_before_rotating() {
+    // `BEGIN` spawns `a` and `b`, whose initial writes remain in flight.
+    // Both completions then become ready together before `ENDFILE` yields,
+    // so `yield()` must drain both and run `a` and `b` before `"main\n"`.
+    let src = r#"
+            function w(tag) { print tag; print tag "_done" }
+            BEGIN {
+                a = @concurrent w("a")
+                b = @concurrent w("b")
+            }
+            ENDFILE {
+                yield()
+                print "main"
+                join(a)
+                join(b)
+            }
+        "#;
+    with_async_rt(src, true, MockDispatch::default(), |rt, dispatch| {
+        rt.begin_event_loop().unwrap();
+        assert_eq!(dispatch.0.borrow().pending.len(), 2);
+        dispatch.flush_pending_to_ready();
+
+        rt.end_file_event_loop().unwrap();
+        let submitted: Vec<String> = dispatch
+            .0
+            .borrow()
+            .submitted
+            .iter()
+            .map(|b| String::from_utf8(b.clone()).unwrap())
+            .collect();
+        assert_eq!(
+            submitted,
+            vec!["a\n", "b\n", "a_done\n", "b_done\n", "main\n"],
+        );
+    });
+}
+
+#[test]
+fn flush_streams_propagates_driver_write_error() {
+    let dispatch = MockDispatch::default();
+    dispatch.0.borrow_mut().fail_kind = Some(io::ErrorKind::StorageFull);
+    with_async_rt(r#"BEGIN { print "buffered" }"#, false, dispatch, |rt, _| {
+        rt.begin_event_loop().unwrap();
+        let err = rt.flush_streams().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+    });
+}
+
+#[test]
+fn disjoint_join_cycle_does_not_hang_chunk() {
+    let src = r"
+            function a() { return join(tb) }
+            function b() { return join(ta) }
+            BEGIN {
+                ta = @concurrent a()
+                tb = @concurrent b()
+            }
+            ENDFILE { join(ta) }
+        ";
+    with_async_rt(src, true, MockDispatch::default(), |rt, _| {
+        rt.begin_event_loop().unwrap();
+        assert!(rt.driver.ready.is_empty());
+
+        rt.main_task.recycle(rt.intrp, rt.bc.end_file_code());
+        assert!(matches!(
+            rt.intrp.poll(rt.main_task, &rt.bc, None),
+            Err(InterpreterError::InvalidTask(_)),
+        ));
+    });
+}
+
+#[test]
+fn abandoning_root_unawaits_its_join_target() {
+    let src = r"
+            function worker() { yield(); return 7 }
+            function bail() { next }
+            BEGIN {
+                t = @concurrent worker()
+                @concurrent bail()
+                join(t)
+            }
+            ENDFILE { print join(t) }
+        ";
+    with_async_rt(src, true, MockDispatch::default(), |rt, dispatch| {
+        assert!(rt.begin_event_loop().is_err());
+
+        rt.end_file_event_loop().unwrap();
+        assert_eq!(dispatch.0.borrow().submitted, vec![b"7\n".to_vec()]);
+    });
+}
+
+#[test]
+fn task_calling_nextfile_while_awaited_by_root_consumes_its_join() {
+    let src = r#"
+            function skip() { yield(); nextfile }
+            BEGINFILE {
+                t = @concurrent skip()
+                join(t)
+                print "unreachable"
+            }
+            ENDFILE { join(t) }
+        "#;
+    with_async_rt(src, true, MockDispatch::default(), |rt, dispatch| {
+        assert!(rt.begin_file_event_loop(None, None).unwrap());
+        assert_eq!(dispatch.0.borrow().submitted, Vec::<Vec<u8>>::new());
+
+        rt.main_task.recycle(rt.intrp, rt.bc.end_file_code());
+        assert!(matches!(
+            rt.intrp.poll(rt.main_task, &rt.bc, None),
+            Err(InterpreterError::InvalidTask(_)),
+        ));
+    });
+}
+
+#[test]
+fn abandoning_root_mid_io_keeps_background_io_in_flight_and_ignores_late_completion() {
+    let src = r#"
+            function bg() { print "bg_1"; print "bg_2" }
+            function bail() { yield(); nextfile }
+            BEGINFILE {
+                b = @concurrent bg()
+                @concurrent bail()
+                print "root_1"
+                print "unreachable"
+            }
+            ENDFILE {
+                print "endfile"
+                join(b)
+            }
+        "#;
+    with_async_rt(src, true, MockDispatch::default(), |rt, dispatch| {
+        let old_main = rt.main_task;
+        assert!(rt.begin_file_event_loop(None, None).unwrap());
+        assert_ne!(rt.main_task, old_main);
+        assert_eq!(
+            rt.driver.inflight, 2,
+            "abandon must not block draining in-flight I/O",
+        );
+        assert_eq!(dispatch.0.borrow().pending.len(), 2);
+
+        // Both completions (including the abandoned `old_main` write) arrive together.
+        dispatch.flush_pending_to_ready();
+        rt.end_file_event_loop().unwrap();
+        rt.flush_streams().unwrap();
+        assert_eq!(rt.driver.inflight, 0);
+
+        let submitted: Vec<String> = dispatch
+            .0
+            .borrow()
+            .submitted
+            .iter()
+            .map(|b| String::from_utf8(b.clone()).unwrap())
+            .collect();
+        assert_eq!(submitted, vec!["root_1\n", "bg_1\n", "endfile\n", "bg_2\n"]);
+    });
+}
+
+#[test]
+fn sibling_waiter_receives_unassigned_after_nextfile() {
+    let src = r#"
+            function skip() { yield(); nextfile }
+            function waiter() { print "w:[" join(t) "]" }
+            BEGINFILE {
+                t = @concurrent skip()
+                w = @concurrent waiter()
+                yield()
+                yield()
+                print "unreachable"
+            }
+            ENDFILE { join(w) }
+        "#;
+    with_async_rt(src, true, MockDispatch::default(), |rt, dispatch| {
+        assert!(rt.begin_file_event_loop(None, None).unwrap());
+        rt.end_file_event_loop().unwrap();
+        assert_eq!(dispatch.0.borrow().submitted, vec![b"w:[]\n".to_vec()]);
+    });
+}

@@ -166,15 +166,21 @@ impl IoTable {
 
     /// Takes the buffered output of all open writable streams.
     pub(crate) fn flush_all(&mut self) -> IoRequest {
-        IoRequest::Batched(
-            self.slots
-                .iter_mut()
-                .filter_map(|(i, s)| {
-                    s.take()
-                        .map(|buf| IoRequest::Write { id: StreamId(i), buf })
-                })
-                .collect(),
-        )
+        IoRequest::Batched(self.flush_iter().collect())
+    }
+
+    /// Takes the buffered output of all open writable streams.
+    pub(crate) fn flush_iter(&mut self) -> impl Iterator<Item = IoRequest> {
+        self.slots.iter_mut().filter_map(|(i, s)| {
+            s.take()
+                .map(|buf| IoRequest::Write { id: StreamId(i), buf })
+        })
+    }
+}
+
+impl Interpreter<'_> {
+    pub fn flush_iter(&mut self) -> impl Iterator<Item = IoRequest> {
+        self.io.flush_iter()
     }
 }
 

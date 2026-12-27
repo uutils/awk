@@ -26,7 +26,7 @@ use parser::{Diagnostic, FileCache, IncludeError, Parser, StaticInterner};
 
 use crate::{
     cli::{Args, KeyValue},
-    event::AwkRt,
+    event::{AwkRt, SyncDriver},
     utils::{AWK_FATAL_CODE, EXIT_FAILURE, EXIT_SUCCESS, ensure_consistent_panic, exit_err},
 };
 
@@ -159,7 +159,8 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
             .chain(args.operands.iter().map(OsString::as_os_str))
             .map(OsStr::as_encoded_bytes),
     );
-    let res = AwkRt::new(&mut intrp, bc, &args.read_queue, diagnostics).main_event_loop();
+    let res =
+        AwkRt::new(&mut intrp, bc, &args.read_queue, SyncDriver, diagnostics).main_event_loop();
 
     if let Err(err) = res {
         exit_err(Some(err), AWK_FATAL_CODE);
