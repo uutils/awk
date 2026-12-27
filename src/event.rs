@@ -102,18 +102,18 @@ impl<'a, 'b> AwkRt<'a, 'b> {
                     task.waker = Some(self.perform_io(&req));
                     cycle(&mut self.spawned, &mut task);
                 }
-                Ok(Signal::Terminal(t)) => {
+                Ok(Signal::Terminal(t, woken)) => {
+                    if let Some(waiter) = woken {
+                        self.spawned.push_back(waiter.into());
+                    }
                     if task.inner == root_task || matches!(t, CtrlSig::Exit(_)) {
                         return Ok(t);
                     }
                     task = self.spawned.pop_front().unwrap();
                 }
                 Ok(Signal::Spawn(task)) => self.spawned.push_back(task.into()),
-                Ok(Signal::Joined(id)) => {
-                    if let Some(pos) = self.spawned.iter().position(|task| task.inner == id) {
-                        task.waker = self.spawned[pos].waker.take();
-                        self.spawned.remove(pos);
-                    }
+                Ok(Signal::Join) => {
+                    task = self.spawned.pop_front().unwrap();
                 }
                 Ok(Signal::Yield) => cycle(&mut self.spawned, &mut task),
                 Err(err) => return self.report(&err),
