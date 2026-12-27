@@ -14,14 +14,14 @@ use std::{
     convert::Infallible,
     fs::File,
     io::{self, BufRead, BufReader, IsTerminal, Read, Result, StdinLock, Write, stderr, stdin},
-    ops::DerefMut,
+    ops::{ControlFlow, DerefMut},
     path::Path,
     process::exit,
 };
 
 use interpreter::{
     Bytecode, CodeRange, CtrlSig, Interpreter, InterpreterError, Signal, TaskId,
-    io::{IoRequest, IoResponse},
+    io::{IoRequest, StreamId},
 };
 use parser::DiagnosticStore;
 #[cfg(not(target_arch = "wasm32"))]
@@ -46,13 +46,15 @@ pub struct AwkRt<'a, 'b, D> {
     diagnostics: DiagnosticStore,
 }
 
-pub(super) type Completion = (Result<IoResponse>, Option<TaskId>);
+pub(super) enum Completion {
+    Write { stream: StreamId, task: Option<TaskId>, res: Result<Vec<u8>> },
+}
 
 /// A common I/O interface for io_uring-esque interfaces, but it is also
 /// adaptable to reactive I/O APIs.
 pub(super) trait IoDispatch {
     /// Enqueues an I/O operation, from a task or from the driver itself.
-    fn submit(&mut self, req: IoRequest, user_data: Option<TaskId>);
+    fn submit(&mut self, req: IoRequest, task: Option<TaskId>);
 
     /// Blocks on available I/O completion.
     fn complete(&mut self) -> Result<Option<Completion>>;
@@ -84,17 +86,10 @@ pub struct SyncDriver;
 /// A VM driver that supports scheduling concurrent tasks. The I/O interface is
 /// injected in [`Self::dispatch`].
 pub struct AsyncDriver<E: IoDispatch> {
-    ready: VecDeque<ReadyTask>,
-    inflight: usize,
+    ready: VecDeque<TaskId>,
+    inflight_writes: usize,
     // TODO: use dyn when there is an io_uring engine.
     dispatch: E,
-}
-
-/// A task from the [`AsyncDriver`] that has a completion attached and is ready
-/// to be run by the interpreter.
-struct ReadyTask {
-    inner: TaskId,
-    resume: Option<Result<IoResponse>>,
 }
 
 /// Why execution is entering the `END` phase.
@@ -320,16 +315,16 @@ where
         }
         Ok(())
     }
+}
 
-    fn perform_blocking_io(&mut self, req: IoRequest) -> Result<IoResponse> {
-        match req {
-            IoRequest::Write { id, buf } if id == self.intrp.stdout_stream() => {
-                stdout().write_all(&buf).map(|()| IoResponse::Write(buf))
-            }
-            IoRequest::Write { id, buf } if id == self.intrp.stderr_stream() => {
-                stderr().write_all(&buf).map(|()| IoResponse::Write(buf))
-            }
-            _ => todo!(),
+impl AwkRt<'_, '_, SyncDriver> {
+    fn perform_blocking_write(&mut self, id: StreamId, buf: Vec<u8>) -> Result<Vec<u8>> {
+        if id == self.intrp.stdout_stream() {
+            stdout().write_all(&buf).map(|()| buf)
+        } else if id == self.intrp.stderr_stream() {
+            stderr().write_all(&buf).map(|()| buf)
+        } else {
+            todo!()
         }
     }
 }
@@ -338,10 +333,16 @@ impl TaskDriver for AwkRt<'_, '_, SyncDriver> {
     /// This is the event loop for any VM task when there is no concurrency.
     #[inline]
     fn drive_task(&mut self) -> Result<CtrlSig> {
-        let mut wake = None;
         loop {
-            match self.intrp.poll(self.main_task, &self.bc, wake.take()) {
-                Ok(Signal::Suspend(req)) => wake = Some(self.perform_blocking_io(req)),
+            match self.intrp.poll(self.main_task, &self.bc) {
+                Ok(Signal::Suspend(req)) => match req {
+                    IoRequest::Write { id, buf } => {
+                        let res = self.perform_blocking_write(id, buf);
+                        let woken = self.intrp.complete_write(Some(self.main_task), id, res);
+                        debug_assert_eq!(woken, Some(self.main_task));
+                    }
+                    _ => todo!(),
+                },
                 Ok(Signal::Terminal(t, None)) => return Ok(t),
                 Ok(Signal::Yield) => {} // no-op
                 Err(err) => return self.report(&err),
@@ -362,7 +363,11 @@ impl TaskDriver for AwkRt<'_, '_, SyncDriver> {
 
     fn flush_streams(&mut self) -> Result<()> {
         while let Some(req) = self.intrp.flush_one() {
-            self.perform_blocking_io(req)?;
+            let IoRequest::Write { id, buf } = req else {
+                unreachable!()
+            };
+            let buf = self.perform_blocking_write(id, buf)?;
+            self.intrp.complete_write(None, id, Ok(buf));
         }
         Ok(())
     }
@@ -374,56 +379,15 @@ impl<E: IoDispatch> TaskDriver for AwkRt<'_, '_, AsyncDriver<E>> {
     /// with a Round-robin scheduler with no priority, and gives spawned tasks
     /// an execution turn on spawn and when the main task completes.
     fn drive_task(&mut self) -> Result<CtrlSig> {
-        let root = self.main_task;
-        let mut task = ReadyTask::new(root, None);
-        // Once `root` finishes normally (`CtrlSig::End`), already-ready tasks
-        // (including tasks spawned by `root`) get a bounded non-blocking turn
-        // so they can submit their initial I/O before advancing to the next chunk.
+        let mut task = self.main_task;
+        // Once the root task finishes normally (`CtrlSig::End`), already-ready tasks
+        // (including tasks spawned by it) get a bounded non-blocking turn so they
+        // can submit their initial I/O before advancing to the next chunk.
         let mut post_root_turns = None;
 
         loop {
-            let sig = match self.intrp.poll(task.inner, &self.bc, task.resume.take()) {
-                Ok(sig) => sig,
-                // An error in any task abandons the chunk (see `report`).
-                Err(err) => {
-                    if task.inner != root && post_root_turns.is_none() {
-                        self.abandon();
-                    }
-                    return self.report(&err);
-                }
-            };
-            self.poll_completions()?;
-
-            match sig {
-                // Parked until its completion arrives, so it must not be in `ready`.
-                Signal::Suspend(req) => self.driver.submit(req, Some(task.inner)),
-                Signal::Spawn(child) => {
-                    self.driver.ready.push_back(ReadyTask::new(child, None));
-                    continue;
-                }
-                // Parked inside the VM until its target finishes and wakes it via `Terminal`.
-                Signal::Join => {}
-                Signal::Yield => self.driver.ready.push_back(task),
-                Signal::Terminal(sig, woken) => {
-                    if let Some(waiter) = woken {
-                        self.driver.ready.push_back(ReadyTask::new(waiter, None));
-                    }
-                    if !matches!(sig, CtrlSig::End) {
-                        // `next`, `nextfile` and `exit` in a child end the root's chunk too.
-                        if task.inner != root && post_root_turns.is_none() {
-                            self.abandon();
-                        }
-                        return Ok(sig);
-                    }
-                    if woken.is_some()
-                        && let Some(turns) = &mut post_root_turns
-                    {
-                        *turns += 1;
-                    }
-                    if task.inner == root {
-                        post_root_turns = Some(self.driver.ready.len());
-                    }
-                }
+            if let ControlFlow::Break(sig) = self.step_task(task, Some(&mut post_root_turns))? {
+                return Ok(sig);
             }
 
             let Some(next) = self.next_for_turn(&mut post_root_turns)? else {
@@ -434,32 +398,11 @@ impl<E: IoDispatch> TaskDriver for AwkRt<'_, '_, AsyncDriver<E>> {
     }
 
     fn join_tasks(&mut self) -> Result<CtrlSig> {
-        while let Some(mut task) = self.next_live_task()? {
-            loop {
-                let sig = match self.intrp.poll(task.inner, &self.bc, task.resume.take()) {
-                    Ok(sig) => sig,
-                    Err(err) => return self.report(&err),
-                };
-                self.poll_completions()?;
-
-                match sig {
-                    Signal::Suspend(req) => self.driver.submit(req, Some(task.inner)),
-                    Signal::Spawn(child) => {
-                        self.driver.ready.push_back(ReadyTask::new(child, None));
-                        continue;
-                    }
-                    Signal::Join => {}
-                    Signal::Yield => self.driver.ready.push_back(task),
-                    Signal::Terminal(sig, woken) => {
-                        if let Some(waiter) = woken {
-                            self.driver.ready.push_back(ReadyTask::new(waiter, None));
-                        }
-                        if !matches!(sig, CtrlSig::End) {
-                            return Ok(sig);
-                        }
-                    }
-                }
-                break;
+        while let Some(task) = self.next_live_task()? {
+            // `Break(End)` is a reported, recoverable error: keep draining.
+            match self.step_task(task, None)? {
+                ControlFlow::Continue(()) | ControlFlow::Break(CtrlSig::End) => {}
+                ControlFlow::Break(sig) => return Ok(sig),
             }
         }
         Ok(CtrlSig::End)
@@ -471,49 +414,100 @@ impl<E: IoDispatch> TaskDriver for AwkRt<'_, '_, AsyncDriver<E>> {
     }
 
     fn flush_streams(&mut self) -> Result<()> {
-        // Wait for all in-flight ops. Errors of tasks still waiting are kept
-        // for them; driver-owned errors are surfaced, and dropped tasks are ignored.
-        let inflight_res = self.drain();
+        // Wait only for in-flight writes so an abandoned read on a blocked pipe
+        // never stalls flushing on `exit` or fatal error reporting.
+        let inflight_res = self.drain_writes();
 
         for req in self.intrp.flush_iter() {
-            self.driver.submit(req, None);
+            self.driver.submit_flush(req);
         }
 
-        let flush_res = self.drain();
+        let flush_res = self.drain_writes();
         inflight_res.and(flush_res)
     }
 }
 
 impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
-    /// Queues the task that was waiting on a completion. Completions for tasks that have been
-    /// dropped are ignored; errors on driver-issued requests (`user_data == None`) are surfaced.
-    fn accept(&mut self, res: Result<IoResponse>, user_data: Option<TaskId>) -> Result<()> {
-        self.driver.inflight -= 1;
-        let Some(id) = user_data else {
-            return res.map(|_| ());
+    fn step_task(
+        &mut self,
+        task: TaskId,
+        post_root_turns: Option<&mut Option<usize>>,
+    ) -> Result<ControlFlow<CtrlSig>> {
+        let stop = loop {
+            let sig = match self.intrp.poll(task, &self.bc) {
+                Ok(sig) => sig,
+                Err(err) => break Err(err),
+            };
+            self.poll_completions()?;
+
+            match sig {
+                // Parked until its completion arrives, so it must not be in `ready`.
+                Signal::Suspend(req) => self.driver.submit_task(req, task),
+                Signal::Spawn(child) => {
+                    self.driver.ready.push_back(child);
+                    continue;
+                }
+                // Parked inside the VM until its target finishes and wakes it via `Terminal`.
+                Signal::Join => {}
+                Signal::Yield => self.driver.ready.push_back(task),
+                Signal::Terminal(sig, woken) => {
+                    let woke_waiter = woken.is_some();
+                    if let Some(waiter) = woken {
+                        self.driver.ready.push_back(waiter);
+                    }
+                    if !matches!(sig, CtrlSig::End) {
+                        break Ok(sig);
+                    }
+                    if let Some(post_root_turns) = post_root_turns {
+                        if task == self.main_task {
+                            *post_root_turns = Some(self.driver.ready.len());
+                        } else if woke_waiter && let Some(turns) = post_root_turns {
+                            *turns += 1;
+                        }
+                    }
+                }
+            }
+            return Ok(ControlFlow::Continue(()));
         };
-        if id.is_suspended(self.intrp) {
-            self.driver.ready.push_back(ReadyTask::new(id, Some(res)));
+
+        // An error, `next`, `nextfile` or `exit` in a child ends the root's chunk too.
+        if post_root_turns.as_ref().is_some_and(|p| p.is_none()) && task != self.main_task {
+            self.abandon();
+        }
+        let sig = match stop {
+            Ok(sig) => sig,
+            Err(err) => self.report(&err)?,
+        };
+        Ok(ControlFlow::Break(sig))
+    }
+
+    fn accept(&mut self, completion: Completion) -> Result<()> {
+        match completion {
+            Completion::Write { stream, task, res } => {
+                self.driver.inflight_writes -= 1;
+                let res = if task.is_none() { Ok(res?) } else { res };
+                if let Some(woken) = self.intrp.complete_write(task, stream, res) {
+                    self.driver.ready.push_back(woken);
+                }
+            }
         }
         Ok(())
     }
 
     /// Drains all currently ready completions without blocking.
     fn poll_completions(&mut self) -> Result<()> {
-        while self.driver.inflight > 0
-            && let Some((res, id)) = self.driver.dispatch.try_complete()?
-        {
-            self.accept(res, id)?;
+        while let Some(done) = self.driver.dispatch.try_complete()? {
+            self.accept(done)?;
         }
         Ok(())
     }
 
-    /// Consumes every in-flight completion, returning the first error if any.
-    fn drain(&mut self) -> Result<()> {
+    /// Consumes every in-flight write completion, returning the first error if any.
+    fn drain_writes(&mut self) -> Result<()> {
         let mut first_err = Ok(());
-        while self.driver.inflight > 0 {
+        while self.driver.inflight_writes > 0 {
             match self.driver.dispatch.complete() {
-                Ok(Some((res, id))) => first_err = first_err.and(self.accept(res, id)),
+                Ok(Some(done)) => first_err = first_err.and(self.accept(done)),
                 Ok(None) => break,
                 Err(err) => return first_err.and(Err(err)),
             }
@@ -523,7 +517,7 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
 
     /// Pops the next task while `root` is still active (blocking on I/O if needed), or consumes
     /// one non-blocking post-`root` turn once `root` has finished.
-    fn next_for_turn(&mut self, post_root_turns: &mut Option<usize>) -> Result<Option<ReadyTask>> {
+    fn next_for_turn(&mut self, post_root_turns: &mut Option<usize>) -> Result<Option<TaskId>> {
         let Some(turns) = post_root_turns else {
             return self.next_task().map(Some);
         };
@@ -537,66 +531,56 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
     /// Takes the next runnable task while draining background tasks, blocking on
     /// I/O if needed. Returns `None` once no unfinished tasks remain. This is
     /// similar to the `poll_next`/`poll_progress` design.
-    fn next_live_task(&mut self) -> Result<Option<ReadyTask>> {
-        loop {
-            if let Some(task) = self.driver.ready.pop_front() {
-                return Ok(Some(task));
-            }
-            if !self.intrp.has_live_tasks() {
-                return Ok(None);
-            }
-            if self.driver.inflight == 0 {
-                return Err(EventError::Deadlock.into());
-            }
-            let Some((res, id)) = self.driver.dispatch.complete()? else {
-                return Err(EventError::Deadlock.into());
-            };
-            self.accept(res, id)?;
+    fn next_live_task(&mut self) -> Result<Option<TaskId>> {
+        if self.driver.ready.is_empty() && !self.intrp.has_live_tasks() {
+            return Ok(None);
         }
+        self.next_task().map(Some)
     }
 
     /// Takes the next runnable task, blocking on I/O if there is none.
-    fn next_task(&mut self) -> Result<ReadyTask> {
+    fn next_task(&mut self) -> Result<TaskId> {
         loop {
             if let Some(task) = self.driver.ready.pop_front() {
                 return Ok(task);
             }
-            if self.driver.inflight == 0 {
+            if !self.intrp.has_pending_io() {
                 // Nothing can wake anyone, e.g. tasks joining each other.
                 return Err(EventError::Deadlock.into());
             }
-            let Some((res, id)) = self.driver.dispatch.complete()? else {
+            let Some(done) = self.driver.dispatch.complete()? else {
                 return Err(EventError::Deadlock.into());
             };
-            self.accept(res, id)?;
+            self.accept(done)?;
         }
     }
 
-    /// Drops the unfinished root task, leaving spawned tasks in place. If it had I/O in flight,
-    /// [`TaskId::recycle`] bumps its arena generation so any late completion is ignored without
-    /// draining background I/O.
     fn abandon(&mut self) {
         let old = self.main_task;
-        self.driver.ready.retain(|task| task.inner != old);
+        self.driver.ready.retain(|&task| task != old);
         self.main_task.recycle(self.intrp, CodeRange::default());
     }
 }
 
 impl<E: IoDispatch> AsyncDriver<E> {
     pub const fn new(dispatch: E) -> Self {
-        Self { ready: VecDeque::new(), inflight: 0, dispatch }
+        Self {
+            ready: VecDeque::new(),
+            inflight_writes: 0,
+            dispatch,
+        }
     }
 
-    fn submit(&mut self, req: IoRequest, user_data: Option<TaskId>) {
-        self.dispatch.submit(req, user_data);
-        self.inflight += 1;
+    fn submit_task(&mut self, req: IoRequest, id: TaskId) {
+        if matches!(req, IoRequest::Write { .. }) {
+            self.inflight_writes += 1;
+        }
+        self.dispatch.submit(req, Some(id));
     }
-}
 
-impl ReadyTask {
-    #[inline]
-    const fn new(inner: TaskId, resume: Option<Result<IoResponse>>) -> Self {
-        Self { inner, resume }
+    fn submit_flush(&mut self, req: IoRequest) {
+        self.dispatch.submit(req, None);
+        self.inflight_writes += 1;
     }
 }
 

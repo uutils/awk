@@ -12,12 +12,9 @@ use bumpalo::Bump;
 use parser::{FileCache, Parser};
 
 use crate::{
-    Bytecode, CodeGen, CtrlSig, ExecMode, Interpreter, InterpreterError, Signal,
+    Bytecode, CodeGen, CtrlSig, ExecMode, Interpreter, InterpreterError, Signal, TaskId,
     io::{FlushBehavior, Stream},
-    vm::{
-        io::{IoRequest, IoResponse},
-        types::numeric_string_value,
-    },
+    vm::{io::IoRequest, types::numeric_string_value},
 };
 
 fn with_vm(source: &str, f: impl FnOnce(&mut Interpreter, &Bytecode)) {
@@ -47,12 +44,11 @@ fn expect_write(res: crate::vm::Result<Signal>) -> (IoRequest, String) {
     (req, text)
 }
 
-#[allow(clippy::unnecessary_wraps)]
-fn done(req: IoRequest) -> io::Result<IoResponse> {
-    let IoRequest::Write { buf, .. } = req else {
+fn finish_write(intrp: &mut Interpreter, task: TaskId, req: IoRequest) {
+    let IoRequest::Write { id, buf } = req else {
         unreachable!()
     };
-    Ok(IoResponse::Write(buf))
+    assert_eq!(intrp.complete_write(Some(task), id, Ok(buf)), Some(task));
 }
 
 fn expect_yield(res: crate::vm::Result<Signal>) {
@@ -81,20 +77,20 @@ fn interleaved_tasks_do_not_share_registers() {
         let a = intrp.spawn(bc.begin_code());
         let b = intrp.spawn(bc.end_code());
 
-        expect_yield(intrp.poll(a, bc, None));
-        expect_yield(intrp.poll(b, bc, None));
+        expect_yield(intrp.poll(a, bc));
+        expect_yield(intrp.poll(b, bc));
 
         // Resume in the opposite order. Each task then makes a recursive
         // call, which grows and uses its own register file.
-        let (rb, text) = expect_write(intrp.poll(b, bc, None));
+        let (rb, text) = expect_write(intrp.poll(b, bc));
         assert_eq!(text, "10\n");
-        let (ra, text) = expect_write(intrp.poll(a, bc, None));
+        let (ra, text) = expect_write(intrp.poll(a, bc));
         assert_eq!(text, "6\n");
-        assert!(a.is_suspended(intrp) && b.is_suspended(intrp));
 
-        expect_terminal(intrp.poll(a, bc, Some(done(ra))));
-        expect_terminal(intrp.poll(b, bc, Some(done(rb))));
-        assert!(!a.is_suspended(intrp) && !b.is_suspended(intrp));
+        finish_write(intrp, a, ra);
+        finish_write(intrp, b, rb);
+        expect_terminal(intrp.poll(a, bc));
+        expect_terminal(intrp.poll(b, bc));
     });
 }
 
@@ -102,9 +98,12 @@ fn interleaved_tasks_do_not_share_registers() {
 fn failed_write_is_an_error_with_a_span() {
     with_vm(r#"BEGIN { print "x" }"#, |intrp, bc| {
         let t = intrp.spawn(bc.begin_code());
-        expect_write(intrp.poll(t, bc, None));
+        let (IoRequest::Write { id, .. }, _) = expect_write(intrp.poll(t, bc)) else {
+            unreachable!()
+        };
         let failed = Err(io::Error::from(io::ErrorKind::BrokenPipe));
-        match intrp.poll(t, bc, Some(failed)) {
+        assert_eq!(intrp.complete_write(Some(t), id, failed), Some(t));
+        match intrp.poll(t, bc) {
             Err(InterpreterError::Io(Some(_), err)) => {
                 assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
             }
@@ -119,9 +118,10 @@ fn restart_reuses_a_finished_task() {
         let mut t = intrp.spawn(bc.begin_code());
         for _ in 0..3 {
             t.recycle(intrp, bc.begin_code());
-            let (req, text) = expect_write(intrp.poll(t, bc, None));
+            let (req, text) = expect_write(intrp.poll(t, bc));
             assert_eq!(text, "x\n");
-            expect_terminal(intrp.poll(t, bc, Some(done(req))));
+            finish_write(intrp, t, req);
+            expect_terminal(intrp.poll(t, bc));
         }
     });
 }
@@ -131,18 +131,17 @@ fn restart_reuses_a_finished_task() {
 fn suspended_task_needs_its_completion() {
     with_vm(r#"BEGIN { print "x" }"#, |intrp, bc| {
         let t = intrp.spawn(bc.begin_code());
-        let _ = expect_write(intrp.poll(t, bc, None));
-        let _ = intrp.poll(t, bc, None);
+        let _ = expect_write(intrp.poll(t, bc));
+        let _ = intrp.poll(t, bc);
     });
 }
 
 #[test]
-#[should_panic]
-fn completion_for_a_running_task_is_rejected() {
+fn completion_for_a_running_task_is_ignored() {
     with_vm(r#"BEGIN { print "x" }"#, |intrp, bc| {
         let t = intrp.spawn(bc.begin_code());
-        let stray = Ok(IoResponse::Empty);
-        let _ = intrp.poll(t, bc, Some(stray));
+        let stdout = intrp.stdout_stream();
+        assert_eq!(intrp.complete_write(Some(t), stdout, Ok(Vec::new())), None);
     });
 }
 
@@ -198,7 +197,7 @@ fn block_prints_do_not_suspend_until_flushed() {
     with_vm(r#"BEGIN { print "x"; print "y" }"#, |intrp, bc| {
         intrp.set_stdout_tty(false);
         let t = intrp.spawn(bc.begin_code());
-        expect_terminal(intrp.poll(t, bc, None));
+        expect_terminal(intrp.poll(t, bc));
         let Some(IoRequest::Write { buf, .. }) = intrp.flush_one() else {
             panic!("expected buffered output");
         };
@@ -214,7 +213,7 @@ fn flushed_writes_reuse_returned_buffer() {
     with_vm(&src, |intrp, bc| {
         let t = intrp.spawn(bc.begin_code());
 
-        let (req1, text1) = expect_write(intrp.poll(t, bc, None));
+        let (req1, text1) = expect_write(intrp.poll(t, bc));
         assert_eq!(text1, format!("{long}\n"));
         let IoRequest::Write { ref buf, .. } = req1 else {
             unreachable!()
@@ -223,7 +222,8 @@ fn flushed_writes_reuse_returned_buffer() {
         let cap1 = buf.capacity();
         assert!(cap1 >= 301);
 
-        let (req2, text2) = expect_write(intrp.poll(t, bc, Some(done(req1))));
+        finish_write(intrp, t, req1);
+        let (req2, text2) = expect_write(intrp.poll(t, bc));
         assert_eq!(text2, "b\n");
         let IoRequest::Write { ref buf, .. } = req2 else {
             unreachable!()
@@ -231,7 +231,8 @@ fn flushed_writes_reuse_returned_buffer() {
         assert_eq!(buf.as_ptr(), ptr1);
         assert_eq!(buf.capacity(), cap1);
 
-        let (req3, text3) = expect_write(intrp.poll(t, bc, Some(done(req2))));
+        finish_write(intrp, t, req2);
+        let (req3, text3) = expect_write(intrp.poll(t, bc));
         assert_eq!(text3, "c\n");
         let IoRequest::Write { ref buf, .. } = req3 else {
             unreachable!()
@@ -239,7 +240,8 @@ fn flushed_writes_reuse_returned_buffer() {
         assert_eq!(buf.as_ptr(), ptr1);
         assert_eq!(buf.capacity(), cap1);
 
-        expect_terminal(intrp.poll(t, bc, Some(done(req3))));
+        finish_write(intrp, t, req3);
+        expect_terminal(intrp.poll(t, bc));
     });
 }
 
@@ -1071,12 +1073,12 @@ fn self_join_returns_error_with_span() {
     ";
     with_vm(src, |intrp, bc| {
         let main = intrp.spawn(bc.begin_code());
-        let Ok(Signal::Spawn(child)) = intrp.poll(main, bc, None) else {
+        let Ok(Signal::Spawn(child)) = intrp.poll(main, bc) else {
             panic!("expected child spawn");
         };
-        expect_terminal(intrp.poll(main, bc, None));
+        expect_terminal(intrp.poll(main, bc));
         assert!(matches!(
-            intrp.poll(child, bc, None),
+            intrp.poll(child, bc),
             Err(InterpreterError::SelfJoin(_)),
         ));
     });
@@ -1087,7 +1089,7 @@ fn invalid_and_double_join_return_invalid_task_error() {
     with_vm("BEGIN { join(0) }", |intrp, bc| {
         let t = intrp.spawn(bc.begin_code());
         assert!(matches!(
-            intrp.poll(t, bc, None),
+            intrp.poll(t, bc),
             Err(InterpreterError::InvalidTask(_)),
         ));
     });
@@ -1095,7 +1097,7 @@ fn invalid_and_double_join_return_invalid_task_error() {
     with_vm("BEGIN { join(42) }", |intrp, bc| {
         let t = intrp.spawn(bc.begin_code());
         assert!(matches!(
-            intrp.poll(t, bc, None),
+            intrp.poll(t, bc),
             Err(InterpreterError::InvalidTask(_)),
         ));
     });
@@ -1106,12 +1108,12 @@ fn invalid_and_double_join_return_invalid_task_error() {
     ";
     with_vm(src, |intrp, bc| {
         let main = intrp.spawn(bc.begin_code());
-        let Ok(Signal::Spawn(child)) = intrp.poll(main, bc, None) else {
+        let Ok(Signal::Spawn(child)) = intrp.poll(main, bc) else {
             panic!("expected child spawn");
         };
-        expect_terminal(intrp.poll(child, bc, None));
+        expect_terminal(intrp.poll(child, bc));
         assert!(matches!(
-            intrp.poll(main, bc, None),
+            intrp.poll(main, bc),
             Err(InterpreterError::InvalidTask(_)),
         ));
     });
@@ -1131,25 +1133,26 @@ fn joining_task_after_next_or_nextfile_yields_unassigned() {
     "#;
     with_vm(src, |intrp, bc| {
         let mut main = intrp.spawn(bc.begin_code());
-        let Ok(Signal::Spawn(c1)) = intrp.poll(main, bc, None) else {
+        let Ok(Signal::Spawn(c1)) = intrp.poll(main, bc) else {
             panic!("expected c1 spawn");
         };
-        let Ok(Signal::Spawn(c2)) = intrp.poll(main, bc, None) else {
+        let Ok(Signal::Spawn(c2)) = intrp.poll(main, bc) else {
             panic!("expected c2 spawn");
         };
-        expect_terminal(intrp.poll(main, bc, None));
-        expect_terminal(intrp.poll(c1, bc, None));
-        expect_terminal(intrp.poll(c2, bc, None));
+        expect_terminal(intrp.poll(main, bc));
+        expect_terminal(intrp.poll(c1, bc));
+        expect_terminal(intrp.poll(c2, bc));
 
         main.recycle(intrp, bc.end_file_code());
-        let (req, text) = expect_write(intrp.poll(main, bc, None));
+        let (req, text) = expect_write(intrp.poll(main, bc));
         assert_eq!(text, "[][]\n");
-        expect_terminal(intrp.poll(main, bc, Some(done(req))));
+        finish_write(intrp, main, req);
+        expect_terminal(intrp.poll(main, bc));
 
         // Joining `t1` consumed its finished entry, so joining it again fails.
         main.recycle(intrp, bc.end_code());
         assert!(matches!(
-            intrp.poll(main, bc, None),
+            intrp.poll(main, bc),
             Err(InterpreterError::InvalidTask(_)),
         ));
     });
@@ -1169,44 +1172,44 @@ fn concurrent_duplicate_join_returns_invalid_task_error() {
     ";
     with_vm(src, |intrp, bc| {
         let main = intrp.spawn(bc.begin_code());
-        let Ok(Signal::Spawn(worker)) = intrp.poll(main, bc, None) else {
+        let Ok(Signal::Spawn(worker)) = intrp.poll(main, bc) else {
             panic!("expected worker spawn");
         };
-        let Ok(Signal::Spawn(w1)) = intrp.poll(main, bc, None) else {
+        let Ok(Signal::Spawn(w1)) = intrp.poll(main, bc) else {
             panic!("expected w1 spawn");
         };
-        let Ok(Signal::Spawn(w2)) = intrp.poll(main, bc, None) else {
+        let Ok(Signal::Spawn(w2)) = intrp.poll(main, bc) else {
             panic!("expected w2 spawn");
         };
-        let Ok(Signal::Spawn(w3)) = intrp.poll(main, bc, None) else {
+        let Ok(Signal::Spawn(w3)) = intrp.poll(main, bc) else {
             panic!("expected w3 spawn");
         };
-        expect_terminal(intrp.poll(main, bc, None));
+        expect_terminal(intrp.poll(main, bc));
 
         // First waiter parks on `worker`, marking it awaited.
-        assert!(matches!(intrp.poll(w1, bc, None), Ok(Signal::Join)));
-        assert!(!w1.is_suspended(intrp));
+        assert!(matches!(intrp.poll(w1, bc), Ok(Signal::Join)));
         // Second concurrent waiter fails immediately instead of parking.
         assert!(matches!(
-            intrp.poll(w2, bc, None),
+            intrp.poll(w2, bc),
             Err(InterpreterError::InvalidTask(_)),
         ));
 
         // Finishing `worker` eagerly resolves `w1`'s join and removes `worker`,
         // so `w3` cannot join it afterwards.
-        expect_yield(intrp.poll(worker, bc, None));
+        expect_yield(intrp.poll(worker, bc));
         assert!(matches!(
-            intrp.poll(worker, bc, None),
+            intrp.poll(worker, bc),
             Ok(Signal::Terminal(CtrlSig::End, Some(woken))) if woken == w1,
         ));
         assert!(matches!(
-            intrp.poll(w3, bc, None),
+            intrp.poll(w3, bc),
             Err(InterpreterError::InvalidTask(_)),
         ));
 
-        let (req, text) = expect_write(intrp.poll(w1, bc, None));
+        let (req, text) = expect_write(intrp.poll(w1, bc));
         assert_eq!(text, "1\n");
-        expect_terminal(intrp.poll(w1, bc, Some(done(req))));
+        finish_write(intrp, w1, req);
+        expect_terminal(intrp.poll(w1, bc));
     });
 }
 
@@ -1223,18 +1226,19 @@ fn eager_join_in_nested_call_respects_register_offset() {
     ";
     with_vm(src, |intrp, bc| {
         let main = intrp.spawn(bc.begin_code());
-        let Ok(Signal::Spawn(worker)) = intrp.poll(main, bc, None) else {
+        let Ok(Signal::Spawn(worker)) = intrp.poll(main, bc) else {
             panic!("expected worker spawn");
         };
-        assert!(matches!(intrp.poll(main, bc, None), Ok(Signal::Join)));
-        expect_yield(intrp.poll(worker, bc, None));
+        assert!(matches!(intrp.poll(main, bc), Ok(Signal::Join)));
+        expect_yield(intrp.poll(worker, bc));
         assert!(matches!(
-            intrp.poll(worker, bc, None),
+            intrp.poll(worker, bc),
             Ok(Signal::Terminal(CtrlSig::End, Some(woken))) if woken == main,
         ));
-        let (req, text) = expect_write(intrp.poll(main, bc, None));
+        let (req, text) = expect_write(intrp.poll(main, bc));
         assert_eq!(text, "42\n");
-        expect_terminal(intrp.poll(main, bc, Some(done(req))));
+        finish_write(intrp, main, req);
+        expect_terminal(intrp.poll(main, bc));
     });
 }
 
@@ -1243,17 +1247,18 @@ fn recycle_reslots_inflight_io_and_invalidates_old_generation() {
     with_vm(r#"BEGIN { print "x" }"#, |intrp, bc| {
         let mut t = intrp.spawn(bc.begin_code());
         let old = t;
-        let _ = expect_write(intrp.poll(t, bc, None));
-        assert!(old.is_suspended(intrp));
+        let (IoRequest::Write { id, buf }, _) = expect_write(intrp.poll(t, bc)) else {
+            unreachable!()
+        };
 
         t.recycle(intrp, bc.begin_code());
         assert_ne!(t, old);
-        assert!(!old.is_suspended(intrp));
-        assert!(!t.is_suspended(intrp));
+        assert_eq!(intrp.complete_write(Some(old), id, Ok(buf)), None);
 
-        let (req, text) = expect_write(intrp.poll(t, bc, None));
+        let (req, text) = expect_write(intrp.poll(t, bc));
         assert_eq!(text, "x\n");
-        expect_terminal(intrp.poll(t, bc, Some(done(req))));
+        finish_write(intrp, t, req);
+        expect_terminal(intrp.poll(t, bc));
     });
 }
 
@@ -1266,11 +1271,11 @@ fn polling_task_waiting_on_join_panics() {
     ";
     with_vm(src, |intrp, bc| {
         let main = intrp.spawn(bc.begin_code());
-        let Ok(Signal::Spawn(_)) = intrp.poll(main, bc, None) else {
+        let Ok(Signal::Spawn(_)) = intrp.poll(main, bc) else {
             panic!("expected worker spawn");
         };
-        assert!(matches!(intrp.poll(main, bc, None), Ok(Signal::Join)));
-        let _ = intrp.poll(main, bc, None);
+        assert!(matches!(intrp.poll(main, bc), Ok(Signal::Join)));
+        let _ = intrp.poll(main, bc);
     });
 }
 
@@ -1282,12 +1287,13 @@ fn joining_task_without_explicit_return_value_succeeds() {
     "#;
     with_vm(src, |intrp, bc| {
         let main = intrp.spawn(bc.begin_code());
-        let Ok(Signal::Spawn(child)) = intrp.poll(main, bc, None) else {
+        let Ok(Signal::Spawn(child)) = intrp.poll(main, bc) else {
             panic!("expected child spawn");
         };
-        expect_terminal(intrp.poll(child, bc, None));
-        let (req, text) = expect_write(intrp.poll(main, bc, None));
+        expect_terminal(intrp.poll(child, bc));
+        let (req, text) = expect_write(intrp.poll(main, bc));
         assert_eq!(text, "[]\n");
-        expect_terminal(intrp.poll(main, bc, Some(done(req))));
+        finish_write(intrp, main, req);
+        expect_terminal(intrp.poll(main, bc));
     });
 }

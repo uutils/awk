@@ -18,8 +18,8 @@ use memchr::memmem;
 use smallvec::SmallVec;
 use thunderdome::Arena as Thunderdome;
 
-use super::ExecMode;
-use crate::{Interpreter, exactly_one_char, first_char, vm::types::Value};
+use super::{ExecMode, Pending};
+use crate::{Interpreter, TaskId, exactly_one_char, first_char, vm::types::Value};
 
 #[derive(Debug)]
 pub enum FilePath {
@@ -37,12 +37,6 @@ pub enum IoRequest {
     Write { id: StreamId, buf: Vec<u8> },
     Dependent(Box<[Self]>),
     Batched(Box<[Self]>),
-}
-
-#[derive(Debug)]
-pub enum IoResponse {
-    Empty,
-    Write(Vec<u8>),
 }
 
 /// Generational handle to a stream in the VM's [`IoTable`].
@@ -219,12 +213,6 @@ impl IoTable {
     }
 }
 
-impl Interpreter<'_> {
-    pub fn flush_iter(&mut self) -> impl Iterator<Item = IoRequest> {
-        self.io.flush_iter()
-    }
-}
-
 impl Default for IoTable {
     fn default() -> Self {
         Self::new()
@@ -282,6 +270,38 @@ impl Interpreter<'_> {
 
     pub fn flush_all(&mut self) -> IoRequest {
         self.io.flush_all()
+    }
+
+    pub fn flush_iter(&mut self) -> impl Iterator<Item = IoRequest> {
+        self.io.flush_iter()
+    }
+
+    pub fn complete_write(
+        &mut self,
+        task: Option<TaskId>,
+        id: StreamId,
+        res: io::Result<Vec<u8>>,
+    ) -> Option<TaskId> {
+        let err = match res {
+            Ok(buf) => {
+                self.io.recycle(id, buf);
+                None
+            }
+            Err(err) => Some(err),
+        };
+        let tid = task?;
+        let slot = self.tasks.get_mut(tid.0)?;
+        if !matches!(slot.pending, Some(Pending::Write(s)) if s == id) {
+            return None;
+        }
+        match err {
+            None => {
+                slot.pending = None;
+                slot.program_counter += 1;
+            }
+            Some(err) => slot.pending = Some(Pending::WriteErr(err)),
+        }
+        Some(tid)
     }
 
     /// sets the built-in variables about the new file and handles errors from the I/O layer
