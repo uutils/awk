@@ -49,10 +49,10 @@ fn expect_write(res: crate::vm::Result<Signal>) -> (IoRequest, String) {
 
 #[allow(clippy::unnecessary_wraps)]
 fn done(req: IoRequest) -> io::Result<IoResponse> {
-    let IoRequest::Write { .. } = req else {
+    let IoRequest::Write { buf, .. } = req else {
         unreachable!()
     };
-    Ok(IoResponse::Empty)
+    Ok(IoResponse::Write(buf))
 }
 
 fn expect_yield(res: crate::vm::Result<Signal>) {
@@ -146,14 +146,16 @@ fn completion_for_a_running_task_is_rejected() {
     });
 }
 
-fn push(s: &mut Stream, bytes: &[u8]) -> Option<String> {
-    let write = |buf: &mut Vec<u8>| {
+fn push_raw(s: &mut Stream, bytes: &[u8]) -> Option<Vec<u8>> {
+    s.fill_with(|buf| {
         buf.extend_from_slice(bytes);
         Ok::<_, Infallible>(())
-    };
-    s.fill_with(write)
-        .unwrap()
-        .map(|b| String::from_utf8(b).unwrap())
+    })
+    .unwrap()
+}
+
+fn push(s: &mut Stream, bytes: &[u8]) -> Option<String> {
+    push_raw(s, bytes).map(|b| String::from_utf8(b).unwrap())
 }
 
 #[test]
@@ -203,6 +205,68 @@ fn block_prints_do_not_suspend_until_flushed() {
         assert_eq!(buf, b"x\ny\n");
         assert!(intrp.flush_one().is_none());
     });
+}
+
+#[test]
+fn flushed_writes_reuse_returned_buffer() {
+    let long = "a".repeat(300);
+    let src = format!(r#"BEGIN {{ print "{long}"; print "b"; print "c" }}"#);
+    with_vm(&src, |intrp, bc| {
+        let t = intrp.spawn(bc.begin_code());
+
+        let (req1, text1) = expect_write(intrp.poll(t, bc, None));
+        assert_eq!(text1, format!("{long}\n"));
+        let IoRequest::Write { ref buf, .. } = req1 else {
+            unreachable!()
+        };
+        let ptr1 = buf.as_ptr();
+        let cap1 = buf.capacity();
+        assert!(cap1 >= 301);
+
+        let (req2, text2) = expect_write(intrp.poll(t, bc, Some(done(req1))));
+        assert_eq!(text2, "b\n");
+        let IoRequest::Write { ref buf, .. } = req2 else {
+            unreachable!()
+        };
+        assert_eq!(buf.as_ptr(), ptr1);
+        assert_eq!(buf.capacity(), cap1);
+
+        let (req3, text3) = expect_write(intrp.poll(t, bc, Some(done(req2))));
+        assert_eq!(text3, "c\n");
+        let IoRequest::Write { ref buf, .. } = req3 else {
+            unreachable!()
+        };
+        assert_eq!(buf.as_ptr(), ptr1);
+        assert_eq!(buf.capacity(), cap1);
+
+        expect_terminal(intrp.poll(t, bc, Some(done(req3))));
+    });
+}
+
+#[test]
+fn stream_reuses_block_buffer_after_overshoot() {
+    let mut s = Stream::new(FlushBehavior::Block(8 * 1024));
+    let chunk = vec![b'x'; 8 * 1024 + 64];
+
+    let buf1 = push_raw(&mut s, &chunk).unwrap();
+    let id1 = (buf1.as_ptr(), buf1.capacity());
+    assert!(id1.1 >= chunk.len());
+    s.recycle(buf1);
+
+    let buf2 = push_raw(&mut s, &chunk).unwrap();
+    assert_eq!((buf2.as_ptr(), buf2.capacity()), id1);
+}
+
+#[test]
+fn stream_drops_oversized_recycled_buffer() {
+    let mut s = Stream::new(FlushBehavior::Line);
+    let mut huge = Vec::with_capacity(128 * 1024);
+    huge.extend_from_slice(b"huge\n");
+    s.recycle(huge);
+
+    let buf = push_raw(&mut s, b"small\n").unwrap();
+    assert_eq!(buf, b"small\n");
+    assert!(buf.capacity() < 128 * 1024);
 }
 
 #[test]
