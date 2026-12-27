@@ -37,7 +37,7 @@ use crate::{
 #[derive(Debug)]
 pub struct Bytecode<'a> {
     pub code: Vec<'a, Instruction>,
-    pub metadata: StdVec<MetaId>,
+    pub metadata: StdVec<Option<MetaId>>,
     pub(crate) funs_label: Label,
     pub(crate) begin_label: Label,
     pub(crate) begin_file_label: Label,
@@ -53,7 +53,7 @@ pub struct CodeGen<'a> {
     pub(crate) consts: Consts<'a>,
     pub(crate) symbols: SymbolTable<'a>,
     pub(crate) regs: RegAlloc,
-    current_metadata: MetaId,
+    current_metadata: Option<MetaId>,
     break_exits: Option<SmallVec<[Label; 4]>>,
     continue_label: Option<Label>,
     local_args: SmallVec<[UserNonLocal; 4]>,
@@ -75,7 +75,7 @@ impl<'a> CodeGen<'a> {
             consts: Consts::new_in(arena),
             symbols: SymbolTable::new_in(arena),
             regs: RegAlloc::new(),
-            current_metadata: MetaId::default(),
+            current_metadata: None,
             break_exits: None,
             continue_label: None,
             local_args: SmallVec::new(),
@@ -111,7 +111,7 @@ impl<'a> CodeGen<'a> {
 
     pub(super) fn fail_namespace(&mut self, err: LoweringError) {
         if self.lowering_error.is_none() {
-            self.lowering_error = Some((self.current_metadata, err));
+            self.lowering_error = Some((self.current_metadata.unwrap_or_default(), err));
         }
     }
 
@@ -1186,7 +1186,10 @@ impl<'a> CodeGen<'a> {
             return;
         }
 
-        let record = Place::Record(Expr::Leaf(Atom::Integer(0), self.current_metadata));
+        let record = Place::Record(Expr::Leaf(
+            Atom::Integer(0),
+            self.current_metadata.unwrap_or_default(),
+        ));
         let place = place.unwrap_or(&record);
 
         // gawk evaluates the place eagerly, so even if getline hits EOF, side
@@ -1224,7 +1227,7 @@ impl<'a> CodeGen<'a> {
 
     /// Sets the current metadata until the returned guard is dropped.
     fn with_metadata(&mut self, metadata: MetaId) -> impl DerefMut<Target = Self> {
-        let old = replace(&mut self.current_metadata, metadata);
+        let old = self.current_metadata.replace(metadata);
         Scope::new(self, move |this| this.current_metadata = old)
     }
 

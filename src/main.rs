@@ -105,20 +105,20 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
         assert_eq!(bc.code.len(), bc.metadata.len());
 
         let bytecode = bc.code.iter().zip(bc.metadata.iter()).map(|(&x, &m)| {
-            let AriadneSpan(file, span) = &metadata[m];
-            let snippet = diagnostics
-                .source_text(file)
-                .and_then(|src| src.get(span.ix()))
-                .unwrap_or("");
-            let snippet = snippet
-                .split_once('\n')
-                .map_or_else(|| snippet.to_string(), |(s, _)| format!("{s}..."));
-            [
-                format!("{x:?}"),
-                x.to_string(),
-                snippet,
-                format!("{file:?}"),
-            ]
+            let (snippet, file_col) = match m.and_then(|m| metadata.get(m)) {
+                Some((_, AriadneSpan(file, span))) => {
+                    let snippet = diagnostics
+                        .source_text(file)
+                        .and_then(|src| src.get(span.ix()))
+                        .unwrap_or("");
+                    let snippet = snippet
+                        .split_once('\n')
+                        .map_or_else(|| snippet.to_string(), |(s, _)| format!("{s}..."));
+                    (snippet, format!("{file:?}"))
+                }
+                None => (String::new(), String::new()),
+            };
+            [format!("{x:?}"), x.to_string(), snippet, file_col]
         });
 
         let mut table = Table::new();
