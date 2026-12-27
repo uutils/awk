@@ -479,6 +479,11 @@ impl Interpreter<'_> {
         self.io.close_input(id);
     }
 
+    /// Pushes a completion result for a read operation of the given stream to
+    /// the I/O table, and marks the stream as available. Afterwards, the parked
+    /// task is returned and may be resumed at any time. This also reclaims the
+    /// stream's buffer. Ignores closed streams and ingests abandoned stream's
+    /// data, returning [`None`] in either case.
     pub fn complete_read(&mut self, id: StreamId, res: io::Result<Vec<u8>>) -> Option<TaskId> {
         let stream = self.io.get_mut_opt(id)?;
         stream.input.ingest(res);
@@ -489,6 +494,11 @@ impl Interpreter<'_> {
         Some(waiter)
     }
 
+    /// Pushes a completion result for a write operation of the given stream to
+    /// the original task, if any; this may be resumed if the return value is
+    /// [`Some`]. A [`None`] `task` argument means this was initiated by the
+    /// driver (e.g., error flushes), and the driver handles errors. This also
+    /// recycles the buffers for later reuse.
     pub fn complete_write(
         &mut self,
         task: Option<TaskId>,
@@ -686,7 +696,7 @@ fn rt_value<'a>(rt: &[u8]) -> Value<'a> {
     }
 }
 
-/// Finds a blank-line boundary in `buf`.
+/// Finds a blank-line boundary in `buf`, starting from `start`.
 ///
 /// Returns `(content_len, rt_len)` where `buf[..content_len]` is the record and
 /// `buf[content_len..content_len + rt_len]` is the run of separator newlines.

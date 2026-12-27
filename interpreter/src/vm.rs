@@ -143,10 +143,6 @@ impl TaskId {
     /// Points a root task at a new chunk of code, keeping its allocations.
     /// This is what a driver that runs the same rules for every record should
     /// use rather than spawning a new task each time.
-    ///
-    /// If the task was abandoned with an I/O request in flight, re-slots it in
-    /// the generational arena so any late completion carrying the old
-    /// [`TaskId`] is ignored.
     #[inline]
     pub fn recycle(&mut self, intrp: &mut Interpreter, code: CodeRange) {
         let n_regs = IxWidth::from(intrp.global_reg_hwm) + 1;
@@ -229,8 +225,9 @@ pub enum Signal {
     /// The user has spawned a new concurrent task, with the given [`TaskId`].
     /// The driver _should_ give it an execution turn to avoid starvation.
     Spawn(TaskId),
-    /// The task is waiting on another task or a stream read that is already in
-    /// flight (woken by [`Interpreter::complete_read`]).
+    /// The task is either waiting for a read in flight, which is woken by
+    /// [`Interpreter::complete_read`], or pending on another task, indirectly
+    /// woken by [`Self::Terminal`] with a `Some(waiter)`.
     Wait,
     /// The task has forfeited its execution turn. The driver may park another
     /// one, or keep polling this if there are no other ready tasks.
@@ -251,6 +248,7 @@ pub enum CtrlSig {
     Next,
     /// Next file; the root task must be reset to the start of the rules by
     /// the driver. If this is a spawned task, it is immediately completed.
+    /// This is also emitted by [`Instruction::ReadRecord`] internally.
     NextFile,
     /// `None` for an `exit` without a status.
     Exit(Option<i32>),
@@ -335,18 +333,22 @@ impl<'a> Interpreter<'a> {
         TaskId(self.tasks.insert(task))
     }
 
+    /// Whether there are live tasks, excluding the main one.
     pub fn has_live_tasks(&self) -> bool {
         self.tasks
             .iter()
             .any(|(_, task)| matches!(task.state, TaskState::Running | TaskState::Awaited(_)))
     }
 
+    /// Whether there is a suspended live task waiting on I/O, including the
+    /// main task.
     pub fn has_pending_io(&self) -> bool {
         self.tasks
             .iter()
             .any(|(_, task)| matches!(task.pending, Some(Pending::Write(_) | Pending::Read(_))))
     }
 
+    /// Kills all live tasks, and clears their reading stream's waiter.
     pub fn abort_live_tasks(&mut self) {
         self.tasks.retain(|idx, task| {
             let live = matches!(task.state, TaskState::Running | TaskState::Awaited(_));
@@ -380,14 +382,17 @@ impl<'a> Interpreter<'a> {
     }
 
     /// This is the entry point the VM offers to the runtime for execution. It
-    /// advances `task` until it finishes or suspends. The  `complete_*` methods
-    /// for the last [`IoRequest`] must be called first if it applicable. The VM
-    /// handles the error handling logic and applies the result onto the state.
+    /// advances `task` until it finishes or suspends. The `complete_*` methods
+    /// for the last [`IoRequest`] must be called first if applicable; it's how
+    /// we store I/O completion results for later handling by the task's logic.
+    /// These are push-based completions (this is mostly to simplify checks on
+    /// the driver's side, and let it immediately apply completions even if the
+    /// task isn't immediately resumed).
     ///
     /// # Panics
     ///
-    /// If `task` is invalid or removed, parked on an `join()` whose task hasn't
-    /// completed yet.
+    /// If `task` is invalid, completed (zombie), already removed, or parked
+    /// on some pending completion.
     pub fn poll(&mut self, task: TaskId, bc: &Bytecode) -> Result<Signal> {
         mem::swap(&mut self.ctx, &mut self.tasks[task.0]);
         assert!(
