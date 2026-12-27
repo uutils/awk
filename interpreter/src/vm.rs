@@ -47,7 +47,7 @@ use crate::{
         lower::{Bytecode, CodeGen},
     },
     vm::{
-        io::{IoRequest, IoResponse, StreamId},
+        io::{IoRequest, StreamId},
         symbols::Record,
         types::{AwkRegex, Value},
     },
@@ -161,33 +161,20 @@ impl TaskId {
         task.registers.reserve(n_regs);
         task.unwind();
         match pending {
-            Some(Pending::Io(_)) => {
+            Some(Pending::Write(_)) => {
                 let task = intrp.tasks.remove(self.0).unwrap();
                 *self = Self(intrp.tasks.insert(task));
             }
             Some(Pending::Join { target, .. }) => intrp.tasks[target.0].state = TaskState::Running,
-            None => {}
+            Some(Pending::WriteErr(_)) | None => {}
         }
-    }
-
-    /// Whether the task is live and currently waiting for a completion (an
-    /// [`IoResponse`] or for a task to finish).
-    #[inline]
-    #[must_use]
-    pub fn is_suspended(self, intrp: &Interpreter) -> bool {
-        intrp
-            .tasks
-            .get(self.0)
-            .is_some_and(|task| matches!(task.pending, Some(Pending::Io(_))))
     }
 }
 
-/// Suspension state for a parked task.
-#[derive(Clone, Copy, Debug)]
-enum Pending {
-    /// Waiting on an [`IoResponse`] from the driver.
-    Io(StreamId),
-    /// Waiting on `target` to finish and write its return value into `dest`.
+#[derive(Debug)]
+pub(crate) enum Pending {
+    Write(StreamId),
+    WriteErr(std::io::Error),
     Join { target: TaskId, dest: Reg },
 }
 
@@ -233,9 +220,8 @@ pub struct CallFrame {
 /// I/O APIs, and concurrency is essentially given for free.
 #[derive(Debug)]
 pub enum Signal {
-    /// The task is parked on [`Pending::Io`]; it is a logic error to wake it
-    /// without providing the respective [`IoResponse`]. Do note the program
-    /// counter of the task is advanced on resume.
+    /// The task is parked awaiting an [`Interpreter::complete_write`] before
+    /// polling again.
     Suspend(IoRequest),
     /// The task finished with [`CtrlSig`], optionally waking a joiner whose
     /// `join()` on this task was resolved eagerly.
@@ -255,7 +241,7 @@ pub enum Signal {
 /// change. These must handled diffently according to the type of rule and other
 /// considerations, so it is convenient to design the driver with different
 /// states and event loops. Do note that any task may emit any of these.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum CtrlSig {
     /// The task has completed its execution. A root task has specific driver
     /// implications; a spawned one is completed and may be joined or dropped.
@@ -356,6 +342,12 @@ impl<'a> Interpreter<'a> {
             .any(|(_, task)| matches!(task.state, TaskState::Running | TaskState::Awaited(_)))
     }
 
+    pub fn has_pending_io(&self) -> bool {
+        self.tasks
+            .iter()
+            .any(|(_, task)| matches!(task.pending, Some(Pending::Write(_))))
+    }
+
     pub fn abort_live_tasks(&mut self) {
         self.tasks
             .retain(|_, task| !matches!(task.state, TaskState::Running | TaskState::Awaited(_)));
@@ -384,28 +376,22 @@ impl<'a> Interpreter<'a> {
     }
 
     /// This is the entry point the VM offers to the runtime for execution. It
-    /// advances `task` until it finishes or suspends. `wake` must be `None` if
-    /// a task has not suspended, and otherwise the last emitted [`IoResponse`]
-    /// of the last [`IoRequest`]. The VM handles the error handling logic and
-    /// applies the result onto the program state.
+    /// advances `task` until it finishes or suspends. The `complete_*` methods
+    /// for the last [`IoRequest`] must be called first if applicable. The VM
+    /// handles the error handling logic and applies the result onto the state.
     ///
     /// # Panics
     ///
     /// If `task` is invalid or removed, parked on an `join()` whose task hasn't
-    /// completed, or if `wake` is mismatched for the pending operation.
-    pub fn poll(
-        &mut self,
-        task: TaskId,
-        bc: &Bytecode,
-        wake: Option<std::io::Result<IoResponse>>,
-    ) -> Result<Signal> {
+    /// completed yet.
+    pub fn poll(&mut self, task: TaskId, bc: &Bytecode) -> Result<Signal> {
         mem::swap(&mut self.ctx, &mut self.tasks[task.0]);
         assert!(
             !matches!(self.ctx.state, TaskState::Done(_)),
             "cannot poll a finished task",
         );
         let res = self
-            .complete_pending(wake, &bc.metadata)
+            .complete_pending(&bc.metadata)
             .and_then(|()| self.eval_loop(task, &bc.code, &bc.metadata));
         match res {
             Ok(Signal::Terminal(..)) => {}
@@ -454,30 +440,15 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    /// Applies the answer to the installed task's pending request, if any.
-    fn complete_pending(
-        &mut self,
-        wake: Option<std::io::Result<IoResponse>>,
-        metadata: &[Option<MetaId>],
-    ) -> Result<()> {
-        match (self.ctx.pending.take(), wake) {
-            (None, None) => Ok(()),
-            (Some(Pending::Io(id)), Some(Ok(resp))) => {
-                if let IoResponse::Write(buf) = resp {
-                    self.io.recycle(id, buf);
-                }
-                self.ctx.program_counter += 1;
-                Ok(())
+    fn complete_pending(&mut self, metadata: &[Option<MetaId>]) -> Result<()> {
+        match self.ctx.pending.take() {
+            None => Ok(()),
+            Some(Pending::WriteErr(e)) => Err(InterpreterError::Io(self.get_span_opt(metadata), e)),
+            Some(Pending::Write(_)) => {
+                panic!("a task waiting on a write cannot be polled before it completes")
             }
-            (Some(Pending::Io(_)), Some(Err(e))) => {
-                Err(InterpreterError::Io(self.get_span_opt(metadata), e))
-            }
-            (Some(Pending::Join { .. }), _) => {
+            Some(Pending::Join { .. }) => {
                 panic!("a task waiting on join cannot be polled before its target finishes")
-            }
-            (None, Some(_)) => panic!("completion delivered to a task that is not suspended"),
-            (Some(Pending::Io(_)), None) => {
-                panic!("a suspended task must be polled with its completion")
             }
         }
     }
@@ -751,7 +722,7 @@ impl<'a> Interpreter<'a> {
                         let IoRequest::Write { id, .. } = req else {
                             unreachable!()
                         };
-                        self.ctx.pending = Some(Pending::Io(id));
+                        self.ctx.pending = Some(Pending::Write(id));
                         return Ok(Signal::Suspend(req));
                     }
                 }

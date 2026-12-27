@@ -27,7 +27,7 @@ use std::{
 
 use interpreter::{
     TaskId,
-    io::{IoRequest, IoResponse, StreamId},
+    io::{IoRequest, StreamId},
 };
 use parking_lot::Mutex;
 use polling::{Events, Poller};
@@ -91,7 +91,7 @@ enum BlockingCompletion {
 }
 
 enum WriteCompletion {
-    One(Completion),
+    One { res: Result<Vec<u8>>, task: Option<TaskId> },
     Many { items: Vec<QueuedWrite>, errs: Vec<(usize, io::Error)> },
 }
 
@@ -181,6 +181,13 @@ impl ReactiveDispatch {
         })
     }
 
+    const fn stdio_stream(&self, out: StdioOut) -> StreamId {
+        match out {
+            StdioOut::Stdout => self.stdout,
+            StdioOut::Stderr => self.stderr,
+        }
+    }
+
     const fn stdio_queue_mut(&mut self, out: StdioOut) -> &mut WriteQueue {
         match out {
             StdioOut::Stdout => &mut self.stdout_writes,
@@ -202,8 +209,8 @@ impl ReactiveDispatch {
     /// fd with `polling`: stdout/stderr may be redirected to a regular file
     /// (where `epoll` returns `EPERM`), may be non-socket handles on Windows,
     /// and must not have `O_NONBLOCK` toggled on inherited open file descriptions.
-    fn submit_stdio_write(&mut self, out: StdioOut, buf: Vec<u8>, user_data: Option<TaskId>) {
-        if let Some(batch) = self.stdio_queue_mut(out).enqueue((buf, user_data)) {
+    fn submit_stdio_write(&mut self, out: StdioOut, buf: Vec<u8>, task: Option<TaskId>) {
+        if let Some(batch) = self.stdio_queue_mut(out).enqueue((buf, task)) {
             self.spawn_stdio_writes(out, batch);
         }
     }
@@ -264,9 +271,10 @@ impl ReactiveDispatch {
     }
 
     fn complete_stdio_write(&mut self, out: StdioOut, result: WriteCompletion) {
+        let stream = self.stdio_stream(out);
         let recycled = match result {
-            WriteCompletion::One(done) => {
-                self.ready.push_back(done);
+            WriteCompletion::One { res, task } => {
+                self.ready.push_back(Completion::Write { stream, task, res });
                 None
             }
             WriteCompletion::Many { mut items, errs } => {
@@ -275,17 +283,17 @@ impl ReactiveDispatch {
                     self.ready.extend(
                         items
                             .drain(..)
-                            .map(|(buf, user_data)| (Ok(IoResponse::Write(buf)), user_data)),
+                            .map(|(buf, task)| Completion::Write { stream, task, res: Ok(buf) }),
                     );
                 } else {
                     let mut errs = errs.into_iter().peekable();
                     self.ready.extend(items.drain(..).enumerate().map(
-                        |(idx, (buf, user_data))| {
+                        |(idx, (buf, task))| {
                             let res = match errs.next_if(|&(err_idx, _)| err_idx == idx) {
                                 Some((_, err)) => Err(err),
-                                None => Ok(IoResponse::Write(buf)),
+                                None => Ok(buf),
                             };
-                            (res, user_data)
+                            Completion::Write { stream, task, res }
                         },
                     ));
                     debug_assert!(errs.next().is_none());
@@ -300,16 +308,19 @@ impl ReactiveDispatch {
 
     fn wait_reactor(&mut self, timeout: Option<Duration>) -> Result<()> {
         self.events.clear();
-        self.wake.reactor.wait(&mut self.events, timeout)?;
-        Ok(())
+        match self.wake.reactor.wait(&mut self.events, timeout) {
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 }
 
 fn write_stdio_batch(writer: &mut impl Write, batch: WriteBatch) -> WriteCompletion {
     match batch {
-        WriteBatch::One((buf, user_data)) => {
-            let res = writer.write_all(&buf).map(|()| IoResponse::Write(buf));
-            WriteCompletion::One((res, user_data))
+        WriteBatch::One((buf, task)) => {
+            let res = writer.write_all(&buf).map(|()| buf);
+            WriteCompletion::One { res, task }
         }
         WriteBatch::Many(mut items) => {
             // we aggregate errors instead of short-circuiting on the first one
@@ -331,14 +342,14 @@ fn write_stdio_batch(writer: &mut impl Write, batch: WriteBatch) -> WriteComplet
 }
 
 impl IoDispatch for ReactiveDispatch {
-    fn submit(&mut self, req: IoRequest, user_data: Option<TaskId>) {
+    fn submit(&mut self, req: IoRequest, task: Option<TaskId>) {
         match req {
             IoRequest::Read { .. } => todo!(),
             IoRequest::Write { id, buf } if id == self.stdout => {
-                self.submit_stdio_write(StdioOut::Stdout, buf, user_data);
+                self.submit_stdio_write(StdioOut::Stdout, buf, task);
             }
             IoRequest::Write { id, buf } if id == self.stderr => {
-                self.submit_stdio_write(StdioOut::Stderr, buf, user_data);
+                self.submit_stdio_write(StdioOut::Stderr, buf, task);
             }
             IoRequest::Write { .. } => todo!(),
             IoRequest::Dependent(..) => todo!(),
@@ -427,10 +438,10 @@ mod tests {
         buf.extend_from_slice(b"hello\n");
         let expected = (buf.as_ptr(), buf.capacity());
 
-        let WriteCompletion::One((Ok(IoResponse::Write(buf)), None)) =
+        let WriteCompletion::One { res: Ok(buf), task: None } =
             write_stdio_batch(&mut sink, WriteBatch::One((buf, None)))
         else {
-            panic!("expected Ok(IoResponse::Write)");
+            panic!("expected Ok write");
         };
         assert_eq!((buf.as_ptr(), buf.capacity()), expected);
         assert_eq!(sink, b"hello\n");

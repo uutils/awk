@@ -15,8 +15,8 @@ use super::*;
 struct MockState {
     submitted: Vec<Vec<u8>>,
     submitted_bufs: Vec<(usize, usize)>,
-    pending: VecDeque<(Vec<u8>, Option<TaskId>)>,
-    ready: VecDeque<(Result<IoResponse>, Option<TaskId>)>,
+    pending: VecDeque<(StreamId, Vec<u8>, Option<TaskId>)>,
+    ready: VecDeque<Completion>,
     fail_kind: Option<io::ErrorKind>,
 }
 
@@ -24,29 +24,33 @@ struct MockState {
 struct MockDispatch(Rc<RefCell<MockState>>);
 
 impl MockDispatch {
-    fn make_result(fail_kind: Option<io::ErrorKind>, buf: Vec<u8>) -> Result<IoResponse> {
-        fail_kind.map_or(Ok(IoResponse::Write(buf)), |k| Err(io::Error::from(k)))
+    fn make_write_result(fail_kind: Option<io::ErrorKind>, buf: Vec<u8>) -> Result<Vec<u8>> {
+        fail_kind.map_or(Ok(buf), |k| Err(io::Error::from(k)))
     }
 
     fn flush_pending_to_ready(&self) {
         let mut st = self.0.borrow_mut();
         let fail = st.fail_kind;
-        while let Some((buf, id)) = st.pending.pop_front() {
-            st.ready.push_back((Self::make_result(fail, buf), id));
+        while let Some((stream, buf, task)) = st.pending.pop_front() {
+            st.ready.push_back(Completion::Write {
+                stream,
+                task,
+                res: Self::make_write_result(fail, buf),
+            });
         }
     }
 }
 
 impl IoDispatch for MockDispatch {
-    fn submit(&mut self, req: IoRequest, user_data: Option<TaskId>) {
-        let IoRequest::Write { buf, .. } = req else {
+    fn submit(&mut self, req: IoRequest, task: Option<TaskId>) {
+        let IoRequest::Write { id, buf } = req else {
             panic!("unexpected request: {req:?}");
         };
         let mut st = self.0.borrow_mut();
         st.submitted.push(buf.clone());
         st.submitted_bufs
             .push((buf.as_ptr() as usize, buf.capacity()));
-        st.pending.push_back((buf, user_data));
+        st.pending.push_back((id, buf, task));
     }
 
     fn complete(&mut self) -> Result<Option<Completion>> {
@@ -54,10 +58,15 @@ impl IoDispatch for MockDispatch {
         if let Some(done) = st.ready.pop_front() {
             return Ok(Some(done));
         }
-        let Some((buf, id)) = st.pending.pop_front() else {
+        let Some((stream, buf, task)) = st.pending.pop_front() else {
             return Ok(None);
         };
-        Ok(Some((Self::make_result(st.fail_kind, buf), id)))
+        let fail = st.fail_kind;
+        Ok(Some(Completion::Write {
+            stream,
+            task,
+            res: Self::make_write_result(fail, buf),
+        }))
     }
 
     fn try_complete(&mut self) -> Result<Option<Completion>> {
@@ -188,7 +197,7 @@ fn disjoint_join_cycle_does_not_hang_chunk() {
 
         rt.main_task.recycle(rt.intrp, rt.bc.end_file_code());
         assert!(matches!(
-            rt.intrp.poll(rt.main_task, &rt.bc, None),
+            rt.intrp.poll(rt.main_task, &rt.bc),
             Err(InterpreterError::InvalidTask(_)),
         ));
     });
@@ -231,7 +240,7 @@ fn task_calling_nextfile_while_awaited_by_root_consumes_its_join() {
 
         rt.main_task.recycle(rt.intrp, rt.bc.end_file_code());
         assert!(matches!(
-            rt.intrp.poll(rt.main_task, &rt.bc, None),
+            rt.intrp.poll(rt.main_task, &rt.bc),
             Err(InterpreterError::InvalidTask(_)),
         ));
     });
@@ -258,7 +267,7 @@ fn abandoning_root_mid_io_keeps_background_io_in_flight_and_ignores_late_complet
         assert!(rt.begin_file_event_loop(None, None).unwrap());
         assert_ne!(rt.main_task, old_main);
         assert_eq!(
-            rt.driver.inflight, 2,
+            rt.driver.inflight_writes, 2,
             "abandon must not block draining in-flight I/O",
         );
         assert_eq!(dispatch.0.borrow().pending.len(), 2);
@@ -267,7 +276,7 @@ fn abandoning_root_mid_io_keeps_background_io_in_flight_and_ignores_late_complet
         dispatch.flush_pending_to_ready();
         rt.end_file_event_loop().unwrap();
         rt.flush_streams().unwrap();
-        assert_eq!(rt.driver.inflight, 0);
+        assert_eq!(rt.driver.inflight_writes, 0);
 
         let submitted: Vec<String> = dispatch
             .0
@@ -325,12 +334,12 @@ fn eof_drains_inflight_tasks_before_and_after_end() {
     with_async_rt(src, true, MockDispatch::default(), |rt, dispatch| {
         rt.begin_event_loop().unwrap();
         assert_eq!(submitted_strings(dispatch), vec!["pre_1\n"]);
-        assert_eq!(rt.driver.inflight, 1);
+        assert_eq!(rt.driver.inflight_writes, 1);
 
         let code = rt.run_end(EndCause::Eof).unwrap();
         assert_eq!(code, 0);
         rt.flush_streams().unwrap();
-        assert_eq!(rt.driver.inflight, 0);
+        assert_eq!(rt.driver.inflight_writes, 0);
         assert_eq!(
             submitted_strings(dispatch),
             vec!["pre_1\n", "pre_2\n", "end:42\n", "post_1\n", "post_2\n"],
@@ -354,13 +363,13 @@ fn bare_exit_aborts_inflight_and_ready_tasks_before_end() {
         "#;
     with_async_rt(src, true, MockDispatch::default(), |rt, dispatch| {
         rt.begin_event_loop().unwrap();
-        assert_eq!(rt.driver.inflight, 1);
+        assert_eq!(rt.driver.inflight_writes, 1);
         assert_eq!(rt.driver.ready.len(), 1);
 
         let code = rt.run_end(EndCause::Exit(None)).unwrap();
         assert_eq!(code, 0);
         rt.flush_streams().unwrap();
-        assert_eq!(rt.driver.inflight, 0);
+        assert_eq!(rt.driver.inflight_writes, 0);
         assert!(rt.driver.ready.is_empty());
         assert_eq!(submitted_strings(dispatch), vec!["io_1\n", "end\n"]);
     });
