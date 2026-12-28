@@ -109,7 +109,8 @@ pub struct SymbolTable<'a> {
 #[derive(Debug, Default)]
 pub struct Record {
     raw: Vec<u8>,
-    fields: Option<Vec<Span>>,
+    /// Empty if the record is unsplit; otherwise, starts with the span of `$0`.
+    fields: Vec<Span>,
     split_mode: SplitMode,
     /// Parsed `FIELDWIDTHS` designators; filled on assignment, used per record.
     fieldwidths: Vec<FieldWidth>,
@@ -382,8 +383,8 @@ impl Record {
         symbols: &mut SymbolTable,
         mode: ExecMode,
     ) -> Result<&mut Vec<Span>, RegexError> {
-        Ok(if let Some(ref mut fields) = self.fields {
-            fields
+        Ok(if !self.fields.is_empty() {
+            &mut self.fields
         } else if self.raw.is_empty() {
             // An empty record has no fields, whatever FS is
             self.init_fields().1
@@ -453,10 +454,8 @@ impl Record {
     }
 
     /// Initializes fields and assigns `$0`. Reuses existing buffer allocation.
-    /// Used to be yet another monad, but we don't need to wrap everything in
-    /// closures if we already have the `Option` monad internally.
     fn init_fields(&mut self) -> (&mut Vec<u8>, &mut Vec<Span>) {
-        let buf = self.fields.get_or_insert_default();
+        let buf = &mut self.fields;
         buf.clear();
         buf.push(Span::from(0..self.raw.len())); // $0
         (&mut self.raw, buf)
@@ -633,7 +632,7 @@ impl Record {
 
     /// Rewrites the entire record and invalidates the field splits.
     fn write_record_raw(&mut self, val: Value) {
-        self.fields = None;
+        self.fields.clear();
         self.raw.clear();
         val.write_string(&mut self.raw);
     }
@@ -707,7 +706,7 @@ impl Record {
         fields[0] = Span::from(0..buf.len());
 
         self.raw = buf;
-        self.fields = Some(fields);
+        self.fields = fields;
     }
 
     /// Grants access to the record's byte slice.
@@ -717,7 +716,7 @@ impl Record {
 
     pub fn clear(&mut self) {
         self.raw.clear();
-        self.fields = None;
+        self.fields.clear();
     }
 
     pub fn write_new(&mut self) -> &mut Vec<u8> {
