@@ -153,7 +153,7 @@ impl TaskId {
         task.program_counter = code.0.start;
         task.code_end = code.0.end;
         task.state = TaskState::Root;
-        task.registers.0.fill(Value::new_untyped());
+        task.registers.clear();
         task.registers.reserve(n_regs);
         task.unwind();
         match pending {
@@ -455,8 +455,8 @@ impl<'a> Interpreter<'a> {
         match ctx.state {
             TaskState::Root => {
                 ctx.pending = None;
-                ctx.registers.0.fill(Value::new_untyped());
                 ctx.unwind();
+                val.discard();
                 None
             }
             TaskState::Running => {
@@ -1256,6 +1256,12 @@ impl<'a> VmState<'a> {
 
 impl<'a> Registers<'a> {
     #[inline(always)]
+    fn clear(&mut self) {
+        for reg in &mut self.0 {
+            reg.set(Value::new_untyped());
+        }
+    }
+    #[inline(always)]
     fn reserve(&mut self, len: IxWidth) {
         let len = len as usize;
         if self.0.len() < len {
@@ -1278,7 +1284,7 @@ impl<'a> Registers<'a> {
     }
     #[inline(always)]
     fn write(&mut self, dest: Reg, offset: IxWidth, src: Value<'a>) {
-        self.0[dest.0 as usize + offset as usize] = src;
+        self.get_mut(dest, offset).set(src);
     }
     #[inline(always)]
     fn get_range(&self, regs: Range<Reg>, offset: IxWidth) -> &[Value<'a>] {
@@ -1459,7 +1465,7 @@ impl Place {
         match self.ty {
             PlaceTy::Reg => {
                 // SAFETY: tag is `Reg`, so `arg.reg` is the initialized field.
-                *intrp.read_reg_mut(unsafe { self.arg.reg }) = val;
+                intrp.read_reg_mut(unsafe { self.arg.reg }).set(val);
                 Ok(())
             }
             PlaceTy::UserVal => {
@@ -1468,7 +1474,7 @@ impl Place {
                 if var.is_array() {
                     return Err(InterpreterError::ScalarUseOfArrary(span));
                 }
-                *var = val;
+                var.set(val);
                 Ok(())
             }
             // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.

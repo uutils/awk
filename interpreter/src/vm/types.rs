@@ -10,6 +10,7 @@ use std::{
     fmt::Display,
     hash::{Hash, Hasher},
     hint::cold_path,
+    mem,
     ops::{Add, BitXor, Deref, Div, Mul, Rem, Sub},
     rc::Rc,
 };
@@ -232,6 +233,21 @@ impl<'a> Value<'a> {
     }
 
     #[inline(always)]
+    pub(crate) fn set(&mut self, val: Self) {
+        mem::replace(self, val).discard();
+    }
+
+    /// Drops `self`, skipping the drop glue if there is nothing to free.
+    #[inline(always)]
+    pub(crate) fn discard(self) {
+        if self.0.needs_drop() {
+            drop(self);
+        } else {
+            mem::forget(self);
+        }
+    }
+
+    #[inline(always)]
     pub fn to_int(&self) -> i32 {
         self.0.to_int()
     }
@@ -398,6 +414,19 @@ impl<'a> Value<'a> {
 }
 
 impl<'a> AwkValue<'a> {
+    #[inline(always)]
+    const fn needs_drop(&self) -> bool {
+        !matches!(
+            self,
+            Self::Float(_)
+                | Self::Str(_)
+                | Self::Bool(_)
+                | Self::Int(_)
+                | Self::Untyped
+                | Self::Unassigned
+        )
+    }
+
     /// Called when loading a variable's value. Forces subsequent uses to be
     /// typed as an AWK scalar (anything that's not an array, basically).
     #[inline(always)]
@@ -607,7 +636,7 @@ impl AwkStr {
 
     fn new_rc(ptr: UniqRc<[u8]>) -> UniqRc<Self> {
         // SAFETY: it is repr(transparent). There's no safe way around it :/
-        unsafe { std::mem::transmute::<UniqRc<[u8]>, UniqRc<Self>>(ptr) }
+        unsafe { mem::transmute::<UniqRc<[u8]>, UniqRc<Self>>(ptr) }
     }
 }
 
