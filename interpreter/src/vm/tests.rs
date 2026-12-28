@@ -1453,7 +1453,8 @@ fn stale_read_completion_does_not_land_in_reused_stream_slot() {
         assert_eq!(s1.slot(), s2.slot());
         assert_ne!(s1, s2);
 
-        let Signal::Suspend(IoRequest::Read { id: id2, buf: mut buf2 }) = intrp.poll(t, bc).unwrap()
+        let Signal::Suspend(IoRequest::Read { id: id2, buf: mut buf2 }) =
+            intrp.poll(t, bc).unwrap()
         else {
             panic!("expected Read on s2");
         };

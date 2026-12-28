@@ -316,28 +316,29 @@ impl ReactiveDispatch {
         let stream = self.stdio_stream(out);
         let recycled = match result {
             WriteCompletion::One { res, task } => {
-                self.ready.push_back(Completion::Write { stream, task, res });
+                self.ready
+                    .push_back(Completion::Write { stream, task, res });
                 None
             }
             WriteCompletion::Many { mut items, errs } => {
                 self.ready.reserve(items.len());
                 if errs.is_empty() {
-                    self.ready.extend(
-                        items
-                            .drain(..)
-                            .map(|(buf, task)| Completion::Write { stream, task, res: Ok(buf) }),
-                    );
+                    self.ready
+                        .extend(items.drain(..).map(|(buf, task)| Completion::Write {
+                            stream,
+                            task,
+                            res: Ok(buf),
+                        }));
                 } else {
                     let mut errs = errs.into_iter().peekable();
-                    self.ready.extend(items.drain(..).enumerate().map(
-                        |(idx, (buf, task))| {
+                    self.ready
+                        .extend(items.drain(..).enumerate().map(|(idx, (buf, task))| {
                             let res = match errs.next_if(|&(err_idx, _)| err_idx == idx) {
                                 Some((_, err)) => Err(err),
                                 None => Ok(buf),
                             };
                             Completion::Write { stream, task, res }
-                        },
-                    ));
+                        }));
                     debug_assert!(errs.next().is_none());
                 }
                 Some(items)
