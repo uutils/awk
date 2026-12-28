@@ -22,7 +22,6 @@ pub mod types;
 use std::{mem::MaybeUninit, ops::Range, rc::Rc, vec::Vec as StdVec};
 
 use bumpalo::{Bump, collections::Vec};
-use hashbrown::HashMap;
 use minrx::RegexError;
 use parser::{
     AriadneSpan, Command, FileCache, Identifier, MetaId, MetadataStore, Redirection, Span,
@@ -44,6 +43,7 @@ use crate::{
     },
     vm::{
         io::{IoRequest, StreamId},
+        regex::RegexCache,
         types::{AwkRegex, Value},
     },
 };
@@ -88,8 +88,6 @@ pub enum ExecMode {
 pub struct Interpreter<'a> {
     global_reg_hwm: RegWidth,
     pub(crate) vm: VmState<'a>,
-    /// Cached regexp `Value` for multi-character `RS`; invalidated when `RS` changes.
-    rs_regex_cache: Option<Value<'a>>,
     tasks: Thunderdome<Task<'a>>,
 }
 
@@ -100,14 +98,14 @@ pub struct Interpreter<'a> {
 pub(crate) struct VmState<'a> {
     pub(crate) symbols: SymbolTable<'a>,
     pub(crate) record: Record,
-    dynamic_regex_cache: HashMap<StdVec<u8>, Rc<AwkRegex>>,
+    regexes: RegexCache,
+    /// Regex for the current `RS`, if it was needed; reset when `RS` is assigned.
+    rs_regex: Option<Rc<AwkRegex>>,
     consts: Consts<'a>,
     pub(crate) io: IoTable,
     pub(crate) mode: ExecMode,
     metadata: MetadataStore<AriadneSpan>,
 }
-
-const DYNAMIC_REGEX_CACHE_LIMIT: usize = 256;
 
 #[derive(Debug)]
 enum TaskState<'a> {
@@ -294,13 +292,13 @@ impl<'a> Interpreter<'a> {
             vm: VmState {
                 symbols: code.symbols,
                 record: Record::new(),
-                dynamic_regex_cache: HashMap::new(),
+                regexes: RegexCache::default(),
+                rs_regex: None,
                 consts: code.consts,
                 io: IoTable::new(),
                 mode,
                 metadata,
             },
-            rs_regex_cache: None,
             tasks: Thunderdome::new(),
         }
     }
@@ -514,9 +512,12 @@ impl<'a> Interpreter<'a> {
     /// Sets FS before any rule runs, as `-F` does.
     pub fn set_field_separator(&mut self, fs: &[u8]) {
         let val = Value::new_string(fs.into());
-        self.vm
-            .record
-            .enable_fs_splitting(&val, &self.vm.symbols.rs, self.vm.mode);
+        self.vm.record.enable_fs_splitting(
+            &val,
+            &self.vm.symbols.rs,
+            &mut self.vm.regexes,
+            self.vm.mode,
+        );
         *self.vm.symbols.get_btin_mut(BuiltInVar::Fs) = val;
     }
 
@@ -541,11 +542,7 @@ impl<'a> Interpreter<'a> {
                     let place = usize::try_from(place).map_err(|_| {
                         InterpreterError::NegativeField(ctx.get_span(metadata), place)
                     })?;
-                    let val = match ctx
-                        .vm
-                        .record
-                        .get_val(place, &mut ctx.vm.symbols, ctx.vm.mode)
-                    {
+                    let val = match ctx.vm.record.get_val(place, ctx.vm.mode) {
                         Ok(val) => val,
                         Err(e) => {
                             return Err(InterpreterError::Regex(ctx.get_span_opt(metadata), e));
@@ -977,29 +974,10 @@ impl<'a> Ctx<'_, 'a> {
         metadata: &[Option<MetaId>],
     ) -> Result<bool> {
         let pattern = self.get_val(rhs, tyr, metadata, Value::clone)?;
-        let pattern = self.regex_for(&pattern);
         let mode = self.vm.mode;
+        let pattern = self.vm.regexes.resolve(&pattern, mode);
         self.get_val(lhs, tyl, metadata, |lhs| lhs.matches_regex(&pattern, mode))?
             .map_err(|e| InterpreterError::Regex(self.get_span_opt(metadata), e))
-    }
-
-    fn regex_for(&mut self, pattern: &Value<'a>) -> Rc<AwkRegex> {
-        if let Some(regex) = pattern.as_regex() {
-            return regex.clone();
-        }
-        let bytes = pattern.to_bytes();
-        if let Some(regex) = self.vm.dynamic_regex_cache.get(bytes.as_ref()) {
-            return regex.clone();
-        }
-        if self.vm.dynamic_regex_cache.len() >= DYNAMIC_REGEX_CACHE_LIMIT {
-            self.vm.dynamic_regex_cache.clear();
-        }
-        let source = pattern.regex_source(self.vm.mode);
-        let regex = Rc::new(AwkRegex::new(source.as_ref().into()));
-        self.vm
-            .dynamic_regex_cache
-            .insert(bytes.into_owned(), regex.clone());
-        regex
     }
 
     /// Convenience wrapper to add errors from context metadata.
@@ -1228,7 +1206,7 @@ impl<'a> VmState<'a> {
     /// not a valid regex.
     fn sync_nf_read(&mut self) -> std::result::Result<Value<'a>, RegexError> {
         // Materialize fields if record is unsplit
-        self.record.nf(&mut self.symbols, self.mode)
+        self.record.nf(self.mode)
     }
 
     /// Writes and triggers side-effects of built-in variables on write.
@@ -1245,7 +1223,7 @@ impl<'a> VmState<'a> {
             BuiltInVar::Fs | BuiltInVar::Rs | BuiltInVar::Fpat | BuiltInVar::Fieldwidths
         ) {
             self.record
-                .nf(&mut self.symbols, self.mode)
+                .nf(self.mode)
                 .map_err(|e| InterpreterError::Regex(Some(span.clone()), e))?;
         }
         // Apply side effects before writing the value
@@ -1263,11 +1241,20 @@ impl<'a> VmState<'a> {
                 return Ok(()); // auto-updated
             }
             BuiltInVar::Fs => {
-                self.record
-                    .enable_fs_splitting(&val, &self.symbols.rs, self.mode);
+                self.record.enable_fs_splitting(
+                    &val,
+                    &self.symbols.rs,
+                    &mut self.regexes,
+                    self.mode,
+                );
             }
-            BuiltInVar::Rs => self.record.sync_rs_splitting(&val),
-            BuiltInVar::Fpat => self.record.enable_fpat_splitting(),
+            BuiltInVar::Rs => {
+                self.rs_regex = None;
+                self.record.sync_rs_splitting(&val);
+            }
+            BuiltInVar::Fpat => self
+                .record
+                .enable_fpat_splitting(self.regexes.resolve(&val, self.mode)),
             BuiltInVar::Fieldwidths => self
                 .record
                 .enable_fieldwidths_splitting(&val)

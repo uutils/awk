@@ -5,14 +5,14 @@
 
 //! TODO: `SYMTAB`, `FUNCTAB`, `PROCINFO` magic, auto-set variables.
 
-use std::{iter::once, mem::take};
+use std::{iter::once, mem::take, rc::Rc};
 
 use ahash::RandomState;
 use bumpalo::Bump;
 use indexmap_allocator_api::IndexMap;
 use itertools::Itertools;
 use memchr::{memchr_iter, memchr2_iter, memchr3_iter};
-use minrx::{Regex, RegexError};
+use minrx::RegexError;
 use parser::{Identifier, Span, SpanExt, StaticInterner};
 use smallvec::SmallVec;
 
@@ -20,8 +20,9 @@ use crate::{
     ExecMode, exactly_one_char,
     ir::{BuiltInVar, UserNonLocal},
     vm::{
-        Function, regex,
-        types::{ArrayMap, Value},
+        Function,
+        regex::RegexCache,
+        types::{ArrayMap, AwkRegex, Value},
     },
 };
 
@@ -106,7 +107,7 @@ pub struct SymbolTable<'a> {
 // TODO: variable `NF` should probably live here. Maybe this should just live
 // inside the symbol table and also hold `FS`, `FPAT`, and `FIELDWIDTHS` but the
 // borrow checker might complain.
-#[derive(derive_more::Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Record {
     raw: Vec<u8>,
     /// Empty if the record is unsplit; otherwise, starts with the span of `$0`.
@@ -114,22 +115,19 @@ pub struct Record {
     split_mode: SplitMode,
     /// Parsed `FIELDWIDTHS` designators; filled on assignment, used per record.
     fieldwidths: Vec<FieldWidth>,
-    // Compiled `FS` or `FPAT`; reset when either is assigned.
-    #[debug(skip)]
-    split_regex: Option<Regex>,
 }
 
 // TODO: add variants for overridden modes (GNU CSV ext) and/or to `ExecMode`.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Debug, Default)]
 enum SplitMode {
     #[default]
     FsWhitespace,
-    FsRegex,
+    FsRegex(Rc<AwkRegex>),
     FsSingleChar(char),
     FsCharOrNewline(char),
     FsFieldPerChar,
     FsPosixEmpty,
-    Fpat,
+    Fpat(Rc<AwkRegex>),
     Fieldwidths,
 }
 
@@ -342,34 +340,31 @@ impl Record {
         Self::default()
     }
 
-    pub fn nf<'a>(
-        &mut self,
-        symbols: &mut SymbolTable<'a>,
-        mode: ExecMode,
-    ) -> Result<Value<'a>, RegexError> {
-        let fields = self.split_fields_raw(symbols, mode)?;
+    pub fn nf<'a>(&mut self, mode: ExecMode) -> Result<Value<'a>, RegexError> {
+        let fields = self.split_fields_raw(mode)?;
         Ok(Value::new_int(fields.len() as i32 - 1))
     }
 
-    pub fn enable_fs_splitting(&mut self, fs: &Value, rs: &Value, mode: ExecMode) {
-        self.split_regex = None;
-        self.split_mode = SplitMode::from_fs(fs, rs, mode);
+    pub fn enable_fs_splitting(
+        &mut self,
+        fs: &Value,
+        rs: &Value,
+        regexes: &mut RegexCache,
+        mode: ExecMode,
+    ) {
+        self.split_mode = SplitMode::from_fs(fs, rs, regexes, mode);
     }
 
     /// Follows `RS` for the splitting mode: in paragraph mode (`RS = ""`) a
     /// newline also separates fields when `FS` is a single character.
     pub fn sync_rs_splitting(&mut self, rs: &Value) {
-        self.split_mode = match self.split_mode {
-            SplitMode::FsSingleChar(c) | SplitMode::FsCharOrNewline(c) => {
-                SplitMode::single_char(c, rs)
-            }
-            other => other,
-        };
+        if let SplitMode::FsSingleChar(c) | SplitMode::FsCharOrNewline(c) = self.split_mode {
+            self.split_mode = SplitMode::single_char(c, rs);
+        }
     }
 
-    pub fn enable_fpat_splitting(&mut self) {
-        self.split_regex = None;
-        self.split_mode = SplitMode::Fpat;
+    pub fn enable_fpat_splitting(&mut self, fpat: Rc<AwkRegex>) {
+        self.split_mode = SplitMode::Fpat(fpat);
     }
 
     /// Enables FIELDWIDTHS mode after validating/parsing `val` once.
@@ -383,28 +378,26 @@ impl Record {
 
     /// Splits the fields if unsplit and grants access to the inner buffer of
     /// spans of the record.
-    fn split_fields_raw(
-        &mut self,
-        symbols: &mut SymbolTable,
-        mode: ExecMode,
-    ) -> Result<&mut Vec<Span>, RegexError> {
+    fn split_fields_raw(&mut self, mode: ExecMode) -> Result<&mut Vec<Span>, RegexError> {
         Ok(if !self.fields.is_empty() {
             &mut self.fields
         } else if self.raw.is_empty() {
             // An empty record has no fields, whatever FS is
             self.init_fields().1
         } else {
-            match self.split_mode {
+            match &self.split_mode {
                 SplitMode::FsWhitespace => self.fs_whitespace_split(),
-                SplitMode::FsRegex => {
-                    return self.fs_regex_split(&symbols.fs, mode);
+                SplitMode::FsRegex(fs) => {
+                    let fs = fs.clone();
+                    return self.fs_regex_split(&fs, mode);
                 }
-                SplitMode::FsSingleChar(c) => self.fs_char_split(c),
-                SplitMode::FsCharOrNewline(c) => self.fs_char_or_newline_split_utf8(c),
+                &SplitMode::FsSingleChar(c) => self.fs_char_split(c),
+                &SplitMode::FsCharOrNewline(c) => self.fs_char_or_newline_split_utf8(c),
                 SplitMode::FsFieldPerChar => self.fs_all_split(),
                 SplitMode::FsPosixEmpty => self.fs_empty_posix_split(),
-                SplitMode::Fpat => {
-                    return self.fpat_regex_split(&symbols.fpat, mode);
+                SplitMode::Fpat(fpat) => {
+                    let fpat = fpat.clone();
+                    return self.fpat_regex_split(&fpat, mode);
                 }
                 SplitMode::Fieldwidths => self.fieldwidths_split(),
             }
@@ -464,19 +457,6 @@ impl Record {
         buf.clear();
         buf.push(Span::from(0..self.raw.len())); // $0
         (&mut self.raw, buf)
-    }
-
-    fn init_regex_split(
-        &mut self,
-        pattern: &Value,
-        mode: ExecMode,
-    ) -> Result<(&[u8], &mut Vec<Span>, &Regex), RegexError> {
-        self.init_fields();
-        let regex = match &mut self.split_regex {
-            Some(regex) => regex,
-            slot => slot.insert(regex::automaton(&pattern.regex_source(mode), mode, false)?),
-        };
-        Ok((&self.raw, &mut self.fields, regex))
     }
 
     /// For `FS = " "`, splitting is magic and splits by one or more neighboring
@@ -551,9 +531,13 @@ impl Record {
     ///   * `$0 = "abc def"` is split as `$1 = ""`, `$2 = "c def"`.
     ///   * `$0 = "12 34"` is split as `$1 = "12 34"`.
     ///   * `$0 = "xxab12"` is split as `$1 = "xx"`, `$2 = "12"`.
-    fn fs_regex_split(&mut self, fs: &Value, mode: ExecMode) -> Result<&mut Vec<Span>, RegexError> {
-        let (raw, buf, regex) = self.init_regex_split(fs, mode)?;
-        regex
+    fn fs_regex_split(
+        &mut self,
+        fs: &AwkRegex,
+        mode: ExecMode,
+    ) -> Result<&mut Vec<Span>, RegexError> {
+        let (raw, buf) = self.init_fields();
+        fs.automaton(mode)?
             .find_iter(raw)
             .map(|m| m.map(|m| Span::new(m.start as u32, m.end as u32)))
             .process_results(|matches| {
@@ -595,11 +579,11 @@ impl Record {
     /// intersections via [`SplitByExt::split_by`].
     fn fpat_regex_split(
         &mut self,
-        fpat: &Value,
+        fpat: &AwkRegex,
         mode: ExecMode,
     ) -> Result<&mut Vec<Span>, RegexError> {
-        let (raw, buf, regex) = self.init_regex_split(fpat, mode)?;
-        regex
+        let (raw, buf) = self.init_fields();
+        fpat.automaton(mode)?
             .find_iter(raw)
             .map(|m| m.map(|m| Span::new(m.start as u32, m.end as u32)))
             .process_results(|matches| buf.extend(matches))?;
@@ -607,24 +591,14 @@ impl Record {
     }
 
     /// Gets access to the byte span of the `n`th field. Splits if unsplit.
-    fn get_raw(
-        &mut self,
-        n: usize,
-        symbols: &mut SymbolTable,
-        mode: ExecMode,
-    ) -> Result<Option<&[u8]>, RegexError> {
-        let span = self.split_fields_raw(symbols, mode)?.get(n).copied();
+    fn get_raw(&mut self, n: usize, mode: ExecMode) -> Result<Option<&[u8]>, RegexError> {
+        let span = self.split_fields_raw(mode)?.get(n).copied();
         Ok(span.and_then(|span| self.raw.get(span.ix())))
     }
 
     /// Materializes the value of the `n`th field. Splits the fields if unsplit.
-    pub fn get_val<'a>(
-        &mut self,
-        n: usize,
-        symbols: &mut SymbolTable<'a>,
-        mode: ExecMode,
-    ) -> Result<Value<'a>, RegexError> {
-        self.get_raw(n, symbols, mode).map(|val| match val {
+    pub fn get_val<'a>(&mut self, n: usize, mode: ExecMode) -> Result<Value<'a>, RegexError> {
+        self.get_raw(n, mode).map(|val| match val {
             Some(val) => Value::new_string(val.into()),
             None => Value::new_unassigned(),
         })
@@ -664,7 +638,7 @@ impl Record {
         symbols: &mut SymbolTable,
         mode: ExecMode,
     ) -> Result<(), RegexError> {
-        let fields = take(self.split_fields_raw(symbols, mode)?);
+        let fields = take(self.split_fields_raw(mode)?);
         self.reconstruct(n, Some(val), false, symbols, fields);
 
         Ok(())
@@ -677,7 +651,7 @@ impl Record {
         symbols: &mut SymbolTable,
         mode: ExecMode,
     ) -> Result<(), RegexError> {
-        let fields = take(self.split_fields_raw(symbols, mode)?);
+        let fields = take(self.split_fields_raw(mode)?);
         self.reconstruct(n, None, true, symbols, fields);
 
         Ok(())
@@ -744,15 +718,16 @@ impl Record {
 }
 
 impl SplitMode {
-    fn from_fs(fs: &Value, rs: &Value, mode: ExecMode) -> Self {
-        match &*fs.to_bytes() {
+    fn from_fs(fs: &Value, rs: &Value, regexes: &mut RegexCache, mode: ExecMode) -> Self {
+        let bytes = fs.to_bytes();
+        match &*bytes {
             b" " => Self::FsWhitespace,
             // `@/./` is any character, not a literal dot.
-            _ if fs.is_regex() => Self::FsRegex,
-            fs if let Some(c) = exactly_one_char(fs) => Self::single_char(c, rs),
+            _ if fs.is_regex() => Self::FsRegex(regexes.resolve(fs, mode)),
+            bytes if let Some(c) = exactly_one_char(bytes) => Self::single_char(c, rs),
             b"" if let ExecMode::Posix = mode => Self::FsPosixEmpty,
             b"" => Self::FsFieldPerChar,
-            _ => Self::FsRegex,
+            _ => Self::FsRegex(regexes.resolve(fs, mode)),
         }
     }
 

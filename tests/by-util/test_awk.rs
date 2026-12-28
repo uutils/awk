@@ -2693,6 +2693,21 @@ fn regex_separator_changes_between_records() {
 }
 
 #[test]
+fn regex_record_separator_changes_between_records() {
+    let programs = [
+        r#"BEGIN { RS = "[0-9]+" } { print $0 "|" RT; RS = (NR % 2) ? "[;]+" : "[0-9]+" }"#,
+        r#"BEGIN { RS = @/[0-9]+/ } { print $0 "|" RT; if (NR % 2) RS = @/[;]+/; else RS = @/[0-9]+/ }"#,
+    ];
+    for program in programs {
+        ucmd()
+            .arg(program)
+            .pipe_in("a1b22c333d;;e;f1g;;h")
+            .succeeds()
+            .stdout_is("a|1\nb22c333d|;;\ne;f|1\ng|;;\nh|\n");
+    }
+}
+
+#[test]
 fn regex_field_separator_skips_null_matches() {
     // A match of the empty string never separates fields, but the search
     // goes on after it.

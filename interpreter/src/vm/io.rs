@@ -604,12 +604,6 @@ impl Interpreter<'_> {
         }
 
         let mode = Splitter::new(&self.vm.symbols.rs, self.vm.mode);
-        if mode == Splitter::Regex {
-            ensure_rs_regex(
-                &mut self.rs_regex_cache,
-                &self.vm.symbols.rs.regex_source(self.vm.mode),
-            );
-        }
 
         if mode == Splitter::Paragraph && input.scan_start(mode) == 0 && skip_newlines(input) {
             self.vm.symbols.rt = Value::new_str(b"");
@@ -639,9 +633,9 @@ impl Interpreter<'_> {
                 split.filter(|&(_, end)| eof || end < data.len())
             }
             Splitter::Regex => {
-                let Some(re) = self.rs_regex_cache.as_ref() else {
-                    unreachable!("populated above");
-                };
+                let re = self.vm.rs_regex.get_or_insert_with(|| {
+                    self.vm.regexes.resolve(&self.vm.symbols.rs, self.vm.mode)
+                });
                 // A match touching the end may still grow.
                 match re.find_nonempty_match(data, self.vm.mode) {
                     Ok(m) => m
@@ -682,17 +676,6 @@ impl Interpreter<'_> {
         self.vm.symbols.nr.increment();
         self.vm.symbols.fnr.increment();
         Ok(None)
-    }
-}
-
-/// Caches a regex `Value` for `RS` while the pattern is unchanged.
-///
-/// gawk keeps `typeof(RS)` as `"string"` after regexp splitting, so we do
-/// not type-taint `symbols.rs`; the automaton lives in this cache instead.
-fn ensure_rs_regex(cache: &mut Option<Value<'_>>, rs: &[u8]) {
-    let needs_compile = cache.as_ref().is_none_or(|v| v.as_str() != Some(rs));
-    if needs_compile {
-        *cache = Some(Value::new_regex(rs.into()));
     }
 }
 
