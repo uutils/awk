@@ -4,13 +4,12 @@
 // files that was distributed with this source code.
 
 use std::{
-    fmt::{Debug, Display},
+    fmt::Display,
     io::{self, Write},
     panic::{UnwindSafe, catch_unwind, set_hook, take_hook},
-    process::exit,
 };
 
-type ExitCode = i32;
+pub type ExitCode = i32;
 
 /// Exit status of a fatal error raised while running the program, and of a
 /// panic, as in gawk. Errors before the program runs exit with
@@ -24,15 +23,16 @@ fn install_abort_hook() {
 
     set_hook(Box::new(move |info| {
         run_hook(info);
-        exit(AWK_FATAL_CODE);
+        // we must exit here to force our exit code
+        std::process::exit(AWK_FATAL_CODE);
     }));
 }
 
-/// Ensures exit code 2 on panics, which is GNU's behavior. Also installs
-/// color-eyre's panic hook.
-/// <https://www.gnu.org/software/gawk/manual/html_node/Exit-Status.html>
+/// Ensures exit code 2 on panics, which is GNU's behavior.
 #[inline(always)] // Hide from stack trace on panics.
-pub fn ensure_consistent_panic<T>(f: impl UnwindSafe + FnOnce() -> T) -> T {
+pub fn ensure_consistent_panic<E>(
+    f: impl UnwindSafe + FnOnce() -> Result<ExitCode, E>,
+) -> Result<ExitCode, E> {
     if cfg!(panic = "abort") {
         // Prevents core dumps on panic. We _might_ want to carve an exception.
         install_abort_hook();
@@ -42,26 +42,12 @@ pub fn ensure_consistent_panic<T>(f: impl UnwindSafe + FnOnce() -> T) -> T {
         // does and exit with our custom exit code. The panic msg is printed.
         match catch_unwind(f) {
             Ok(x) => x,
-            Err(_) => exit(AWK_FATAL_CODE),
+            Err(_) => Ok(AWK_FATAL_CODE),
         }
     }
 }
 
-/// Exits with a custom exit code or uses POSIX default.
-#[allow(dead_code)]
-pub fn exit_with(res: Result<Option<impl Into<ExitCode>>, impl Display + Debug>) -> ! {
-    let code = match res {
-        Ok(Some(x)) => x.into(),
-        Ok(None) => EXIT_SUCCESS,
-        Err(e) => exit_err(Some(e), EXIT_FAILURE),
-    };
-
-    exit(code)
-}
-
-pub fn exit_err(err: Option<impl Display + Debug>, code: i32) -> ! {
-    if let Some(err) = err {
-        let _ = writeln!(io::stderr(), "{err}");
-    }
-    exit(code)
+pub fn fail(err: impl Display, code: ExitCode) -> ExitCode {
+    let _ = writeln!(io::stderr(), "{err}");
+    code
 }

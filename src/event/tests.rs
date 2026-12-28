@@ -3,7 +3,14 @@
 // For the full copyright and license information, please view the LICENSE
 // files that was distributed with this source code.
 
-use std::{cell::RefCell, collections::VecDeque, fs::File, io, mem::take, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    fs::File,
+    io::{self, Result},
+    mem::take,
+    rc::Rc,
+};
 
 use bumpalo::Bump;
 use interpreter::{CodeGen, ExecMode, Interpreter};
@@ -498,7 +505,9 @@ fn eof_join_cycle_returns_deadlock() {
         ";
     with_async_rt(src, true, MockDispatch::default(), |rt, _| {
         rt.begin_event_loop().unwrap();
-        let err = rt.run_end(EndCause::Eof).unwrap_err();
+        let Err(RtStop::Error(err)) = rt.run_end(EndCause::Eof) else {
+            panic!("expected a fatal error");
+        };
         assert!(err.to_string().contains("fatal: all tasks are blocked"));
     });
 }

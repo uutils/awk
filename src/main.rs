@@ -16,8 +16,7 @@ use std::{
     fs,
     io::{BufWriter, Write, stdout},
     iter::once,
-    mem::take,
-    path::Path,
+    mem::{self, take},
 };
 
 use bumpalo::Bump;
@@ -27,17 +26,19 @@ use parser::{Diagnostic, FileCache, IncludeError, Parser, StaticInterner};
 use crate::{
     cli::{Args, KeyValue},
     event::{AwkRt, SyncDriver},
-    utils::{AWK_FATAL_CODE, EXIT_FAILURE, EXIT_SUCCESS, ensure_consistent_panic, exit_err},
+    utils::{AWK_FATAL_CODE, EXIT_FAILURE, EXIT_SUCCESS, ExitCode, ensure_consistent_panic, fail},
 };
 
 fn main() {
-    if let Err(e) = ensure_consistent_panic(uu_main) {
-        exit_err(Some(e), EXIT_FAILURE)
-    }
+    let code = match ensure_consistent_panic(|| uu_main(args_os())) {
+        Ok(code) => code,
+        Err(err) => fail(err, EXIT_FAILURE),
+    };
+    std::process::exit(code);
 }
 
-fn uu_main() -> Result<(), Box<dyn Error>> {
-    let args = match Args::try_parse_args(args_os()) {
+fn uu_main(os_args: impl IntoIterator<Item = OsString>) -> Result<ExitCode, Box<dyn Error>> {
+    let args = match Args::try_parse_args(os_args) {
         Ok(args) => args,
         Err(msg) => {
             msg.print()?;
@@ -47,7 +48,7 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
             } else {
                 EXIT_SUCCESS
             };
-            exit_err(Option::<&str>::None, code)
+            return Ok(code);
         }
     };
 
@@ -62,7 +63,7 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
             match parser.include_many(&args.program.0) {
                 Ok(ast) => Ok(ast),
                 Err(IncludeError::Invalid(diagnostics)) => Err(diagnostics),
-                Err(err) => exit_err(Some(format!("awk: fatal: {err}")), AWK_FATAL_CODE),
+                Err(err) => return Ok(fail(format_args!("awk: fatal: {err}"), AWK_FATAL_CODE)),
             }
         };
         let ast = match ast {
@@ -71,7 +72,7 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
                 diagnostics.flush()?;
                 // The program did not parse: exit with 1, as errors before
                 // the program runs do.
-                exit_err(Option::<&str>::None, EXIT_FAILURE)
+                return Ok(EXIT_FAILURE);
             }
         };
         ast.diagnostics.flush()?;
@@ -79,14 +80,14 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
         // gawk only prints the program with --pretty-print; it does not run it.
         if let Some(file) = args.pretty_print {
             fs::write(file, format!("{ast}"))?;
-            return Ok(());
+            return Ok(EXIT_SUCCESS);
         }
 
         let mut cg = CodeGen::new(&rt_arena);
         if let Err((span, err)) = cg.lower_ast(ast) {
             err.add_diagnostic_cached(&mut ast.diagnostics, span);
             ast.diagnostics.flush()?;
-            exit_err(Option::<&str>::None, EXIT_FAILURE)
+            return Ok(EXIT_FAILURE);
         }
         (cg, take(&mut ast.loc_metadata), take(&mut ast.diagnostics))
     };
@@ -150,12 +151,11 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
                 AssignError::Function(_) => ("error", EXIT_FAILURE),
                 AssignError::Array(_) | AssignError::Invalid(_) => ("fatal", AWK_FATAL_CODE),
             };
-            exit_err(Some(format!("awk: {kind}: {err}")), code);
+            return Ok(fail(format_args!("awk: {kind}: {err}"), code));
         }
     }
-    let name = program_name();
     intrp.set_argv(
-        once(name.as_os_str())
+        once(args.program_name.as_os_str())
             .chain(args.operands.iter().map(OsString::as_os_str))
             .map(OsStr::as_encoded_bytes),
     );
@@ -177,28 +177,12 @@ fn uu_main() -> Result<(), Box<dyn Error>> {
             }
         }
     } else {
-        AwkRt::new(
-            &mut intrp,
-            bc,
-            &args.read_queue,
-            SyncDriver::default(),
-            diagnostics,
-        )
-        .main_event_loop()
+        let driver = SyncDriver::default();
+        AwkRt::new(&mut intrp, bc, &args.read_queue, driver, diagnostics).main_event_loop()
     };
 
-    if let Err(err) = res {
-        exit_err(Some(err), AWK_FATAL_CODE);
-    }
+    // Do not pay teardown costs here. Refactor away in the lib crate.
+    mem::forget(intrp);
 
-    Ok(())
-}
-
-/// `ARGV[0]`: the name awk was run as, without its directory, like gawk.
-fn program_name() -> OsString {
-    args_os()
-        .next()
-        .as_deref()
-        .and_then(|arg| Path::new(arg).file_name())
-        .map_or_else(|| "awk".into(), OsStr::to_os_string)
+    Ok(res.unwrap_or_else(|err| fail(err, AWK_FATAL_CODE)))
 }

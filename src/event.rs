@@ -13,10 +13,9 @@ use std::{
     collections::VecDeque,
     convert::Infallible,
     fs::File,
-    io::{self, IsTerminal, Read, Result, Write, stderr},
+    io::{self, IsTerminal, Read, Write, stderr},
     ops::{ControlFlow, DerefMut},
     path::Path,
-    process::exit,
 };
 
 use interpreter::{
@@ -29,8 +28,16 @@ pub use reactor::ReactiveDispatch;
 
 use crate::{
     cli::{ArgQueueItem, KeyValue},
-    utils::{AWK_FATAL_CODE, exit_err},
+    utils::{AWK_FATAL_CODE, ExitCode, fail},
 };
+
+type Result<T, E = RtStop> = std::result::Result<T, E>;
+
+#[derive(Debug)]
+pub enum RtStop {
+    Exit(ExitCode),
+    Error(io::Error),
+}
 
 /// A central point for all logic of an AWK runtime, besides the
 /// language execution itself. This contains the VM driver, the
@@ -49,8 +56,8 @@ pub struct AwkRt<'a, 'b, D> {
 /// An I/O completion event. Reads are stream-scoped, while writes are scoped
 /// to the `task` that requested them or the driver.
 pub(super) enum Completion {
-    Read { stream: StreamId, res: Result<Vec<u8>> },
-    Write { stream: StreamId, task: Option<TaskId>, res: Result<Vec<u8>> },
+    Read { stream: StreamId, res: io::Result<Vec<u8>> },
+    Write { stream: StreamId, task: Option<TaskId>, res: io::Result<Vec<u8>> },
 }
 
 /// A common I/O interface for io_uring-esque interfaces, but it is also
@@ -67,10 +74,10 @@ pub(super) trait IoDispatch {
     fn submit(&mut self, req: IoRequest, task: Option<TaskId>);
 
     /// Blocks on available I/O completion.
-    fn complete(&mut self) -> Result<Option<Completion>>;
+    fn complete(&mut self) -> io::Result<Option<Completion>>;
 
     /// Fetches an available I/O completion, if any.
-    fn try_complete(&mut self) -> Result<Option<Completion>>;
+    fn try_complete(&mut self) -> io::Result<Option<Completion>>;
 }
 
 /// This trait abstracts the driving of the VM, so we can especialize certain
@@ -95,7 +102,7 @@ pub trait TaskDriver {
     fn abort_tasks(&mut self);
 
     /// Flushes all the buffered I/O operations.
-    fn flush_streams(&mut self) -> Result<()>;
+    fn flush_streams(&mut self) -> io::Result<()>;
 }
 
 /// A driver that encodes the basic logic needed to run regular, non-concurrent
@@ -118,7 +125,7 @@ pub struct AsyncDriver<E: IoDispatch> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EndCause {
     Eof,
-    Exit(Option<i32>),
+    Exit(Option<ExitCode>),
 }
 
 /// The common code for all VM drivers. This encodes the runtime logic; that is,
@@ -158,27 +165,22 @@ where
         }
     }
 
-    pub fn main_event_loop(&mut self) -> Result<()> {
-        // Only fatal errors are `?` up the call stack. These include I/O errors
-        // the VM does not handle, as well as runtime errors like div by zero.
-        let res = self.run_phases();
-        // A fatal error must not lose the output that came before it.
-        let _ = self.flush_streams();
-        res
+    pub fn main_event_loop(&mut self) -> io::Result<ExitCode> {
+        let Err(stop) = self.run_phases();
+        let flushed = self.flush_streams(); // flush before finishing
+
+        match stop {
+            RtStop::Exit(code) => flushed.map(|()| code),
+            RtStop::Error(err) => Err(err),
+        }
     }
 
-    fn run_phases(&mut self) -> Result<()> {
+    /// Runs the awk program's rules to completion. Returns [`RtStop::Exit`] or
+    /// [`RtStop::Error`] in the [`Err`] branch.
+    fn run_phases(&mut self) -> Result<Infallible> {
         self.begin_event_loop()?;
         self.rule_event_loop()?;
-        self.end_event_loop(EndCause::Eof)?;
-    }
-
-    /// Flushes the output and exits.
-    fn finish(&mut self, code: i32) -> ! {
-        match self.flush_streams() {
-            Ok(()) => exit(code),
-            Err(err) => exit_err(Some(err), AWK_FATAL_CODE),
-        }
+        self.end_event_loop(EndCause::Eof)
     }
 
     /// Runs `code` to completion, dispatching I/O signals from the VM.
@@ -196,10 +198,11 @@ where
         if err.emit_diagnostic(&mut self.diagnostics) {
             self.diagnostics.flush()?;
             if self.diagnostics.is_unrecoverable() {
-                exit_err(Option::<io::Error>::None, AWK_FATAL_CODE);
+                return Err(RtStop::Exit(AWK_FATAL_CODE));
             }
         } else {
-            exit_err(Some(format!("awk: fatal: {err}")), AWK_FATAL_CODE);
+            let err = format!("awk: fatal: {err}");
+            return Err(RtStop::Exit(fail(err, AWK_FATAL_CODE)));
         }
         Ok(CtrlSig::End)
     }
@@ -227,7 +230,7 @@ where
         match self.drive(code)? {
             // Like gawk, BEGINFILE may skip a file that didn't open; if it doesn't, that's fatal.
             CtrlSig::NextFile => Ok(true),
-            CtrlSig::End => open_res.map(|_| false),
+            CtrlSig::End => Ok(open_res.map(|_| false)?),
             CtrlSig::Exit(code) => self.end_event_loop(EndCause::Exit(code)).map(|_| false),
             sig @ CtrlSig::Next => Err(misplaced_ctrl_sig(&sig, "BEGINFILE").into()),
         }
@@ -243,7 +246,7 @@ where
         }
     }
 
-    fn run_end(&mut self, cause: EndCause) -> Result<i32> {
+    fn run_end(&mut self, cause: EndCause) -> Result<ExitCode> {
         let mut code = match cause {
             EndCause::Eof => match self.join_tasks()? {
                 CtrlSig::End => None,
@@ -293,11 +296,12 @@ where
         Ok(code.unwrap_or(0))
     }
 
-    /// Runs the END rules and exits. Normal EOF drains prior tasks first; explicit `exit`
-    /// aborts them and preserves its status unless overridden in END.
+    /// Runs the END rules and returns the exit code for the whole program.
+    /// Normal EOF drains prior tasks first; explicit `exit` aborts them and
+    /// preserves its status unless overridden in END.
     pub fn end_event_loop(&mut self, cause: EndCause) -> Result<Infallible> {
         let code = self.run_end(cause)?;
-        self.finish(code)
+        Err(RtStop::Exit(code))
     }
 
     /// Executes the user's regular rules. Will consume the arguments queue and dispatch as needed.
@@ -358,7 +362,7 @@ where
 }
 
 impl AwkRt<'_, '_, SyncDriver> {
-    fn perform_blocking_read(&mut self, id: StreamId, buf: Vec<u8>) -> Result<Vec<u8>> {
+    fn perform_blocking_read(&mut self, id: StreamId, buf: Vec<u8>) -> io::Result<Vec<u8>> {
         if Some(id) == self.intrp.stdin_stream() {
             return read_chunk(&mut stdin(), buf, Self::READ_SIZE);
         }
@@ -369,7 +373,7 @@ impl AwkRt<'_, '_, SyncDriver> {
         read_chunk(file, buf, Self::READ_SIZE)
     }
 
-    fn perform_blocking_write(&mut self, id: StreamId, buf: Vec<u8>) -> Result<Vec<u8>> {
+    fn perform_blocking_write(&mut self, id: StreamId, buf: Vec<u8>) -> io::Result<Vec<u8>> {
         if id == self.intrp.stdout_stream() {
             stdout().write_all(&buf).map(|()| buf)
         } else if id == self.intrp.stderr_stream() {
@@ -427,7 +431,7 @@ impl TaskDriver for AwkRt<'_, '_, SyncDriver> {
     #[inline]
     fn abort_tasks(&mut self) {}
 
-    fn flush_streams(&mut self) -> Result<()> {
+    fn flush_streams(&mut self) -> io::Result<()> {
         while let Some(req) = self.intrp.flush_one() {
             let IoRequest::Write { id, buf } = req else {
                 unreachable!()
@@ -490,7 +494,7 @@ impl<E: IoDispatch> TaskDriver for AwkRt<'_, '_, AsyncDriver<E>> {
         self.intrp.abort_live_tasks();
     }
 
-    fn flush_streams(&mut self) -> Result<()> {
+    fn flush_streams(&mut self) -> io::Result<()> {
         // Wait only for in-flight writes so an abandoned read on a blocked pipe
         // never stalls flushing on `exit` or fatal error reporting.
         let inflight_res = self.drain_writes();
@@ -565,7 +569,7 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
     /// Processes an I/O [`Completion`]; this is handed to the VM so it can
     /// store the relevant data for the task until we re-schedule it.
     /// Re-queues woken tasks and returns errors from driver writes.
-    fn accept(&mut self, completion: Completion) -> Result<()> {
+    fn accept(&mut self, completion: Completion) -> io::Result<()> {
         match completion {
             Completion::Write { stream, task, res } => {
                 self.driver.inflight_writes -= 1;
@@ -584,7 +588,7 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
     }
 
     /// Drains all currently ready completions without blocking.
-    fn poll_completions(&mut self) -> Result<()> {
+    fn poll_completions(&mut self) -> io::Result<()> {
         while let Some(done) = self.driver.dispatch.try_complete()? {
             self.accept(done)?;
         }
@@ -592,7 +596,7 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
     }
 
     /// Consumes every in-flight write completion, returning the first error if any.
-    fn drain_writes(&mut self) -> Result<()> {
+    fn drain_writes(&mut self) -> io::Result<()> {
         let mut first_err = Ok(());
         while self.driver.inflight_writes > 0 {
             match self.driver.dispatch.complete() {
@@ -606,7 +610,7 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
 
     /// Pops the next task while `root` is still active (blocking on I/O if needed), or consumes
     /// one non-blocking post-`root` turn once `root` has finished.
-    fn next_for_turn(&mut self, post_root_turns: &mut Option<usize>) -> Result<Option<TaskId>> {
+    fn next_for_turn(&mut self, post_root_turns: &mut Option<usize>) -> io::Result<Option<TaskId>> {
         let Some(turns) = post_root_turns else {
             return self.next_task().map(Some);
         };
@@ -620,7 +624,7 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
     /// Takes the next runnable task while draining background tasks, blocking on
     /// I/O if needed. Returns `None` once no unfinished tasks remain. This is
     /// similar to the `poll_next`/`poll_progress` design.
-    fn next_live_task(&mut self) -> Result<Option<TaskId>> {
+    fn next_live_task(&mut self) -> io::Result<Option<TaskId>> {
         if self.driver.ready.is_empty() && !self.intrp.has_live_tasks() {
             return Ok(None);
         }
@@ -628,7 +632,7 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
     }
 
     /// Takes the next runnable task, blocking on I/O if there is none.
-    fn next_task(&mut self) -> Result<TaskId> {
+    fn next_task(&mut self) -> io::Result<TaskId> {
         loop {
             if let Some(task) = self.driver.ready.pop_front() {
                 return Ok(task);
@@ -682,7 +686,7 @@ pub(super) fn read_chunk(
     reader: &mut impl Read,
     mut buf: Vec<u8>,
     limit: usize,
-) -> Result<Vec<u8>> {
+) -> io::Result<Vec<u8>> {
     let start = buf.len();
     let target = buf.capacity().min(start + limit);
     debug_assert!(target > start);
@@ -712,7 +716,7 @@ pub(super) fn stdin() -> impl Read {
             struct RawStdin(ManuallyDrop<File>);
 
             impl Read for RawStdin {
-                fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
                     self.0.read(buf)
                 }
             }
@@ -745,18 +749,18 @@ fn stdout() -> impl DerefMut<Target: Write + Sized> {
             struct RawStdout(io::StdoutLock<'static>);
 
             impl Write for RawStdout {
-                fn write(&mut self, buf: &[u8]) -> Result<usize> {
+                fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
                     let n = self.0.write(buf)?;
                     self.0.flush()?;
                     Ok(n)
                 }
 
-                fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+                fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
                     self.0.write_all(buf)?;
                     self.0.flush()
                 }
 
-                fn flush(&mut self) -> Result<()> {
+                fn flush(&mut self) -> io::Result<()> {
                     self.0.flush()
                 }
             }
@@ -794,6 +798,18 @@ enum EventError {
 impl From<EventError> for io::Error {
     fn from(err: EventError) -> Self {
         Self::other(err)
+    }
+}
+
+impl From<EventError> for RtStop {
+    fn from(err: EventError) -> Self {
+        Self::Error(err.into())
+    }
+}
+
+impl From<io::Error> for RtStop {
+    fn from(err: io::Error) -> Self {
+        Self::Error(err)
     }
 }
 

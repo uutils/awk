@@ -16,7 +16,7 @@
 use std::{
     collections::VecDeque,
     fs::File,
-    io::{self, Write, stderr},
+    io::{self, Result, Write, stderr},
     mem::{self, DropGuard},
     num::NonZeroUsize,
     sync::{
@@ -33,7 +33,7 @@ use interpreter::{
 use parking_lot::Mutex;
 use polling::{Events, Poller};
 
-use crate::event::{Completion, IoDispatch, Result, read_chunk, stdin, stdout};
+use crate::event::{Completion, IoDispatch, read_chunk, stdin, stdout};
 
 type QueuedWrite = (Vec<u8>, Option<TaskId>);
 

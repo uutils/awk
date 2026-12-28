@@ -9,7 +9,7 @@ use std::{
     convert::Infallible,
     ffi::{OsStr, OsString},
     mem::replace,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use clap::{
@@ -26,6 +26,9 @@ use parser::{Identifier, ProgramSource, Variable};
 #[clap(version, name = "uutils AWK")]
 #[clap(about = ::std::concat!("uutils awk ", ::std::env!("CARGO_PKG_VERSION")))]
 pub struct Args {
+    /// `ARGV[0]`: the name we were run as (without its path).
+    #[arg(skip)]
+    pub program_name: OsString,
     /// The program text unless -f or --source gives it, then the inputs and assignments,
     /// kept as typed for `ARGV`. Options end at the first of them, as in gawk.
     #[arg(required_unless_present_any = ["file", "source"], trailing_var_arg = true)]
@@ -114,13 +117,16 @@ impl Args {
         I: IntoIterator<Item = T>,
         T: Into<OsString> + Clone,
     {
+        let mut raw = itr.into_iter().map(Into::into).peekable();
+        let program_name = raw
+            .peek()
+            .and_then(|arg| Path::new(arg).file_name())
+            .map_or_else(|| "awk".into(), OsStr::to_os_string);
         let mut cmd = Self::command();
         cmd.build();
-        let matches = cmd.try_get_matches_from_mut(split_attached_equals(
-            &cmd,
-            itr.into_iter().map(Into::into),
-        ))?;
+        let matches = cmd.try_get_matches_from_mut(split_attached_equals(&cmd, raw))?;
         let mut args = Self::from_arg_matches(&matches)?;
+        args.program_name = program_name;
         if let Some(fs) = args.field_separator.take()
             && let Some(fs_index) = matches.index_of("field_separator")
         {
@@ -413,8 +419,6 @@ impl ValueParserFactory for KeyValue {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
 
     /// The raw `-F` value, which is the last `FS` assignment (`-F` is one).
@@ -503,6 +507,12 @@ mod tests {
             field_separator(&["awk", "-F", "", "{}"]).as_deref(),
             Some(OsStr::new("")),
         );
+    }
+
+    #[test]
+    fn program_name_is_the_first_argument_without_its_path() {
+        let args = Args::try_parse_args(["/usr/bin/gawk", "{}"]).unwrap();
+        assert_eq!(args.program_name, "gawk");
     }
 
     #[test]
