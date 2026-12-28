@@ -63,7 +63,7 @@ mod benches {
         );
     }
 
-    #[divan::bench(args = [1_200_000], sample_count = 10)]
+    #[divan::bench(args = [50_000])]
     fn regex_rs(bencher: Bencher, num_lines: usize) {
         let file = setup_test_file(&b"a123b456c789d012e345f678g901h234\n".repeat(num_lines));
         bench_awk(
