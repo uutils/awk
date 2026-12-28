@@ -298,7 +298,12 @@ where
 
     /// Executes the user's regular rules. Will consume the arguments queue and dispatch as needed.
     pub fn rule_event_loop(&mut self) -> Result<()> {
-        let range = self.bc.rules_code();
+        // Spawned tasks get their turns between records.
+        let range = if self.bc.needs_concurrency {
+            self.bc.rules_code()
+        } else {
+            self.bc.rules_loop_code()
+        };
         // Input is read unless the program has only BEGIN rules.
         if range.is_empty() {
             return Ok(());

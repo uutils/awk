@@ -44,6 +44,7 @@ pub struct Bytecode<'a> {
     pub(crate) end_file_label: Label,
     pub(crate) end_label: Label,
     pub(crate) rules_label: Label,
+    pub(crate) rules_end_label: Label,
     pub needs_concurrency: bool,
 }
 
@@ -107,6 +108,10 @@ impl<'a> CodeGen<'a> {
             for rule in &ast.rules {
                 self.lower_rule(rule);
             }
+            let to = self.bc.rules_label;
+            self.bc.rules_end_label = self.emit(Instruction::Jump { to });
+        } else {
+            self.bc.rules_end_label = self.bc.rules_label;
         }
 
         if let Some((meta, err)) = self.lowering_error.take() {
@@ -1295,6 +1300,7 @@ impl<'a> Bytecode<'a> {
             end_file_label: Label(0),
             end_label: Label(0),
             rules_label: Label(0),
+            rules_end_label: Label(0),
             funs_label: Label(0),
             needs_concurrency: false,
         }
@@ -1324,7 +1330,13 @@ impl<'a> Bytecode<'a> {
         CodeRange(self.end_label.0..self.rules_label.0)
     }
 
-    pub fn rules_code(&self) -> CodeRange {
+    /// Runs the rules on a single record.
+    pub const fn rules_code(&self) -> CodeRange {
+        CodeRange(self.rules_label.0..self.rules_end_label.0)
+    }
+
+    /// Runs the rules on every record left in the current input.
+    pub fn rules_loop_code(&self) -> CodeRange {
         CodeRange(self.rules_label.0..self.len())
     }
 
