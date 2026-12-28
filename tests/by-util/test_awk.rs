@@ -1046,18 +1046,72 @@ fn write_to_dev_full_does_not_panic() {
         .stderr(Stdio::piped())
         .output()
         .expect("failed to spawn awk");
-    // A panic also exits with 2, so tell them apart by the message. The write
-    // error must be reported as a fatal error rather than silently dropped.
+    // The write error must be reported rather than silently dropped.
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         !stderr.contains("panicked"),
         "awk panicked on write to /dev/full: stderr={stderr}"
     );
-    assert_eq!(output.status.code(), Some(2), "stderr={stderr}");
+    assert_eq!(output.status.code(), Some(1), "stderr={stderr}");
     assert!(
-        stderr.contains("No space left on device"),
+        stderr.contains("warning: error writing standard output: No space left on device"),
         "write error was not reported: stderr={stderr}"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_final_flush_keeps_the_exit_status() {
+    for (program, code) in [
+        ("BEGIN { print 1 } END { }", 1),
+        ("BEGIN { print 1; exit 3 }", 3),
+        ("BEGIN { print 1; exit 3 } END { exit }", 3),
+        ("BEGIN { print 1; exit 3 } END { exit 0 }", 0),
+        ("BEGIN { print 1; exit 0 }", 0),
+        ("BEGIN { print 1; exit }", 0),
+        ("{ print 1 } END { exit }", 0),
+    ] {
+        let dev_full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        ucmd()
+            .arg(program)
+            .pipe_in("x\n")
+            .set_stdout(dev_full)
+            .ignore_stdin_write_error()
+            .run()
+            .code_is(code)
+            .stderr_contains("warning: error writing standard output: No space left on device");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn syntax_error_exits_one_when_stderr_is_full() {
+    let dev_full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    ucmd()
+        .arg("BEGIN {")
+        .set_stderr(dev_full)
+        .fails_with_code(1);
+}
+
+// Unlike a failed final flush, a write that fails while the program runs is fatal.
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_write_while_running_is_fatal() {
+    let dev_full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    ucmd()
+        .arg("BEGIN { for (i = 0; i < 200000; i++) print i; exit 0 }")
+        .set_stdout(dev_full)
+        .fails_with_code(2)
+        .stderr_contains("No space left on device");
 }
 
 // Buffered output must still come out before a fatal runtime error.
@@ -2004,7 +2058,10 @@ fn missing_input_file_is_fatal() {
     ucmd()
         .args(&["END { print \"after\" }", "absent-input.txt"])
         .fails_with_code(2)
-        .no_stdout();
+        .no_stdout()
+        .stderr_contains(
+            "fatal: cannot open file `absent-input.txt' for reading: No such file or directory",
+        );
 }
 
 #[test]

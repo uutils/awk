@@ -1704,6 +1704,7 @@ dependencies = [
  "parser",
  "polling",
  "thiserror",
+ "uucore",
  "uutests",
 ]
 

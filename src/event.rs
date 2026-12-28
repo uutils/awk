@@ -25,18 +25,24 @@ use interpreter::{
 use parser::DiagnosticStore;
 #[cfg(not(target_arch = "wasm32"))]
 pub use reactor::ReactiveDispatch;
+use uucore::{
+    error::{FromIo, UError, UIoError, UResult, USimpleError, strip_errno},
+    show_warning,
+};
 
 use crate::{
+    AWK_FATAL_CODE, EXIT_FAILURE, EXIT_SUCCESS, ExitCode,
     cli::{ArgQueueItem, KeyValue},
-    utils::{AWK_FATAL_CODE, ExitCode, fail},
+    fatal,
 };
 
 type Result<T, E = RtStop> = std::result::Result<T, E>;
 
 #[derive(Debug)]
 pub enum RtStop {
-    Exit(ExitCode),
-    Error(io::Error),
+    /// The status is `None` if no `exit` statement ran.
+    Exit(Option<ExitCode>),
+    Error(Box<dyn UError>),
 }
 
 /// A central point for all logic of an AWK runtime, besides the
@@ -165,12 +171,24 @@ where
         }
     }
 
-    pub fn main_event_loop(&mut self) -> io::Result<ExitCode> {
+    pub fn main_event_loop(&mut self) -> UResult<()> {
         let Err(stop) = self.run_phases();
         let flushed = self.flush_streams(); // flush before finishing
 
         match stop {
-            RtStop::Exit(code) => flushed.map(|()| code),
+            RtStop::Exit(code) => {
+                let default = if let Err(err) = flushed {
+                    show_warning!("error writing standard output: {}", strip_errno(&err));
+                    EXIT_FAILURE
+                } else {
+                    EXIT_SUCCESS
+                };
+                // BUG(gawk): `exit 0` hides the failed write from the status.
+                match code.unwrap_or(default) {
+                    EXIT_SUCCESS => Ok(()),
+                    code => Err(code.into()),
+                }
+            }
             RtStop::Error(err) => Err(err),
         }
     }
@@ -198,11 +216,10 @@ where
         if err.emit_diagnostic(&mut self.diagnostics) {
             self.diagnostics.flush()?;
             if self.diagnostics.is_unrecoverable() {
-                return Err(RtStop::Exit(AWK_FATAL_CODE));
+                return Err(RtStop::Exit(Some(AWK_FATAL_CODE)));
             }
         } else {
-            let err = format!("awk: fatal: {err}");
-            return Err(RtStop::Exit(fail(err, AWK_FATAL_CODE)));
+            return Err(RtStop::Error(fatal(err)));
         }
         Ok(CtrlSig::End)
     }
@@ -230,7 +247,13 @@ where
         match self.drive(code)? {
             // Like gawk, BEGINFILE may skip a file that didn't open; if it doesn't, that's fatal.
             CtrlSig::NextFile => Ok(true),
-            CtrlSig::End => Ok(open_res.map(|_| false)?),
+            CtrlSig::End => open_res
+                .map(|()| false)
+                .map_err_context(|| {
+                    let path = path.unwrap_or(Path::new("-")).display();
+                    format!("cannot open file `{path}' for reading")
+                })
+                .map_err(|err| RtStop::Error(fatal(err))),
             CtrlSig::Exit(code) => self.end_event_loop(EndCause::Exit(code)).map(|_| false),
             sig @ CtrlSig::Next => Err(misplaced_ctrl_sig(&sig, "BEGINFILE").into()),
         }
@@ -246,13 +269,15 @@ where
         }
     }
 
-    fn run_end(&mut self, cause: EndCause) -> Result<ExitCode> {
+    /// Gives the status of the last `exit` that had one, or 0 if none did.
+    /// `None` means that no `exit` ran.
+    fn run_end(&mut self, cause: EndCause) -> Result<Option<ExitCode>> {
         let mut code = match cause {
             EndCause::Eof => match self.join_tasks()? {
                 CtrlSig::End => None,
                 CtrlSig::Exit(exit_code) => {
                     self.abort_tasks();
-                    exit_code
+                    exit_code.or(Some(EXIT_SUCCESS))
                 }
                 sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
                     self.abort_tasks();
@@ -261,13 +286,13 @@ where
             },
             EndCause::Exit(exit_code) => {
                 self.abort_tasks();
-                exit_code
+                exit_code.or(Some(EXIT_SUCCESS))
             }
         };
 
         let end_exited = match self.drive(self.bc.end_code())? {
             CtrlSig::Exit(end_code) => {
-                code = end_code.or(code);
+                code = end_code.or(code).or(Some(EXIT_SUCCESS));
                 true
             }
             CtrlSig::End => false,
@@ -284,7 +309,7 @@ where
                 CtrlSig::End => {}
                 CtrlSig::Exit(end_code) => {
                     self.abort_tasks();
-                    code = end_code.or(code);
+                    code = end_code.or(code).or(Some(EXIT_SUCCESS));
                 }
                 sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
                     self.abort_tasks();
@@ -293,7 +318,7 @@ where
             }
         }
 
-        Ok(code.unwrap_or(0))
+        Ok(code)
     }
 
     /// Runs the END rules and returns the exit code for the whole program.
@@ -610,7 +635,7 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
 
     /// Pops the next task while `root` is still active (blocking on I/O if needed), or consumes
     /// one non-blocking post-`root` turn once `root` has finished.
-    fn next_for_turn(&mut self, post_root_turns: &mut Option<usize>) -> io::Result<Option<TaskId>> {
+    fn next_for_turn(&mut self, post_root_turns: &mut Option<usize>) -> Result<Option<TaskId>> {
         let Some(turns) = post_root_turns else {
             return self.next_task().map(Some);
         };
@@ -624,7 +649,7 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
     /// Takes the next runnable task while draining background tasks, blocking on
     /// I/O if needed. Returns `None` once no unfinished tasks remain. This is
     /// similar to the `poll_next`/`poll_progress` design.
-    fn next_live_task(&mut self) -> io::Result<Option<TaskId>> {
+    fn next_live_task(&mut self) -> Result<Option<TaskId>> {
         if self.driver.ready.is_empty() && !self.intrp.has_live_tasks() {
             return Ok(None);
         }
@@ -632,7 +657,7 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
     }
 
     /// Takes the next runnable task, blocking on I/O if there is none.
-    fn next_task(&mut self) -> io::Result<TaskId> {
+    fn next_task(&mut self) -> Result<TaskId> {
         loop {
             if let Some(task) = self.driver.ready.pop_front() {
                 return Ok(task);
@@ -795,21 +820,15 @@ enum EventError {
     Deadlock,
 }
 
-impl From<EventError> for io::Error {
-    fn from(err: EventError) -> Self {
-        Self::other(err)
-    }
-}
-
 impl From<EventError> for RtStop {
     fn from(err: EventError) -> Self {
-        Self::Error(err.into())
+        Self::Error(USimpleError::new(AWK_FATAL_CODE, err.to_string()))
     }
 }
 
 impl From<io::Error> for RtStop {
     fn from(err: io::Error) -> Self {
-        Self::Error(err)
+        Self::Error(fatal(UIoError::from(err)))
     }
 }
 

@@ -397,7 +397,7 @@ fn eof_drains_inflight_tasks_before_and_after_end() {
         assert_eq!(rt.driver.inflight_writes, 1);
 
         let code = rt.run_end(EndCause::Eof).unwrap();
-        assert_eq!(code, 0);
+        assert_eq!(code, None);
         rt.flush_streams().unwrap();
         assert_eq!(rt.driver.inflight_writes, 0);
         assert_eq!(
@@ -427,7 +427,7 @@ fn bare_exit_aborts_inflight_and_ready_tasks_before_end() {
         assert_eq!(rt.driver.ready.len(), 1);
 
         let code = rt.run_end(EndCause::Exit(None)).unwrap();
-        assert_eq!(code, 0);
+        assert_eq!(code, Some(0));
         rt.flush_streams().unwrap();
         assert_eq!(rt.driver.inflight_writes, 0);
         assert!(rt.driver.ready.is_empty());
@@ -449,7 +449,7 @@ fn pre_end_drain_task_exit_aborts_siblings_and_sets_status() {
     with_async_rt(src, true, MockDispatch::default(), |rt, dispatch| {
         rt.begin_event_loop().unwrap();
         let code = rt.run_end(EndCause::Eof).unwrap();
-        assert_eq!(code, 7);
+        assert_eq!(code, Some(7));
         rt.flush_streams().unwrap();
         assert_eq!(submitted_strings(dispatch), vec!["end\n"]);
     });
@@ -467,7 +467,7 @@ fn post_end_drain_task_exit_aborts_siblings_and_respects_status() {
         "#;
     with_async_rt(src_keep, true, MockDispatch::default(), |rt, dispatch| {
         let code = rt.run_end(EndCause::Exit(Some(4))).unwrap();
-        assert_eq!(code, 4);
+        assert_eq!(code, Some(4));
         rt.flush_streams().unwrap();
         assert_eq!(submitted_strings(dispatch), Vec::<String>::new());
     });
@@ -486,7 +486,7 @@ fn post_end_drain_task_exit_aborts_siblings_and_respects_status() {
         MockDispatch::default(),
         |rt, dispatch| {
             let code = rt.run_end(EndCause::Exit(Some(4))).unwrap();
-            assert_eq!(code, 9);
+            assert_eq!(code, Some(9));
             rt.flush_streams().unwrap();
             assert_eq!(submitted_strings(dispatch), Vec::<String>::new());
         },

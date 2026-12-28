@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "awk"
 path = "src/main.rs"
@@ -32,13 +35,14 @@ derive_more = { version = "2.1.1", features = ["full"] }
 ariadne = "0.6.0"
 atoi = "3.1.0"
 bigdecimal = "0.4.11"
-uucore = { version = "0.13.0", default-features = false, features = ["format"] }
+uucore = { version = "0.13.0", default-features = false, features = ["format", "signals"] }
 thunderdome = "0.6.1"
 
 [dependencies]
 lexer.workspace = true
 interpreter.workspace = true
 parser.workspace = true
+uucore.workspace = true
 either.workspace = true
 memchr.workspace = true
 thiserror.workspace = true
