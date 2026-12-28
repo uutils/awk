@@ -115,6 +115,8 @@ pub enum Instruction {
     UserCall { dest: Reg, start: Reg, end: Reg, name: UserNonLocal },
     IndirectCall { dest: Reg, start: Reg, end: Reg, name: Arg, ty: ArgTy },
     SpawnUserTask { dest: Reg, start: Reg, end: Reg, name: UserNonLocal },
+    // Same, but the handle is unused.
+    SpawnDetachedTask { start: Reg, end: Reg, name: UserNonLocal },
     JoinTask { dest: Reg, arg: Arg, ty: ArgTy },
     Yield { dest: Reg },
     Jump { to: Label },
@@ -514,6 +516,9 @@ impl Display for Instruction {
             | Self::SpawnUserTask { dest, start, end, name } => {
                 write!(f, "{op} {dest}, {name}, {start}..{end}")
             }
+            Self::SpawnDetachedTask { start, end, name } => {
+                write!(f, "{op} {name}, {start}..{end}")
+            }
             Self::Next
             | Self::NextFile
             | Self::ReturnUnassigned
@@ -591,6 +596,7 @@ impl Instruction {
             Self::IndirectCall { .. } => "icall",
             Self::OutputCall { .. } => "out",
             Self::SpawnUserTask { .. } => "uspwn",
+            Self::SpawnDetachedTask { .. } => "dspwn",
             Self::JoinTask { .. } => "join",
             Self::Yield { .. } => "yield",
             Self::Jump { .. } => "jmp",

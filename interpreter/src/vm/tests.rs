@@ -1500,3 +1500,23 @@ fn abort_live_tasks_clears_read_waiter() {
         assert_eq!(intrp.vm.record.raw(), b"ok");
     });
 }
+
+#[test]
+fn finished_task_is_kept_only_if_its_handle_is_used() {
+    for (src, kept) in [
+        ("function f() { return 1 } BEGIN { @concurrent f() }", 0),
+        ("function f() { return 1 } BEGIN { t = @concurrent f() }", 1),
+    ] {
+        with_vm(src, |intrp, bc| {
+            let main = intrp.spawn(bc.begin_code());
+            let Ok(Signal::Spawn(child)) = intrp.poll(main, bc) else {
+                panic!("expected child spawn");
+            };
+            assert!(intrp.has_live_tasks());
+            expect_terminal(intrp.poll(main, bc));
+            expect_terminal(intrp.poll(child, bc));
+            assert!(!intrp.has_live_tasks());
+            assert_eq!(intrp.tasks.len(), 1 + kept, "{src}");
+        });
+    }
+}

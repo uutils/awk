@@ -115,10 +115,18 @@ enum TaskState<'a> {
     Root,
     /// User-spawned `@concurrent` task currently executing with no joiner.
     Running,
+    /// User-spawned task whose handle was discarded, so it cannot be joined.
+    Detached,
     /// User-spawned task currently executing with a waiter parked in `join()`.
     Awaited(TaskId),
     /// Finished user-spawned task holding its return value until joined.
     Done(Value<'a>),
+}
+
+impl TaskState<'_> {
+    const fn is_live(&self) -> bool {
+        matches!(self, Self::Running | Self::Detached | Self::Awaited(_))
+    }
 }
 
 /// An independent flow of execution. These are created by the VM's
@@ -366,9 +374,7 @@ impl<'a> Interpreter<'a> {
 
     /// Whether there are live tasks, excluding the main one.
     pub fn has_live_tasks(&self) -> bool {
-        self.tasks
-            .iter()
-            .any(|(_, task)| matches!(task.state, TaskState::Running | TaskState::Awaited(_)))
+        self.tasks.iter().any(|(_, task)| task.state.is_live())
     }
 
     /// Whether there is a suspended live task waiting on I/O, including the
@@ -382,7 +388,7 @@ impl<'a> Interpreter<'a> {
     /// Kills all live tasks, and clears their reading stream's waiter.
     pub fn abort_live_tasks(&mut self) {
         self.tasks.retain(|idx, task| {
-            let live = matches!(task.state, TaskState::Running | TaskState::Awaited(_));
+            let live = task.state.is_live();
             if live && let Some(Pending::Read(stream)) = &task.pending {
                 self.vm.io.clear_read_waiter(*stream, TaskId(idx));
             }
@@ -396,6 +402,7 @@ impl<'a> Interpreter<'a> {
         code: CodeRange,
         args: Range<Reg>,
         hwm_regs: u8,
+        state: TaskState<'a>,
     ) -> Task<'a> {
         let args = caller.registers.get_range(args, caller.reg_offset);
         let n_regs = hwm_regs as usize + 1;
@@ -412,7 +419,7 @@ impl<'a> Interpreter<'a> {
             }),
             reg_offset: 0,
             pending: None,
-            state: TaskState::Running,
+            state,
         }
     }
 
@@ -464,6 +471,10 @@ impl<'a> Interpreter<'a> {
                 ctx.registers = Registers(StdVec::new());
                 ctx.pending = None;
                 ctx.state = TaskState::Done(val);
+                None
+            }
+            TaskState::Detached => {
+                self.tasks.remove(task.0);
                 None
             }
             TaskState::Awaited(waiter) => {
@@ -810,7 +821,13 @@ impl<'a> Interpreter<'a> {
                     let Function { hwm_regs, code, .. } =
                         ctx.get_user_fun(name, metadata, end.0 - start.0)?;
 
-                    let new_task = Self::build_fun_task(ctx.ctx, code, start..end, hwm_regs);
+                    let new_task = Self::build_fun_task(
+                        ctx.ctx,
+                        code,
+                        start..end,
+                        hwm_regs,
+                        TaskState::Running,
+                    );
                     ctx.ctx.program_counter += 1;
                     let task = TaskId(self.tasks.insert(new_task));
                     let t = &mut self.tasks[current.0];
@@ -820,6 +837,20 @@ impl<'a> Interpreter<'a> {
                         Value::new_num(f64::from_bits(task.0.to_bits())),
                     );
                     return Ok(Signal::Spawn(task));
+                }
+                Instruction::SpawnDetachedTask { start, end, name } => {
+                    let Function { hwm_regs, code, .. } =
+                        ctx.get_user_fun(name, metadata, end.0 - start.0)?;
+
+                    let new_task = Self::build_fun_task(
+                        ctx.ctx,
+                        code,
+                        start..end,
+                        hwm_regs,
+                        TaskState::Detached,
+                    );
+                    ctx.ctx.program_counter += 1;
+                    return Ok(Signal::Spawn(TaskId(self.tasks.insert(new_task))));
                 }
                 Instruction::JoinTask { dest, arg, ty } => {
                     let pc = ctx.ctx.program_counter;
@@ -842,7 +873,7 @@ impl<'a> Interpreter<'a> {
                                 Some(Pending::Join { target: target_id, dest });
                             return Ok(Signal::Wait);
                         }
-                        TaskState::Root | TaskState::Awaited(_) => {
+                        TaskState::Root | TaskState::Detached | TaskState::Awaited(_) => {
                             return Err(InterpreterError::InvalidTask(
                                 self.vm.span_at(pc, metadata),
                             ));

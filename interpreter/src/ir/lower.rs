@@ -397,7 +397,17 @@ impl<'a> CodeGen<'a> {
     fn lower_simple_statement(&mut self, stmnt: &SimpleStatement) {
         match stmnt {
             SimpleStatement::Expression(expr, metadata) => {
-                self.with_metadata(*metadata).lower_expr(expr);
+                let this = &mut *self.with_metadata(*metadata);
+                if let Expr::Node(node, metadata) = expr
+                    && let &ExprNode::SpawnUserFunction(name, ref args) = node.as_ref()
+                {
+                    this.with_metadata(*metadata)
+                        .lower_spawn(name, args, |start, end, name| {
+                            Instruction::SpawnDetachedTask { start, end, name }
+                        });
+                } else {
+                    this.lower_expr(expr);
+                }
             }
             SimpleStatement::Command { name, args, redirection, metadata } => {
                 let this = &mut *self.with_metadata(*metadata);
@@ -748,17 +758,9 @@ impl<'a> CodeGen<'a> {
                         this.regs.free_many(range);
                     }
                     &ExprNode::SpawnUserFunction(name, ref args) => {
-                        if this.is_local_name(name) {
-                            this.fail_namespace(LoweringError::NonFunctionCall(
-                                name.literal.to_string(),
-                            ));
-                        }
-                        this.bc.needs_concurrency = true;
-                        let name = this.symbols.get_user_fun(name);
-                        let range = this.gen_call_convention(RtType::Any, args);
-                        let (start, end) = range.as_range();
-                        this.emit(Instruction::SpawnUserTask { dest, start, end, name });
-                        this.regs.free_many(range);
+                        this.lower_spawn(name, args, |start, end, name| {
+                            Instruction::SpawnUserTask { dest, start, end, name }
+                        });
                     }
                     ExprNode::JoinTask(id) => {
                         let (mut this, id) = this.lower_expr(id);
@@ -1182,6 +1184,23 @@ impl<'a> CodeGen<'a> {
         });
 
         (range, ret)
+    }
+
+    fn lower_spawn(
+        &mut self,
+        name: Identifier,
+        args: &[Expr],
+        instr: impl FnOnce(Reg, Reg, UserNonLocal) -> Instruction,
+    ) {
+        if self.is_local_name(name) {
+            self.fail_namespace(LoweringError::NonFunctionCall(name.literal.to_string()));
+        }
+        self.bc.needs_concurrency = true;
+        let name = self.symbols.get_user_fun(name);
+        let range = self.gen_call_convention(RtType::Any, args);
+        let (start, end) = range.as_range();
+        self.emit(instr(start, end, name));
+        self.regs.free_many(range);
     }
 
     fn emit_getline(
