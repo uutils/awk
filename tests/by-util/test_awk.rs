@@ -1523,6 +1523,15 @@ fn rs_single_char_splits_and_sets_rt() {
 }
 
 #[test]
+fn rt_is_set_again_after_the_program_assigns_it() {
+    ucmd()
+        .arg(r#"BEGIN { RS = ";" } { print "[" RT "]"; RT = "x" }"#)
+        .pipe_in("a;b;c")
+        .succeeds()
+        .stdout_is("[;]\n[;]\n[]\n");
+}
+
+#[test]
 fn nr_counts_past_i32_max() {
     ucmd()
         .arg("BEGIN { NR = 2147483645 } { print NR, FNR }")

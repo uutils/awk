@@ -81,7 +81,13 @@ enum Splitter {
 }
 
 impl Splitter {
+    #[inline]
     fn new(rs: &Value, mode: ExecMode) -> Self {
+        if let Some(&[byte @ ..=0x7F]) = rs.as_str()
+            && !rs.is_regex()
+        {
+            return Self::Delim([byte, 0, 0, 0], 1);
+        }
         let bytes = rs.to_bytes();
         // Checked first: an empty `@//` also means paragraph mode.
         if bytes.is_empty() {
@@ -661,7 +667,7 @@ impl Interpreter<'_> {
             return Ok(Some(Signal::Suspend(IoRequest::Read { id, buf })));
         };
         self.vm.record.write_new().extend_from_slice(&data[..len]);
-        self.vm.symbols.rt = rt_value(&data[len..end]);
+        set_rt(&mut self.vm.symbols.rt, &data[len..end]);
         input.consume(end);
         self.vm.symbols.nr.increment();
         self.vm.symbols.fnr.increment();
@@ -698,12 +704,15 @@ fn skip_newlines(input: &mut InputBuf) -> bool {
 }
 
 #[inline]
-fn rt_value<'a>(rt: &[u8]) -> Value<'a> {
-    match rt {
+fn set_rt(var: &mut Value<'_>, rt: &[u8]) {
+    var.set(match rt {
         b"" => Value::new_str(b""),
         b"\n" => Value::new_str(b"\n"),
+        b"\n\n" => Value::new_str(b"\n\n"),
+        // Often the same as in the last record: don't allocate it again.
+        _ if var.is_string() && var.as_str() == Some(rt) => return,
         _ => Value::new_string(rt.into()),
-    }
+    });
 }
 
 /// Finds a blank-line boundary in `buf`, starting from `start`.

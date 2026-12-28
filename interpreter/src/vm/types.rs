@@ -296,6 +296,11 @@ impl<'a> Value<'a> {
         self.0.write_string(out);
     }
 
+    #[inline(always)]
+    pub(crate) const fn is_string(&self) -> bool {
+        matches!(self.0, AwkValue::String(_) | AwkValue::Str(_))
+    }
+
     /// True for a string value, which `%c` formats as its first character.
     #[inline(always)]
     pub const fn is_textual(&self) -> bool {
@@ -504,6 +509,7 @@ impl<'a> AwkValue<'a> {
         self.to_num().trunc() as i32
     }
 
+    #[inline]
     fn as_str(&self) -> Option<&[u8]> {
         match self {
             Self::String(s) => Some(s),
