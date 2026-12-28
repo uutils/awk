@@ -28,7 +28,7 @@ use std::{
 
 use interpreter::{
     TaskId,
-    io::{IoRequest, StreamId},
+    io::{IoRequest, LARGE_BLOCK_SIZE, StreamId},
 };
 use parking_lot::Mutex;
 use polling::{Events, Poller};
@@ -246,8 +246,8 @@ impl ReactiveDispatch {
         };
         self.spawn_blocking(move || {
             let res = match file {
-                Some(file) => read_chunk(&mut &*file, buf),
-                None => read_chunk(&mut stdin(), buf),
+                Some(file) => read_chunk(&mut &*file, buf, LARGE_BLOCK_SIZE),
+                None => read_chunk(&mut stdin(), buf, LARGE_BLOCK_SIZE),
             };
             BlockingCompletion::Read { stream: id, res }
         });

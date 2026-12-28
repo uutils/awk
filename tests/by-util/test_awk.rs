@@ -3056,6 +3056,23 @@ fn concurrent_eof_drains_tasks_before_end() {
 }
 
 #[test]
+fn concurrent_records_across_read_blocks_are_intact() {
+    let short = "alpha beta\n".repeat(20_000);
+    let input = format!("{short}{} end\n{short}", "x".repeat(200_000));
+    ucmd()
+        .arg(
+            r"
+            function f(len, nf) { bytes += len; fields += nf }
+            { @concurrent f(length($0), NF) }
+            END { print NR, bytes, fields }
+            ",
+        )
+        .pipe_in(input)
+        .succeeds()
+        .stdout_only("40001 600004 80002\n");
+}
+
+#[test]
 fn concurrent_end_drains_spawned_tasks_before_exit() {
     ucmd()
         .arg(

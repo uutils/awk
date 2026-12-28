@@ -21,7 +21,7 @@ use std::{
 
 use interpreter::{
     Bytecode, CodeRange, CtrlSig, Interpreter, InterpreterError, Signal, TaskId,
-    io::{DEFAULT_BLOCK_SIZE, IoRequest, StreamId},
+    io::{DEFAULT_BLOCK_SIZE, IoRequest, LARGE_BLOCK_SIZE, StreamId},
 };
 use parser::DiagnosticStore;
 #[cfg(not(target_arch = "wasm32"))]
@@ -76,6 +76,9 @@ pub(super) trait IoDispatch {
 /// This trait abstracts the driving of the VM, so we can especialize certain
 /// workloads (especially, those that need not use concurrency).
 pub trait TaskDriver {
+    /// Buffer size for each input read.
+    const READ_SIZE: usize;
+
     /// Drives `self.main_task` to completion. Returns the first [`CtrlSig`] on success.
     fn drive_task(&mut self) -> Result<CtrlSig>;
 
@@ -133,6 +136,7 @@ where
     ) -> Self {
         let main_task = intrp.spawn(CodeRange::default());
         intrp.set_stdout_tty(io::stdout().is_terminal());
+        intrp.set_read_size(Self::READ_SIZE);
         Self { intrp, bc, queue, main_task, driver, diagnostics }
     }
 
@@ -356,13 +360,13 @@ where
 impl AwkRt<'_, '_, SyncDriver> {
     fn perform_blocking_read(&mut self, id: StreamId, buf: Vec<u8>) -> Result<Vec<u8>> {
         if Some(id) == self.intrp.stdin_stream() {
-            return read_chunk(&mut stdin(), buf);
+            return read_chunk(&mut stdin(), buf, Self::READ_SIZE);
         }
         let Some((active_id, ref mut file)) = self.driver.input_file else {
             unreachable!("read on unregistered input stream {id:?}");
         };
         debug_assert_eq!(id, active_id);
-        read_chunk(file, buf)
+        read_chunk(file, buf, Self::READ_SIZE)
     }
 
     fn perform_blocking_write(&mut self, id: StreamId, buf: Vec<u8>) -> Result<Vec<u8>> {
@@ -377,6 +381,8 @@ impl AwkRt<'_, '_, SyncDriver> {
 }
 
 impl TaskDriver for AwkRt<'_, '_, SyncDriver> {
+    const READ_SIZE: usize = DEFAULT_BLOCK_SIZE;
+
     /// This is the event loop for any VM task when there is no concurrency.
     #[inline]
     fn drive_task(&mut self) -> Result<CtrlSig> {
@@ -434,6 +440,9 @@ impl TaskDriver for AwkRt<'_, '_, SyncDriver> {
 }
 
 impl<E: IoDispatch> TaskDriver for AwkRt<'_, '_, AsyncDriver<E>> {
+    // Each read is a round trip to another thread.
+    const READ_SIZE: usize = LARGE_BLOCK_SIZE;
+
     /// This is the core of the concurrent event loop, scheduling tasks and
     /// polling for I/O completions at [`Signal`] boundaries. Tasks are scheduled
     /// with a Round-robin scheduler with no priority, and gives spawned tasks
@@ -665,13 +674,17 @@ impl<E: IoDispatch> AsyncDriver<E> {
     }
 }
 
-/// Performs a blocking read of at most [`DEFAULT_BLOCK_SIZE`] bytes into `buf`
+/// Performs a blocking read of at most `limit` bytes into `buf`
 /// from `reader`, and returns the buf back. This appends to the buffer and
 /// requires there is some available space.
 #[inline]
-pub(super) fn read_chunk(reader: &mut impl Read, mut buf: Vec<u8>) -> Result<Vec<u8>> {
+pub(super) fn read_chunk(
+    reader: &mut impl Read,
+    mut buf: Vec<u8>,
+    limit: usize,
+) -> Result<Vec<u8>> {
     let start = buf.len();
-    let target = buf.capacity().min(start + DEFAULT_BLOCK_SIZE);
+    let target = buf.capacity().min(start + limit);
     debug_assert!(target > start);
     buf.resize(target, 0);
     loop {

@@ -56,9 +56,11 @@ impl StreamId {
 
 /// Default buffer size for block-buffered streams and input reads.
 pub const DEFAULT_BLOCK_SIZE: usize = 8 * 1024;
+/// Buffer size for input reads that are expensive to dispatch.
+pub const LARGE_BLOCK_SIZE: usize = 64 * 1024;
 const DEFAULT_LINE_SIZE: usize = 128;
 // Drop oversized buffers on recycle so one huge write or record does not pin memory.
-const MAX_RETAINED_BUF_CAP: usize = 64 * 1024;
+const MAX_RETAINED_BUF_CAP: usize = LARGE_BLOCK_SIZE;
 
 /// It is a bit unfortunate that the VM has to own the flushing logic IMO.
 /// Unfortunately, it's the only sensible way to keep a fast path for buffered
@@ -188,7 +190,7 @@ impl InputBuf {
         }
     }
 
-    fn take_read_buf(&mut self) -> Vec<u8> {
+    fn take_read_buf(&mut self, block_size: usize) -> Vec<u8> {
         debug_assert!(self.inflight_len.is_none());
         if self.pos > 0 {
             let rem = self.buf.len() - self.pos;
@@ -196,8 +198,8 @@ impl InputBuf {
             self.buf.truncate(rem);
             self.pos = 0;
         }
-        if self.buf.capacity() - self.buf.len() < DEFAULT_BLOCK_SIZE / 2 {
-            self.buf.reserve(DEFAULT_BLOCK_SIZE);
+        if self.buf.capacity() - self.buf.len() < block_size / 2 {
+            self.buf.reserve(block_size);
         }
         self.inflight_len = Some(self.buf.len());
         mem::take(&mut self.buf)
@@ -234,6 +236,7 @@ pub(crate) struct IoTable {
     stdout: StreamId,
     stderr: StreamId,
     current_input: Option<StreamId>,
+    read_size: usize,
 }
 
 pub(crate) struct Stream {
@@ -322,6 +325,7 @@ impl IoTable {
             stdout,
             stderr,
             current_input: None,
+            read_size: DEFAULT_BLOCK_SIZE,
         }
     }
 
@@ -447,6 +451,11 @@ impl Interpreter<'_> {
         };
         let stdout = self.vm.io.stdout();
         self.vm.io.set_flush(stdout, flush);
+    }
+
+    /// Sets how much buffer space each input read is given.
+    pub const fn set_read_size(&mut self, size: usize) {
+        self.vm.io.read_size = size;
     }
 
     pub const fn stdin_stream(&self) -> Option<StreamId> {
@@ -581,6 +590,7 @@ impl Interpreter<'_> {
             )));
         };
 
+        let read_size = self.vm.io.read_size;
         let input = &mut self.vm.io.get_mut(id).input;
         if input.read_in_flight() {
             debug_assert!(input.waiter.is_none());
@@ -661,7 +671,7 @@ impl Interpreter<'_> {
                 )));
             }
             input.set_scanned(mode, resume);
-            let buf = input.take_read_buf();
+            let buf = input.take_read_buf(read_size);
             input.waiter = Some(current);
             self.tasks[current.0].pending = Some(Pending::Read(id));
             return Ok(Some(Signal::Suspend(IoRequest::Read { id, buf })));
