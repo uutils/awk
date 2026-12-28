@@ -14,7 +14,7 @@ use std::{
     convert::Infallible,
     fs::File,
     io::{self, IsTerminal, Read, Write, stderr},
-    ops::{ControlFlow, DerefMut},
+    ops::ControlFlow,
     path::Path,
 };
 
@@ -757,7 +757,7 @@ pub(super) fn stdin() -> impl Read {
 
 /// Returns an unbuffered handle to stdout.
 #[inline]
-fn stdout() -> impl DerefMut<Target: Write + Sized> {
+fn stdout() -> impl Write {
     cfg_select! {
         any(unix, target_os = "wasi") => {
             use std::{
@@ -765,12 +765,32 @@ fn stdout() -> impl DerefMut<Target: Write + Sized> {
                 os::fd::{AsRawFd, FromRawFd},
             };
 
+            struct RawStdout(ManuallyDrop<File>);
+
+            impl Write for RawStdout {
+                fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                    let res = self.0.write(buf);
+                    // Retrying with the default handler dies from SIGPIPE, like gawk.
+                    #[cfg(unix)]
+                    if res.as_ref().is_err_and(|err| err.kind() == io::ErrorKind::BrokenPipe)
+                        && uucore::signals::enable_pipe_errors().is_ok()
+                    {
+                        return self.0.write(buf);
+                    }
+                    res
+                }
+
+                fn flush(&mut self) -> io::Result<()> {
+                    self.0.flush()
+                }
+            }
+
             // SAFETY: fd 1 stays open; ManuallyDrop never closes it (assumes it was open at start).
-            ManuallyDrop::new(unsafe { File::from_raw_fd(io::stdout().as_raw_fd()) })
+            RawStdout(ManuallyDrop::new(unsafe {
+                File::from_raw_fd(io::stdout().as_raw_fd())
+            }))
         }
         _ => {
-            use std::ops::Deref;
-
             struct RawStdout(io::StdoutLock<'static>);
 
             impl Write for RawStdout {
@@ -787,20 +807,6 @@ fn stdout() -> impl DerefMut<Target: Write + Sized> {
 
                 fn flush(&mut self) -> io::Result<()> {
                     self.0.flush()
-                }
-            }
-
-            impl Deref for RawStdout {
-                type Target = Self;
-
-                fn deref(&self) -> &Self {
-                    self
-                }
-            }
-
-            impl DerefMut for RawStdout {
-                fn deref_mut(&mut self) -> &mut Self {
-                    self
                 }
             }
 

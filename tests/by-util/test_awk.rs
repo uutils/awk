@@ -1114,6 +1114,72 @@ fn failed_write_while_running_is_fatal() {
         .stderr_contains("No space left on device");
 }
 
+// gawk dies from SIGPIPE when stdout breaks, even if its parent ignored the signal.
+#[cfg(unix)]
+#[test]
+fn broken_stdout_kills_awk_with_sigpipe() {
+    for parent in ["", "trap '' PIPE; "] {
+        for program in [
+            "BEGIN { print 1 }",
+            "BEGIN { print 1; exit 3 }",
+            "BEGIN { for (i = 0; i < 200000; i++) print i }",
+            "function f(i) { for (i = 0; i < 200000; i++) print i } BEGIN { @concurrent f() }",
+        ] {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            uutests::util::TestScenario::new("awk")
+                .cmd("sh")
+                .arg("-c")
+                .arg(format!("{parent}exec \"$0\" \"$1\""))
+                .args(&[crate::TESTS_BINARY, program])
+                .set_stdout(writer)
+                .run()
+                .signal_name_is("PIPE")
+                .no_stderr();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "needs output pipes"]
+fn broken_output_pipe_is_fatal() {
+    ucmd()
+        .arg(r#"BEGIN { for (i = 0; i < 200000; i++) print i | "true"; print "after" } END { print "end" }"#)
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains(r#"fatal: print to "true" failed: Broken pipe"#);
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "needs output pipes and PROCINFO nonfatal I/O"]
+fn broken_nonfatal_output_pipe_does_not_stop_awk() {
+    for key in [r#""NONFATAL""#, r#""true", "NONFATAL""#] {
+        ucmd()
+            .arg(format!(
+                r#"BEGIN {{ PROCINFO[{key}] = 1; for (i = 0; i < 200000; i++) print i | "true"; print "after" }}"#
+            ))
+            .succeeds()
+            .stdout_only("after\n");
+    }
+}
+
+// `NONFATAL` does not apply to stdout.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs PROCINFO nonfatal I/O"]
+fn broken_stdout_kills_awk_despite_nonfatal() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    ucmd()
+        .arg(r#"BEGIN { PROCINFO["NONFATAL"] = 1; for (i = 0; i < 200000; i++) print i }"#)
+        .set_stdout(writer)
+        .run()
+        .signal_name_is("PIPE")
+        .no_stderr();
+}
+
 // Buffered output must still come out before a fatal runtime error.
 #[test]
 fn output_before_a_fatal_error_is_kept() {

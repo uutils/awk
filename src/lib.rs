@@ -156,6 +156,10 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
             .map(OsStr::as_encoded_bytes),
     );
 
+    // Only a broken stdout may kill awk, so other broken pipes must be errors.
+    #[cfg(unix)]
+    let _ = uucore::signals::disable_pipe_errors();
+
     let res = if bc.needs_concurrency {
         cfg_select! {
             target_arch = "wasm32" => {

@@ -266,7 +266,7 @@ impl ReactiveDispatch {
     fn spawn_stdio_writes(&self, out: StdioOut, batch: WriteBatch) {
         self.spawn_blocking(move || {
             let result = match out {
-                StdioOut::Stdout => write_stdio_batch(&mut *stdout(), batch),
+                StdioOut::Stdout => write_stdio_batch(&mut stdout(), batch),
                 StdioOut::Stderr => write_stdio_batch(&mut stderr().lock(), batch),
             };
             BlockingCompletion::StdioWrite { out, result }
