@@ -48,7 +48,10 @@ fn finish_write(intrp: &mut Interpreter, task: TaskId, req: IoRequest) {
     let IoRequest::Write { id, buf } = req else {
         unreachable!()
     };
-    assert_eq!(intrp.complete_write(Some(task), id, Ok(buf)), Some(task));
+    assert_eq!(
+        intrp.complete_write(Some(task), id, Ok(buf)).unwrap(),
+        Some(task)
+    );
 }
 
 fn expect_yield(res: crate::vm::Result<Signal>) {
@@ -102,7 +105,7 @@ fn failed_write_is_an_error_with_a_span() {
             unreachable!()
         };
         let failed = Err(io::Error::from(io::ErrorKind::BrokenPipe));
-        assert_eq!(intrp.complete_write(Some(t), id, failed), Some(t));
+        assert_eq!(intrp.complete_write(Some(t), id, failed).unwrap(), Some(t));
         match intrp.poll(t, bc) {
             Err(InterpreterError::Io(Some(_), err)) => {
                 assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
@@ -117,7 +120,7 @@ fn restart_reuses_a_finished_task() {
     with_vm(r#"BEGIN { print "x" }"#, |intrp, bc| {
         let mut t = intrp.spawn(bc.begin_code());
         for _ in 0..3 {
-            t.recycle(intrp, bc.begin_code());
+            t.recycle(intrp, bc.begin_code()).unwrap();
             let (req, text) = expect_write(intrp.poll(t, bc));
             assert_eq!(text, "x\n");
             finish_write(intrp, t, req);
@@ -141,7 +144,12 @@ fn completion_for_a_running_task_is_ignored() {
     with_vm(r#"BEGIN { print "x" }"#, |intrp, bc| {
         let t = intrp.spawn(bc.begin_code());
         let stdout = intrp.stdout_stream();
-        assert_eq!(intrp.complete_write(Some(t), stdout, Ok(Vec::new())), None);
+        assert_eq!(
+            intrp
+                .complete_write(Some(t), stdout, Ok(Vec::new()))
+                .unwrap(),
+            None
+        );
     });
 }
 
@@ -1143,14 +1151,14 @@ fn joining_task_after_next_or_nextfile_yields_unassigned() {
         expect_terminal(intrp.poll(c1, bc));
         expect_terminal(intrp.poll(c2, bc));
 
-        main.recycle(intrp, bc.end_file_code());
+        main.recycle(intrp, bc.end_file_code()).unwrap();
         let (req, text) = expect_write(intrp.poll(main, bc));
         assert_eq!(text, "[][]\n");
         finish_write(intrp, main, req);
         expect_terminal(intrp.poll(main, bc));
 
         // Joining `t1` consumed its finished entry, so joining it again fails.
-        main.recycle(intrp, bc.end_code());
+        main.recycle(intrp, bc.end_code()).unwrap();
         assert!(matches!(
             intrp.poll(main, bc),
             Err(InterpreterError::InvalidTask(_)),
@@ -1251,9 +1259,9 @@ fn recycle_reslots_inflight_io_and_invalidates_old_generation() {
             unreachable!()
         };
 
-        t.recycle(intrp, bc.begin_code());
+        t.recycle(intrp, bc.begin_code()).unwrap();
         assert_ne!(t, old);
-        assert_eq!(intrp.complete_write(Some(old), id, Ok(buf)), None);
+        assert_eq!(intrp.complete_write(Some(old), id, Ok(buf)).unwrap(), None);
 
         let (req, text) = expect_write(intrp.poll(t, bc));
         assert_eq!(text, "x\n");
@@ -1311,7 +1319,7 @@ fn collect_sans_io_records(
     let mut chunks = input.chunks(chunk_size.max(1));
     let mut records = Vec::new();
     loop {
-        t.recycle(intrp, bc.rules_code());
+        t.recycle(intrp, bc.rules_code()).unwrap();
         loop {
             match intrp.poll(t, bc).unwrap() {
                 Signal::Terminal(CtrlSig::End, None) => {
@@ -1393,7 +1401,7 @@ fn read_record_reuses_and_lends_input_buffer() {
         ));
         assert_eq!(intrp.vm.record.raw(), b"only");
 
-        t.recycle(intrp, bc.rules_code());
+        t.recycle(intrp, bc.rules_code()).unwrap();
         let Signal::Suspend(IoRequest::Read { id, buf: buf2 }) = intrp.poll(t, bc).unwrap() else {
             panic!("expected second Read");
         };
@@ -1447,7 +1455,7 @@ fn stale_read_completion_does_not_land_in_reused_stream_slot() {
         assert_eq!(id, s1);
 
         // Close s1 and open s2, reusing the freed slot with a new generation.
-        t.recycle(intrp, bc.rules_code());
+        t.recycle(intrp, bc.rules_code()).unwrap();
         intrp.close_input_stream(s1);
         let s2 = intrp.open_input_stream();
         assert_eq!(s1.slot(), s2.slot());
@@ -1486,7 +1494,7 @@ fn abort_live_tasks_clears_read_waiter() {
         };
         assert_eq!(id, stdin);
 
-        intrp.abort_live_tasks();
+        intrp.abort_live_tasks().unwrap();
 
         let root = intrp.spawn(bc.rules_code());
         assert!(matches!(intrp.poll(root, bc).unwrap(), Signal::Wait));

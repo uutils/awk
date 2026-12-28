@@ -1114,6 +1114,38 @@ fn failed_write_while_running_is_fatal() {
         .stderr_contains("No space left on device");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_write_of_a_dead_task_is_fatal() {
+    // More yields let the failure reach the writer before it is killed.
+    for yields in [0, 1, 1000] {
+        for program in [
+            "function kill() { pause(); nextfile }
+             { @concurrent kill(); fill() }",
+            "function kill() { pause(); exit 0 }
+             { @concurrent kill(); fill() }",
+            "BEGIN { @concurrent fill(); pause(); exit 0 }",
+            "END { @concurrent fill(); pause(); exit }",
+        ] {
+            let dev_full = std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap();
+            ucmd()
+                .arg(format!(
+                    "function fill(i) {{ for (i = 0; i < 3000; i++) print i }}
+                     function pause(i) {{ yield(); for (i = 0; i < {yields}; i++) yield() }}
+                     {program}"
+                ))
+                .pipe_in("x\n")
+                .set_stdout(dev_full)
+                .ignore_stdin_write_error()
+                .fails_with_code(2)
+                .stderr_contains("No space left on device");
+        }
+    }
+}
+
 // gawk dies from SIGPIPE when stdout breaks, even if its parent ignored the signal.
 #[cfg(unix)]
 #[test]

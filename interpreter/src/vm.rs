@@ -19,7 +19,7 @@ mod symbols;
 mod tests;
 pub mod types;
 
-use std::{mem::MaybeUninit, ops::Range, rc::Rc, vec::Vec as StdVec};
+use std::{io::Result as IoResult, mem::MaybeUninit, ops::Range, rc::Rc, vec::Vec as StdVec};
 
 use bumpalo::{Bump, collections::Vec};
 use minrx::RegexError;
@@ -150,9 +150,10 @@ pub struct TaskId(thunderdome::Index);
 impl TaskId {
     /// Points a root task at a new chunk of code, keeping its allocations.
     /// This is what a driver that runs the same rules for every record should
-    /// use rather than spawning a new task each time.
+    /// use rather than spawning a new task each time. Gives back a write error
+    /// the task would have observed.
     #[inline]
-    pub fn recycle(&mut self, intrp: &mut Interpreter, code: CodeRange) {
+    pub fn recycle(&mut self, intrp: &mut Interpreter, code: CodeRange) -> IoResult<()> {
         let n_regs = IxWidth::from(intrp.global_reg_hwm) + 1;
         let task = &mut intrp.tasks[self.0];
         let pending = task.pending.take();
@@ -169,8 +170,10 @@ impl TaskId {
             }
             Some(Pending::Read(stream)) => intrp.vm.io.clear_read_waiter(stream, *self),
             Some(Pending::Join { target, .. }) => intrp.tasks[target.0].state = TaskState::Running,
-            Some(Pending::WriteErr(_)) | None => {}
+            Some(Pending::WriteErr(err)) => return Err(err),
+            None => {}
         }
+        Ok(())
     }
 }
 
@@ -383,15 +386,24 @@ impl<'a> Interpreter<'a> {
             .any(|(_, task)| matches!(task.pending, Some(Pending::Write(_) | Pending::Read(_))))
     }
 
-    /// Kills all live tasks, and clears their reading stream's waiter.
-    pub fn abort_live_tasks(&mut self) {
+    /// Kills all live tasks, and clears their reading stream's waiter. Gives
+    /// back a write error they would have observed.
+    pub fn abort_live_tasks(&mut self) -> IoResult<()> {
+        let mut res = Ok(());
         self.tasks.retain(|idx, task| {
             let live = task.state.is_live();
-            if live && let Some(Pending::Read(stream)) = &task.pending {
-                self.vm.io.clear_read_waiter(*stream, TaskId(idx));
+            if live {
+                match task.pending.take() {
+                    Some(Pending::Read(stream)) => {
+                        self.vm.io.clear_read_waiter(stream, TaskId(idx));
+                    }
+                    Some(Pending::WriteErr(e)) if res.is_ok() => res = Err(e),
+                    _ => {}
+                }
             }
             !live
         });
+        res
     }
 
     /// Creates a valid [`Task`] from a user routine.

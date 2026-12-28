@@ -517,13 +517,14 @@ impl Interpreter<'_> {
     /// the original task, if any; this may be resumed if the return value is
     /// [`Some`]. A [`None`] `task` argument means this was initiated by the
     /// driver (e.g., error flushes), and the driver handles errors. This also
-    /// recycles the buffers for later reuse.
+    /// recycles the buffers for later reuse. Gives the error back if no task
+    /// will be resumed and observe it.
     pub fn complete_write(
         &mut self,
         task: Option<TaskId>,
         id: StreamId,
         res: io::Result<Vec<u8>>,
-    ) -> Option<TaskId> {
+    ) -> io::Result<Option<TaskId>> {
         let err = match res {
             Ok(buf) => {
                 self.vm.io.recycle(id, buf);
@@ -531,11 +532,13 @@ impl Interpreter<'_> {
             }
             Err(err) => Some(err),
         };
-        let tid = task?;
-        let slot = self.tasks.get_mut(tid.0)?;
-        if !matches!(slot.pending, Some(Pending::Write(s)) if s == id) {
-            return None;
-        }
+        let waiting = task.and_then(|tid| {
+            let slot = self.tasks.get_mut(tid.0)?;
+            matches!(slot.pending, Some(Pending::Write(s)) if s == id).then_some((tid, slot))
+        });
+        let Some((tid, slot)) = waiting else {
+            return err.map_or(Ok(None), Err);
+        };
         match err {
             None => {
                 slot.pending = None;
@@ -543,7 +546,7 @@ impl Interpreter<'_> {
             }
             Some(err) => slot.pending = Some(Pending::WriteErr(err)),
         }
-        Some(tid)
+        Ok(Some(tid))
     }
 
     /// sets the built-in variables about the new file and handles errors from the I/O layer

@@ -105,7 +105,11 @@ pub trait TaskDriver {
     fn join_tasks(&mut self) -> Result<CtrlSig>;
 
     /// Drops all unfinished spawned tasks without polling them further.
-    fn abort_tasks(&mut self);
+    /// Returns any write error they had yet to see.
+    fn abort_tasks(&mut self) -> io::Result<()>;
+
+    /// Waits for in-flight writes, returning the first error if any.
+    fn drain_writes(&mut self) -> io::Result<()>;
 
     /// Flushes all the buffered I/O operations.
     fn flush_streams(&mut self) -> io::Result<()>;
@@ -203,7 +207,7 @@ where
 
     /// Runs `code` to completion, dispatching I/O signals from the VM.
     fn drive(&mut self, code: CodeRange) -> Result<CtrlSig> {
-        self.main_task.recycle(self.intrp, code);
+        self.main_task.recycle(self.intrp, code)?;
         self.drive_task()
     }
 
@@ -276,16 +280,16 @@ where
             EndCause::Eof => match self.join_tasks()? {
                 CtrlSig::End => None,
                 CtrlSig::Exit(exit_code) => {
-                    self.abort_tasks();
+                    self.abort_tasks()?;
                     exit_code.or(Some(EXIT_SUCCESS))
                 }
                 sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
-                    self.abort_tasks();
+                    self.abort_tasks()?;
                     return Err(misplaced_ctrl_sig(&sig, "END").into());
                 }
             },
             EndCause::Exit(exit_code) => {
-                self.abort_tasks();
+                self.abort_tasks()?;
                 exit_code.or(Some(EXIT_SUCCESS))
             }
         };
@@ -297,22 +301,22 @@ where
             }
             CtrlSig::End => false,
             sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
-                self.abort_tasks();
+                self.abort_tasks()?;
                 return Err(misplaced_ctrl_sig(&sig, "END").into());
             }
         };
 
         if end_exited {
-            self.abort_tasks();
+            self.abort_tasks()?;
         } else {
             match self.join_tasks()? {
                 CtrlSig::End => {}
                 CtrlSig::Exit(end_code) => {
-                    self.abort_tasks();
+                    self.abort_tasks()?;
                     code = end_code.or(code).or(Some(EXIT_SUCCESS));
                 }
                 sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
-                    self.abort_tasks();
+                    self.abort_tasks()?;
                     return Err(misplaced_ctrl_sig(&sig, "END").into());
                 }
             }
@@ -326,6 +330,8 @@ where
     /// preserves its status unless overridden in END.
     pub fn end_event_loop(&mut self, cause: EndCause) -> Result<Infallible> {
         let code = self.run_end(cause)?;
+        // Unlike in the final flush, these errors are fatal.
+        self.drain_writes()?;
         Err(RtStop::Exit(code))
     }
 
@@ -426,7 +432,7 @@ impl TaskDriver for AwkRt<'_, '_, SyncDriver> {
                     IoRequest::Write { id, buf } => {
                         let res = self.perform_blocking_write(id, buf);
                         let woken = self.intrp.complete_write(Some(self.main_task), id, res);
-                        debug_assert_eq!(woken, Some(self.main_task));
+                        debug_assert!(matches!(woken, Ok(Some(t)) if t == self.main_task));
                     }
                     _ => todo!(),
                 },
@@ -454,7 +460,14 @@ impl TaskDriver for AwkRt<'_, '_, SyncDriver> {
     }
 
     #[inline]
-    fn abort_tasks(&mut self) {}
+    fn abort_tasks(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn drain_writes(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 
     fn flush_streams(&mut self) -> io::Result<()> {
         while let Some(req) = self.intrp.flush_one() {
@@ -462,7 +475,7 @@ impl TaskDriver for AwkRt<'_, '_, SyncDriver> {
                 unreachable!()
             };
             let buf = self.perform_blocking_write(id, buf)?;
-            self.intrp.complete_write(None, id, Ok(buf));
+            self.intrp.complete_write(None, id, Ok(buf))?;
         }
         Ok(())
     }
@@ -514,9 +527,21 @@ impl<E: IoDispatch> TaskDriver for AwkRt<'_, '_, AsyncDriver<E>> {
         Ok(CtrlSig::End)
     }
 
-    fn abort_tasks(&mut self) {
+    fn abort_tasks(&mut self) -> io::Result<()> {
         self.driver.ready.clear();
-        self.intrp.abort_live_tasks();
+        self.intrp.abort_live_tasks()
+    }
+
+    fn drain_writes(&mut self) -> io::Result<()> {
+        let mut first_err = Ok(());
+        while self.driver.inflight_writes > 0 {
+            match self.driver.dispatch.complete() {
+                Ok(Some(done)) => first_err = first_err.and(self.accept(done)),
+                Ok(None) => break,
+                Err(err) => return first_err.and(Err(err)),
+            }
+        }
+        first_err
     }
 
     fn flush_streams(&mut self) -> io::Result<()> {
@@ -582,7 +607,7 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
 
         // An error, `next`, `nextfile` or `exit` in a child ends the root's chunk too.
         if post_root_turns.as_ref().is_some_and(|p| p.is_none()) && task != self.main_task {
-            self.abandon();
+            self.abandon()?;
         }
         let sig = match stop {
             Ok(sig) => sig,
@@ -593,13 +618,12 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
 
     /// Processes an I/O [`Completion`]; this is handed to the VM so it can
     /// store the relevant data for the task until we re-schedule it.
-    /// Re-queues woken tasks and returns errors from driver writes.
+    /// Re-queues woken tasks and returns write errors that no task can take.
     fn accept(&mut self, completion: Completion) -> io::Result<()> {
         match completion {
             Completion::Write { stream, task, res } => {
                 self.driver.inflight_writes -= 1;
-                let res = if task.is_none() { Ok(res?) } else { res };
-                if let Some(woken) = self.intrp.complete_write(task, stream, res) {
+                if let Some(woken) = self.intrp.complete_write(task, stream, res)? {
                     self.driver.ready.push_back(woken);
                 }
             }
@@ -618,19 +642,6 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
             self.accept(done)?;
         }
         Ok(())
-    }
-
-    /// Consumes every in-flight write completion, returning the first error if any.
-    fn drain_writes(&mut self) -> io::Result<()> {
-        let mut first_err = Ok(());
-        while self.driver.inflight_writes > 0 {
-            match self.driver.dispatch.complete() {
-                Ok(Some(done)) => first_err = first_err.and(self.accept(done)),
-                Ok(None) => break,
-                Err(err) => return first_err.and(Err(err)),
-            }
-        }
-        first_err
     }
 
     /// Pops the next task while `root` is still active (blocking on I/O if needed), or consumes
@@ -674,10 +685,10 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
     }
 
     /// Clears the main task's inner data and de-queues it.
-    fn abandon(&mut self) {
+    fn abandon(&mut self) -> io::Result<()> {
         let old = self.main_task;
         self.driver.ready.retain(|&task| task != old);
-        self.main_task.recycle(self.intrp, CodeRange::default());
+        self.main_task.recycle(self.intrp, CodeRange::default())
     }
 }
 

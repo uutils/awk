@@ -255,7 +255,9 @@ fn disjoint_join_cycle_does_not_hang_chunk() {
         rt.begin_event_loop().unwrap();
         assert!(rt.driver.ready.is_empty());
 
-        rt.main_task.recycle(rt.intrp, rt.bc.end_file_code());
+        rt.main_task
+            .recycle(rt.intrp, rt.bc.end_file_code())
+            .unwrap();
         assert!(matches!(
             rt.intrp.poll(rt.main_task, &rt.bc),
             Err(InterpreterError::InvalidTask(_)),
@@ -298,7 +300,9 @@ fn task_calling_nextfile_while_awaited_by_root_consumes_its_join() {
         assert!(rt.begin_file_event_loop(None, None).unwrap());
         assert_eq!(dispatch.0.borrow().submitted, Vec::<Vec<u8>>::new());
 
-        rt.main_task.recycle(rt.intrp, rt.bc.end_file_code());
+        rt.main_task
+            .recycle(rt.intrp, rt.bc.end_file_code())
+            .unwrap();
         assert!(matches!(
             rt.intrp.poll(rt.main_task, &rt.bc),
             Err(InterpreterError::InvalidTask(_)),
