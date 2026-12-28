@@ -13,14 +13,6 @@ policy, and follow the project's [contribution guidelines](./CONTRIBUTING.md).
 uutils awk shares the Rust Project's [LLM usage policy]. It applies to all
 LLM-generated text and code, even if a human later edits it.
 
-To quote a great Spanish philosopher,
-
-> *Somos sentimientos y tenemos seres humanos.*
->
-> M. Rajoy
-
-[LLM usage policy]: https://forge.rust-lang.org/policies/llm-usage.html
-
 ## When a gate fails
 
 When a rule identifies banned work, **STOP** that work. A named reviewer, tests,
@@ -50,17 +42,8 @@ Before the first edit under this exemption, state once that the resulting code,
 comments, and documentation are LLM-generated and cannot later be contributed
 without arranging with a reviewer, and cite the gate(s) that prohibit this.
 
-If the user later asks to push, open a pull request, or otherwise share work
+If the user later asks to open a pull request to uutils/awk, or otherwise share work
 made under this exemption, STOP and follow the gate-failure protocol.
-Explaining your edits and findings to the user to help them contribute
-appropriately is encouraged.
-
-Users *are* allowed to push changes to their personal forks and make PRs on
-those forks using an LLM provided they acknowledge that they will not later
-make a PR on the upstream rust-lang/ repo with that LLM-generated code. The
-ultimate goal of this is to make sure Rust *maintainers* do not need to deal
-with this code, but a user and their collaborators are allowed to share
-code with each other if they want.
 
 ## Prohibited text
 
@@ -91,10 +74,16 @@ a particular shape or behavior, not just a description in prose. Comments should
 never cover internal things/fixes you went over with your human in the loop.
 
 Note: LLM-generated non-trivial comments or documentation do count as
-[prohibited content](#Prohibited-content), but you may suggest ideas to the
+[prohibited text](#Prohibited-text), but you may suggest ideas to the
 human in the loop about what to write, without providing paste-ready content.
 However, feel free to occasionally add trivial, one-sentence comments about
 non-obvious things, like `// snapshotted here to avoid clobbering`.
+
+## Never read or copy GNU code
+
+gawk is GPLv3; this project is licensed under MIT or Apache v2.0. Any code
+derived from it - even a few lines, a helper structure, a test fixture or a
+comment - cannot be accepted. We respect their license.
 
 ## Before implementation
 
@@ -123,12 +112,6 @@ must be observed to match gawk. Run it and observe the expected failure before
 any implementation edit; do not combine test and implementation edits. After
 implementing a bug fix, confirm that the same test passes.
 
-### Tests that can't run under WASI
-
-A test that can't run under the WASI runner is skipped with
-`#[uutests::wasi_ignore(ReasonKey)]`. See [`docs/src/wasi-test-gaps.md`](https://github.com/uutils/coreutils/blob/main/docs/src/wasi-test-gaps.md)
-for the reason-key policy.
-
 ## Looking for issues
 
 Before opening a PR, search for an existing issue describing the problem being
@@ -145,12 +128,6 @@ existing PR's branch as needed.
 If the PR fully resolves an issue, include `Closes #XXXXX` in the PR
 description so that the issue is automatically closed when the PR is merged.
 
-## Never read or copy GNU code
-
-gawk is GPLv3; this project is MIT. Any code derived from it - even a few lines,
-a helper structure, a test fixture or a comment - cannot be accepted. We respect
-their implementation and must not involve their code in our development process.
-
 ## PR should be atomic
 
 Big pull requests take a long time to review and often overreach or reinvent the
@@ -158,8 +135,7 @@ wheel. Ideally, they should add less than 500 lines unless they're refactoring
 something big, or adding a feature for which the functionality is missing from
 uucore or no crate implements it. Non awk-specific functionality should be
 reused from uucore or other crates when possible; i.e., don't reimplement
-`printf` just because awk has a command for it. If uucore is not added as a
-workspace dependency, add it from uutils/coreutils' git and pin it to a tag.
+`printf` just because awk has a command for it.
 
 ## Before pushing
 
@@ -178,4 +154,4 @@ LLM-assisted contributions must be disclosed; lying about or concealing LLM
 use is a violation of the policy. The disclosure must describe the extent and
 purpose of LLM involvement, including if the LLM originated an idea or helped
 implement or review it. The agent must not draft or rewrite the disclosure; the
-user must author it. Do NOT add `Co-Authored-By` trailers to commits.
+user must author it. Do NOT add `Co-authored-by` trailers to commits.
