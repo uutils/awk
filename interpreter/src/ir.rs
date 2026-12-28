@@ -125,8 +125,8 @@ pub enum Instruction {
     GetlineFile { dest: Reg, lhs: Arg, rhs: Arg, tyl: PlaceTy, tyr: ArgTy },
     GetlinePipe { dest: Reg, lhs: Arg, rhs: Arg, tyl: PlaceTy, tyr: ArgTy },
     GetlineCoproc { dest: Reg, lhs: Arg, rhs: Arg, tyl: PlaceTy, tyr: ArgTy },
-    /// Internal instruction, but essentially [`Self::GetlineInput`] with `$0`
-    /// destination. Raises [`crate::CtrlSig::NextFile`] on EOF or no input.
+    // Internal instruction, but essentially [`Self::GetlineInput`] with `$0`
+    // destination. Raises [`crate::CtrlSig::NextFile`] on EOF or no input.
     ReadRecord,
 
     // Traps

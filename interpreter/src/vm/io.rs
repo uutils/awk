@@ -91,7 +91,11 @@ impl Splitter {
             return Self::Regex;
         }
         let posix = mode == ExecMode::Posix;
-        let delim = if posix { first_char(&bytes) } else { exactly_one_char(&bytes) };
+        let delim = if posix {
+            first_char(&bytes)
+        } else {
+            exactly_one_char(&bytes)
+        };
         match delim {
             Some(c) => Self::delim(c.encode_utf8(&mut [0; 4]).as_bytes()),
             // POSIX never treats `RS` as a regexp: fall back to the first byte.
@@ -580,10 +584,7 @@ impl Interpreter<'_> {
         }
         if let Some(err) = input.err.take() {
             let pc = self.tasks[current.0].program_counter;
-            return Err(InterpreterError::Io(
-                self.vm.span_opt_at(pc, metadata),
-                err,
-            ));
+            return Err(InterpreterError::Io(self.vm.span_opt_at(pc, metadata), err));
         }
 
         let mode = Splitter::new(&self.vm.symbols.rs, self.vm.mode);

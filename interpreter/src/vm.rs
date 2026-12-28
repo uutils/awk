@@ -530,7 +530,11 @@ impl<'a> Interpreter<'a> {
                     let place = usize::try_from(place).map_err(|_| {
                         InterpreterError::NegativeField(ctx.get_span(metadata), place)
                     })?;
-                    let val = match ctx.vm.record.get_val(place, &mut ctx.vm.symbols, ctx.vm.mode) {
+                    let val = match ctx
+                        .vm
+                        .record
+                        .get_val(place, &mut ctx.vm.symbols, ctx.vm.mode)
+                    {
                         Ok(val) => val,
                         Err(e) => {
                             return Err(InterpreterError::Regex(ctx.get_span_opt(metadata), e));
