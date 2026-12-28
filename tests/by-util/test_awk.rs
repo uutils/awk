@@ -2662,6 +2662,37 @@ fn separator_mode_switch_applies_to_the_next_record() {
 }
 
 #[test]
+fn regex_separator_changes_between_records() {
+    // (program, expected stdout)
+    let cases = [
+        (
+            r#"{ print $2; FS = (NR % 2) ? "[;]+" : "[,]+" }"#,
+            "\n1\nb;;1\n1\n",
+        ),
+        (
+            r#"{ print $1; FPAT = (NR % 2) ? "[0-9]+" : "[a-z]+" }"#,
+            "a,,b;;1\n1\na\n1\n",
+        ),
+        (
+            r#"BEGIN { FS = "[,]+" } { print $2; if (NR == 1) FPAT = "[0-9]+"; if (NR == 2) FS = "[;]+" }"#,
+            "b;;1\n\n1\n1\n",
+        ),
+        // The same separator over several records, some of them not ASCII.
+        (
+            r#"BEGIN { FS = "[,;]+" } { if (NR == 3) $0 = "é,ñ;x"; print $2, NF }"#,
+            "b 3\nb 3\nñ 3\nb 3\n",
+        ),
+    ];
+    for (program, expected) in cases {
+        ucmd()
+            .arg(program)
+            .pipe_in("a,,b;;1\n".repeat(4))
+            .succeeds()
+            .stdout_is(expected);
+    }
+}
+
+#[test]
 fn regex_field_separator_skips_null_matches() {
     // A match of the empty string never separates fields, but the search
     // goes on after it.

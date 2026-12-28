@@ -12,7 +12,7 @@ use bumpalo::Bump;
 use indexmap_allocator_api::IndexMap;
 use itertools::Itertools;
 use memchr::{memchr_iter, memchr2_iter, memchr3_iter};
-use minrx::RegexError;
+use minrx::{Regex, RegexError};
 use parser::{Identifier, Span, SpanExt, StaticInterner};
 use smallvec::SmallVec;
 
@@ -106,7 +106,7 @@ pub struct SymbolTable<'a> {
 // TODO: variable `NF` should probably live here. Maybe this should just live
 // inside the symbol table and also hold `FS`, `FPAT`, and `FIELDWIDTHS` but the
 // borrow checker might complain.
-#[derive(Debug, Default)]
+#[derive(derive_more::Debug, Default)]
 pub struct Record {
     raw: Vec<u8>,
     /// Empty if the record is unsplit; otherwise, starts with the span of `$0`.
@@ -114,6 +114,9 @@ pub struct Record {
     split_mode: SplitMode,
     /// Parsed `FIELDWIDTHS` designators; filled on assignment, used per record.
     fieldwidths: Vec<FieldWidth>,
+    // Compiled `FS` or `FPAT`; reset when either is assigned.
+    #[debug(skip)]
+    split_regex: Option<Regex>,
 }
 
 // TODO: add variants for overridden modes (GNU CSV ext) and/or to `ExecMode`.
@@ -349,6 +352,7 @@ impl Record {
     }
 
     pub fn enable_fs_splitting(&mut self, fs: &Value, rs: &Value, mode: ExecMode) {
+        self.split_regex = None;
         self.split_mode = SplitMode::from_fs(fs, rs, mode);
     }
 
@@ -363,7 +367,8 @@ impl Record {
         };
     }
 
-    pub const fn enable_fpat_splitting(&mut self) {
+    pub fn enable_fpat_splitting(&mut self) {
+        self.split_regex = None;
         self.split_mode = SplitMode::Fpat;
     }
 
@@ -392,14 +397,14 @@ impl Record {
             match self.split_mode {
                 SplitMode::FsWhitespace => self.fs_whitespace_split(),
                 SplitMode::FsRegex => {
-                    return self.fs_regex_split(&symbols.fs.regex_source(mode), mode);
+                    return self.fs_regex_split(&symbols.fs, mode);
                 }
                 SplitMode::FsSingleChar(c) => self.fs_char_split(c),
                 SplitMode::FsCharOrNewline(c) => self.fs_char_or_newline_split_utf8(c),
                 SplitMode::FsFieldPerChar => self.fs_all_split(),
                 SplitMode::FsPosixEmpty => self.fs_empty_posix_split(),
                 SplitMode::Fpat => {
-                    return self.fpat_regex_split(&symbols.fpat.regex_source(mode), mode);
+                    return self.fpat_regex_split(&symbols.fpat, mode);
                 }
                 SplitMode::Fieldwidths => self.fieldwidths_split(),
             }
@@ -459,6 +464,19 @@ impl Record {
         buf.clear();
         buf.push(Span::from(0..self.raw.len())); // $0
         (&mut self.raw, buf)
+    }
+
+    fn init_regex_split(
+        &mut self,
+        pattern: &Value,
+        mode: ExecMode,
+    ) -> Result<(&[u8], &mut Vec<Span>, &Regex), RegexError> {
+        self.init_fields();
+        let regex = match &mut self.split_regex {
+            Some(regex) => regex,
+            slot => slot.insert(regex::automaton(&pattern.regex_source(mode), mode, false)?),
+        };
+        Ok((&self.raw, &mut self.fields, regex))
     }
 
     /// For `FS = " "`, splitting is magic and splits by one or more neighboring
@@ -533,10 +551,10 @@ impl Record {
     ///   * `$0 = "abc def"` is split as `$1 = ""`, `$2 = "c def"`.
     ///   * `$0 = "12 34"` is split as `$1 = "12 34"`.
     ///   * `$0 = "xxab12"` is split as `$1 = "xx"`, `$2 = "12"`.
-    fn fs_regex_split(&mut self, fs: &[u8], mode: ExecMode) -> Result<&mut Vec<Span>, RegexError> {
-        let (raw, buf) = self.init_fields();
-        regex::automaton(fs, mode, false)?
-            .find_iter(&raw)
+    fn fs_regex_split(&mut self, fs: &Value, mode: ExecMode) -> Result<&mut Vec<Span>, RegexError> {
+        let (raw, buf, regex) = self.init_regex_split(fs, mode)?;
+        regex
+            .find_iter(raw)
             .map(|m| m.map(|m| Span::new(m.start as u32, m.end as u32)))
             .process_results(|matches| {
                 let matches = matches.filter(|s| !s.is_empty());
@@ -577,12 +595,12 @@ impl Record {
     /// intersections via [`SplitByExt::split_by`].
     fn fpat_regex_split(
         &mut self,
-        fpat: &[u8],
+        fpat: &Value,
         mode: ExecMode,
     ) -> Result<&mut Vec<Span>, RegexError> {
-        let (raw, buf) = self.init_fields();
-        regex::automaton(fpat, mode, false)?
-            .find_iter(&raw)
+        let (raw, buf, regex) = self.init_regex_split(fpat, mode)?;
+        regex
+            .find_iter(raw)
             .map(|m| m.map(|m| Span::new(m.start as u32, m.end as u32)))
             .process_results(|matches| buf.extend(matches))?;
         Ok(buf)
