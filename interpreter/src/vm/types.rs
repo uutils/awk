@@ -248,6 +248,15 @@ impl<'a> Value<'a> {
     }
 
     #[inline(always)]
+    pub(crate) fn increment(&mut self) {
+        let next = match self.0 {
+            AwkValue::Int(AwkInt(n)) if let Some(n) = n.checked_add(1) => Self::new_int(n),
+            _ => Self::new_num(self.to_num() + 1.),
+        };
+        self.set(next);
+    }
+
+    #[inline(always)]
     pub fn to_int(&self) -> i32 {
         self.0.to_int()
     }
@@ -466,7 +475,17 @@ impl<'a> AwkValue<'a> {
         }
     }
 
+    #[inline(always)]
     fn to_num(&self) -> f64 {
+        match *self {
+            Self::Float(AwkNum(f)) => f,
+            Self::Int(AwkInt(n)) => n as f64,
+            _ => self.to_num_slow(),
+        }
+    }
+
+    #[inline(never)]
+    fn to_num_slow(&self) -> f64 {
         match self {
             &Self::Float(AwkNum(f)) => f,
             &Self::Int(AwkInt(n)) => n as f64,
@@ -643,6 +662,7 @@ impl AwkStr {
 impl<'a> Add for &'_ Value<'a> {
     type Output = Value<'a>;
 
+    #[inline(always)]
     fn add(self, rhs: Self) -> Self::Output {
         Value::new_num(AwkNum(self.to_num() + rhs.to_num()))
     }

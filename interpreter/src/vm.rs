@@ -558,26 +558,21 @@ impl<'a> Interpreter<'a> {
                 | Instruction::IncrementPre { dest, arg, ty }
                 | Instruction::DecrementPost { dest, arg, ty }
                 | Instruction::DecrementPre { dest, arg, ty } => {
-                    let rhs = &Value::new_int(match instr {
-                        Instruction::IncrementPost { .. } | Instruction::IncrementPre { .. } => 1,
-                        _ => -1,
-                    });
+                    let step = match instr {
+                        Instruction::IncrementPost { .. } | Instruction::IncrementPre { .. } => 1.,
+                        _ => -1.,
+                    };
                     let is_post = matches!(
                         instr,
                         Instruction::IncrementPost { .. } | Instruction::DecrementPost { .. }
                     );
 
                     let (new_val, observed) = ctx.get_val(arg, *ty, metadata, |old_val| {
-                        let new_val = rhs + old_val;
-                        let observed = if is_post {
-                            &Value::new_int(0) + old_val
-                        } else {
-                            new_val.clone()
-                        };
-                        (new_val, observed)
+                        let old = old_val.to_num();
+                        let new = step + old;
+                        (Value::new_num(new), if is_post { 0. + old } else { new })
                     })?;
-                    let span = ctx.get_span(metadata);
-                    Place::new(arg, ty).write(&mut ctx, new_val, span)?;
+                    Place::new(arg, ty).write(&mut ctx, new_val, metadata)?;
                     ctx.write_reg(dest, observed);
                 }
                 Instruction::CopyS { dest, arg, ty } => {
@@ -696,9 +691,8 @@ impl<'a> Interpreter<'a> {
                 Instruction::StoreS { dest, ty_place, var, arg, ty } => {
                     debug_assert!(matches!(ty_place, PlaceTy::UserVal | PlaceTy::BtInVal));
                     let val = ctx.get_val(arg, ty, metadata, Value::clone)?;
-                    let span = ctx.get_span(metadata);
 
-                    Place::new(var, ty_place).write(&mut ctx, val.clone(), span)?;
+                    Place::new(var, ty_place).write(&mut ctx, val.clone(), metadata)?;
                     ctx.write_reg(dest, val);
                 }
                 Instruction::StoreF { dest, src, arg, ty, tys } => {
@@ -1460,7 +1454,12 @@ impl Place {
     }
 
     #[inline(always)]
-    fn write<'a>(self, intrp: &mut Ctx<'_, 'a>, val: Value<'a>, span: AriadneSpan) -> Result<()> {
+    fn write<'a>(
+        self,
+        intrp: &mut Ctx<'_, 'a>,
+        val: Value<'a>,
+        metadata: &[Option<MetaId>],
+    ) -> Result<()> {
         // Same (arg, `PlaceTy`) invariant as in `Place::array`.
         match self.ty {
             PlaceTy::Reg => {
@@ -1472,13 +1471,18 @@ impl Place {
                 // SAFETY: tag is `UserVal`, so `arg.usr` is the initialized field.
                 let var = intrp.vm.symbols.user_mut(unsafe { self.arg.usr });
                 if var.is_array() {
-                    return Err(InterpreterError::ScalarUseOfArrary(span));
+                    return Err(InterpreterError::ScalarUseOfArrary(
+                        intrp.get_span(metadata),
+                    ));
                 }
                 var.set(val);
                 Ok(())
             }
-            // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
-            PlaceTy::BtInVal => intrp.vm.sync_btin_write(unsafe { self.arg.sys }, val, span),
+            PlaceTy::BtInVal => {
+                let span = intrp.get_span(metadata);
+                // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
+                intrp.vm.sync_btin_write(unsafe { self.arg.sys }, val, span)
+            }
         }
     }
 }

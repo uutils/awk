@@ -1522,6 +1522,15 @@ fn rs_single_char_splits_and_sets_rt() {
         .stdout_is("[Amelia] RT=[u]\n[Anthony] RT=[u]\n[Bill] RT=[]\n");
 }
 
+#[test]
+fn nr_counts_past_i32_max() {
+    ucmd()
+        .arg("BEGIN { NR = 2147483645 } { print NR, FNR }")
+        .pipe_in("a\nb\nc\n")
+        .succeeds()
+        .stdout_is("2147483646 1\n2147483647 2\n2147483648 3\n");
+}
+
 /// gawk manual "Record Splitting with gawk": regexp `RS` and `RT`.
 #[test]
 fn rs_regex_manual_example_sets_rt() {

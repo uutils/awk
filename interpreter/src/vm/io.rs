@@ -663,9 +663,8 @@ impl Interpreter<'_> {
         self.vm.record.write_new().extend_from_slice(&data[..len]);
         self.vm.symbols.rt = rt_value(&data[len..end]);
         input.consume(end);
-        // TODO: optimize and make more ergonomic
-        self.vm.symbols.nr = &self.vm.symbols.nr + &Value::new_int(1);
-        self.vm.symbols.fnr = &self.vm.symbols.fnr + &Value::new_int(1);
+        self.vm.symbols.nr.increment();
+        self.vm.symbols.fnr.increment();
         Ok(None)
     }
 }
