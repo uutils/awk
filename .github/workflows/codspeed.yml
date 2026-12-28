@@ -27,6 +27,8 @@ jobs:
         include:
           - mode: simulation
             runner: ubuntu-latest
+          - mode: walltime
+            runner: codspeed-macro
     steps:
       - uses: actions/checkout@v7
       - uses: moonrepo/setup-rust@v1
