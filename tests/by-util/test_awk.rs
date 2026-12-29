@@ -3640,3 +3640,203 @@ fn read_record_error_reports_without_synthetic_span() {
         .stderr_contains("unbalanced [")
         .stderr_does_not_contain("BEGIN { x = 1 }");
 }
+
+fn check_begin(options: &[&str], cases: &[(&str, &str)]) {
+    for (body, expected) in cases {
+        ucmd()
+            .args(options)
+            .arg(format!("BEGIN {{ {body} }}"))
+            .succeeds()
+            .stdout_only(format!("{expected}\n"));
+    }
+}
+
+#[test]
+fn ignorecase_applies_to_regex_matching() {
+    check_begin(
+        &[],
+        &[
+            (
+                r#"IGNORECASE = 1; print "ABC" ~ /b/, "ABC" ~ "b", "ABC" !~ /b/"#,
+                "1 1 0",
+            ),
+            (
+                r#"for (i = 0; i < 4; i++) { IGNORECASE = i % 2; printf "%d", "A" ~ /a/ } print """#,
+                "0101",
+            ),
+            (
+                r#"IGNORECASE = "0"; print "A" ~ /a/; IGNORECASE = ""; print "A" ~ /a/"#,
+                "1\n0",
+            ),
+        ],
+    );
+    check_begin(
+        &["-v", "IGNORECASE=0"],
+        &[(r#"print "A" ~ /a/, IGNORECASE"#, "0 0")],
+    );
+    check_begin(
+        &["--traditional"],
+        &[(r#"IGNORECASE = 1; print "A" ~ /a/"#, "0")],
+    );
+}
+
+#[test]
+fn ignorecase_applies_to_regex_separators() {
+    for (program, input, expected) in [
+        (
+            r#"BEGIN { IGNORECASE = 1; FS = "x+" } { print NF, $2 }"#,
+            "aXbxc\n",
+            "3 b\n",
+        ),
+        (
+            r#"BEGIN { IGNORECASE = 1; FS = "[x]" } { print NF, $2 }"#,
+            "aXbxc\n",
+            "3 b\n",
+        ),
+        (
+            r#"BEGIN { IGNORECASE = 1; FPAT = "x" } { print NF, $1 }"#,
+            "aXbxc\n",
+            "2 X\n",
+        ),
+        (
+            // gawk prints `1 x`.
+            r#"BEGIN { FPAT = "x"; IGNORECASE = 1 } { print NF, $1 }"#,
+            "aXbxc\n",
+            "2 X\n",
+        ),
+        (
+            r#"BEGIN { IGNORECASE = 1; RS = "x+" } { print $1 RT }"#,
+            "aXbxc\n",
+            "aX\nbx\nc\n",
+        ),
+        (
+            r#"BEGIN { RS = "x+" } { IGNORECASE = NR == 1; print $1 }"#,
+            "axbXcXd\n",
+            "a\nb\ncXd\n",
+        ),
+    ] {
+        ucmd()
+            .arg(program)
+            .pipe_in(input)
+            .succeeds()
+            .stdout_only(expected);
+    }
+}
+
+#[test]
+fn ignorecase_does_not_apply_to_single_character_separators() {
+    for (program, expected) in [
+        (
+            r#"BEGIN { IGNORECASE = 1; FS = "x" } { print NF, $1 }"#,
+            "2 aXb\n",
+        ),
+        (
+            r#"BEGIN { IGNORECASE = 1; FS = "x"; RS = "" } { print NF, $1 }"#,
+            "2 aXb\n",
+        ),
+        (
+            r#"BEGIN { IGNORECASE = 1; RS = "x" } { print $1 }"#,
+            "aXb\nc\n",
+        ),
+    ] {
+        ucmd()
+            .arg(program)
+            .pipe_in("aXbxc\n")
+            .succeeds()
+            .stdout_only(expected);
+    }
+    ucmd()
+        .arg(r#"BEGIN { IGNORECASE = 1; FS = "é" } { print NF, $1 }"#)
+        .pipe_in("aÉbéc\n")
+        .succeeds()
+        .stdout_only("2 aÉb\n");
+}
+
+#[test]
+fn assigning_ignorecase_splits_the_current_record_first() {
+    ucmd()
+        .arg(
+            r#"BEGIN { FS = "x+" }
+            { IGNORECASE = 1; print NF; $0 = "cXd"; print NF; IGNORECASE = 0; print NF; $0 = $0; print NF }"#,
+        )
+        .pipe_in("aXb\n")
+        .succeeds()
+        .stdout_only("1\n2\n2\n1\n");
+}
+
+#[test]
+fn ignorecase_is_an_ordinary_variable_in_posix_and_traditional_modes() {
+    for mode in ["--posix", "--traditional"] {
+        for (program, expected) in [
+            (
+                r#"BEGIN { IGNORECASE["a"] = 1; for (k in IGNORECASE) print k, IGNORECASE[k] }"#,
+                "a 1\n",
+            ),
+            (
+                "function f(IGNORECASE) { return IGNORECASE + 1 } BEGIN { print f(4) }",
+                "5\n",
+            ),
+            (
+                "function IGNORECASE() { return 7 } BEGIN { print IGNORECASE() }",
+                "7\n",
+            ),
+            (
+                "BEGIN { print length(IGNORECASE), IGNORECASE + 0 }",
+                "0 0\n",
+            ),
+            (
+                r#"BEGIN { IGNORECASE = 1; print "A" ~ /a/, IGNORECASE }"#,
+                "0 1\n",
+            ),
+        ] {
+            ucmd()
+                .args(&[mode, program])
+                .succeeds()
+                .stdout_only(expected);
+        }
+        ucmd()
+            .args(&[
+                mode,
+                "-v",
+                "IGNORECASE=5",
+                r#"BEGIN { print IGNORECASE, "A" ~ /a/; IGNORECASE++; print IGNORECASE }"#,
+            ])
+            .succeeds()
+            .stdout_only("5 0\n6\n");
+    }
+}
+
+#[test]
+fn ignorecase_is_a_valid_namespace() {
+    ucmd()
+        .arg(r#"@namespace "IGNORECASE"; BEGIN { x = 1; print x }"#)
+        .succeeds()
+        .stdout_only("1\n");
+}
+
+#[test]
+fn ignorecase_is_a_special_variable_by_default() {
+    for (program, code, message) in [
+        (
+            r#"BEGIN { IGNORECASE["a"] = 1 }"#,
+            2,
+            "Attempted to use a scalar as an array value!",
+        ),
+        (
+            "function f(IGNORECASE) { return 1 } BEGIN { print f(4) }",
+            1,
+            "Expected to be a valid identifier.",
+        ),
+        (
+            "function IGNORECASE() { return 7 } BEGIN { print 1 }",
+            1,
+            "Expected to be a valid identifier.",
+        ),
+    ] {
+        ucmd()
+            .arg(program)
+            .fails_with_code(code)
+            .no_stdout()
+            .stderr_contains(message);
+    }
+}

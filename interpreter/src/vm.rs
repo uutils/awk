@@ -91,6 +91,14 @@ pub struct Interpreter<'a> {
     tasks: Thunderdome<Task<'a>>,
 }
 
+/// Settings that affect how text is matched and split.
+#[derive(Clone, Copy, Debug)]
+pub struct VmSettings {
+    pub mode: ExecMode,
+    // TODO: IGNORECASE also applies to string comparisons and `index`.
+    pub icase: bool,
+}
+
 /// Shared VM state accessed inside [`Interpreter::eval_loop`]. Grouped into a
 /// single struct so [`Ctx`] only needs two pointers (`&mut Task` and
 /// `&mut VmState`), keeping single-base-pointer addressing and low register
@@ -103,7 +111,7 @@ pub(crate) struct VmState<'a> {
     rs_regex: Option<Rc<AwkRegex>>,
     consts: Consts<'a>,
     pub(crate) io: IoTable,
-    pub(crate) mode: ExecMode,
+    pub(crate) settings: VmSettings,
     metadata: MetadataStore<AriadneSpan>,
 }
 
@@ -299,7 +307,7 @@ impl<'a> Interpreter<'a> {
                 rs_regex: None,
                 consts: code.consts,
                 io: IoTable::new(),
-                mode,
+                settings: VmSettings { mode, icase: false },
                 metadata,
             },
             tasks: Thunderdome::new(),
@@ -528,7 +536,7 @@ impl<'a> Interpreter<'a> {
             &val,
             &self.vm.symbols.rs,
             &mut self.vm.regexes,
-            self.vm.mode,
+            self.vm.settings.mode,
         );
         *self.vm.symbols.get_btin_mut(BuiltInVar::Fs) = val;
     }
@@ -554,7 +562,7 @@ impl<'a> Interpreter<'a> {
                     let place = usize::try_from(place).map_err(|_| {
                         InterpreterError::NegativeField(ctx.get_span(metadata), place)
                     })?;
-                    let val = match ctx.vm.record.get_val(place, ctx.vm.mode) {
+                    let val = match ctx.vm.record.get_val(place, ctx.vm.settings) {
                         Ok(val) => val,
                         Err(e) => {
                             return Err(InterpreterError::Regex(ctx.get_span_opt(metadata), e));
@@ -724,7 +732,7 @@ impl<'a> Interpreter<'a> {
 
                     ctx.vm
                         .record
-                        .write_field(val.clone(), place, &mut ctx.vm.symbols, ctx.vm.mode)
+                        .write_field(val.clone(), place, &mut ctx.vm.symbols, ctx.vm.settings)
                         .map_err(|e| InterpreterError::Regex(ctx.get_span_opt(metadata), e))?;
 
                     ctx.write_reg(dest, val);
@@ -986,10 +994,12 @@ impl<'a> Ctx<'_, 'a> {
         metadata: &[Option<MetaId>],
     ) -> Result<bool> {
         let pattern = self.get_val(rhs, tyr, metadata, Value::clone)?;
-        let mode = self.vm.mode;
-        let pattern = self.vm.regexes.resolve(&pattern, mode);
-        self.get_val(lhs, tyl, metadata, |lhs| lhs.matches_regex(&pattern, mode))?
-            .map_err(|e| InterpreterError::Regex(self.get_span_opt(metadata), e))
+        let settings = self.vm.settings;
+        let pattern = self.vm.regexes.resolve(&pattern, settings.mode);
+        self.get_val(lhs, tyl, metadata, |lhs| {
+            lhs.matches_regex(&pattern, settings)
+        })?
+        .map_err(|e| InterpreterError::Regex(self.get_span_opt(metadata), e))
     }
 
     /// Convenience wrapper to add errors from context metadata.
@@ -1090,7 +1100,7 @@ impl<'a> Ctx<'_, 'a> {
         let flush = stream.fill_with(|buf| {
             if matches!(fun, Command::Printf) {
                 let (fmt, args) = range.split_first().ok_or(FormatError::NoFormat)?;
-                return printf::format(&fmt.to_bytes(), args, self.vm.mode, buf);
+                return printf::format(&fmt.to_bytes(), args, self.vm.settings.mode, buf);
             }
             if range.is_empty() {
                 buf.extend_from_slice(self.vm.record.raw());
@@ -1218,7 +1228,7 @@ impl<'a> VmState<'a> {
     /// not a valid regex.
     fn sync_nf_read(&mut self) -> std::result::Result<Value<'a>, RegexError> {
         // Materialize fields if record is unsplit
-        self.record.nf(self.mode)
+        self.record.nf(self.settings)
     }
 
     /// Writes and triggers side-effects of built-in variables on write.
@@ -1228,14 +1238,11 @@ impl<'a> VmState<'a> {
         val: Value<'a>,
         span: AriadneSpan,
     ) -> Result<()> {
-        // A new FS, RS, FPAT or FIELDWIDTHS only applies from the next record on:
+        // A new FS, RS, FPAT, FIELDWIDTHS or IGNORECASE only applies from the next record on:
         // split the current record with the old settings before they change.
-        if matches!(
-            sys,
-            BuiltInVar::Fs | BuiltInVar::Rs | BuiltInVar::Fpat | BuiltInVar::Fieldwidths
-        ) {
+        if sys.forces_record_split() {
             self.record
-                .nf(self.mode)
+                .nf(self.settings)
                 .map_err(|e| InterpreterError::Regex(Some(span.clone()), e))?;
         }
         // Apply side effects before writing the value
@@ -1248,7 +1255,7 @@ impl<'a> VmState<'a> {
                 let n = usize::try_from(nf)
                     .map_err(|_| InterpreterError::NegativeNf(span.clone(), nf))?;
                 self.record
-                    .resize(n, &mut self.symbols, self.mode)
+                    .resize(n, &mut self.symbols, self.settings)
                     .map_err(|e| InterpreterError::Regex(Some(span), e))?;
                 return Ok(()); // auto-updated
             }
@@ -1257,7 +1264,7 @@ impl<'a> VmState<'a> {
                     &val,
                     &self.symbols.rs,
                     &mut self.regexes,
-                    self.mode,
+                    self.settings.mode,
                 );
             }
             BuiltInVar::Rs => {
@@ -1266,11 +1273,13 @@ impl<'a> VmState<'a> {
             }
             BuiltInVar::Fpat => self
                 .record
-                .enable_fpat_splitting(self.regexes.resolve(&val, self.mode)),
+                .enable_fpat_splitting(self.regexes.resolve(&val, self.settings.mode)),
             BuiltInVar::Fieldwidths => self
                 .record
                 .enable_fieldwidths_splitting(&val)
                 .map_err(|()| InterpreterError::InvalidFieldwidths(span))?,
+            // BUG(gawk): `FPAT` keeps the `IGNORECASE` it was set with, unlike `FS`.
+            BuiltInVar::Ignorecase => self.settings.icase = val.to_bool(),
             _ => {}
         }
         *self.symbols.get_btin_mut(sys) = val;

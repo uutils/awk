@@ -23,7 +23,10 @@ use parser::{BlobId, StaticInterner};
 use rc_vec::{RcVec, unique_rc::UniqRc};
 use smallvec::SmallVec;
 
-use crate::{ExecMode, vm::regex};
+use crate::{
+    ExecMode,
+    vm::{VmSettings, regex},
+};
 
 #[inline(always)]
 const fn likely(b: bool) -> bool {
@@ -154,6 +157,8 @@ struct AwkStrNum {
 pub struct AwkRegex {
     #[debug(skip)]
     automaton: OnceCell<Regex>,
+    #[debug(skip)]
+    icase_automaton: OnceCell<Regex>,
     src: Rc<AwkStr>,
 }
 
@@ -346,8 +351,12 @@ impl<'a> Value<'a> {
         }
     }
 
-    pub fn matches_regex(&self, pattern: &AwkRegex, mode: ExecMode) -> Result<bool, RegexError> {
-        self.0.matches_regex(pattern, mode)
+    pub fn matches_regex(
+        &self,
+        pattern: &AwkRegex,
+        settings: VmSettings,
+    ) -> Result<bool, RegexError> {
+        self.0.matches_regex(pattern, settings)
     }
 
     pub fn array_len(&self) -> Option<usize> {
@@ -493,11 +502,10 @@ impl<'a> AwkValue<'a> {
         }
     }
 
-    fn matches_regex(&self, pattern: &AwkRegex, mode: ExecMode) -> Result<bool, RegexError> {
+    fn matches_regex(&self, pattern: &AwkRegex, settings: VmSettings) -> Result<bool, RegexError> {
         let mut subject = Vec::with_capacity(self.string_size_hint());
         self.write_string(&mut subject);
-        // TODO: icase wiring
-        Ok(pattern.automaton(mode)?.is_match(&subject)?)
+        Ok(pattern.automaton(settings)?.is_match(&subject)?)
     }
 
     fn as_array(&mut self) -> Option<Rc<RefCell<ArrayMap<'a>>>> {
@@ -870,26 +878,32 @@ impl AwkRegex {
     pub fn new(source: RcVec<u8>) -> Self {
         Self {
             automaton: OnceCell::new(),
+            icase_automaton: OnceCell::new(),
             src: AwkStr::new_rc(RcVec::into_uniq_slice(source)).into(),
         }
     }
 
     /// Compiles the regex on first use.
-    pub fn automaton(&self, mode: ExecMode) -> Result<&Regex, RegexError> {
-        if let Some(regex) = self.automaton.get() {
+    pub fn automaton(&self, settings: VmSettings) -> Result<&Regex, RegexError> {
+        let slot = if settings.icase {
+            &self.icase_automaton
+        } else {
+            &self.automaton
+        };
+        if let Some(regex) = slot.get() {
             return Ok(regex);
         }
-        let regex = regex::automaton(self, mode, false)?;
-        Ok(self.automaton.get_or_init(|| regex))
+        let regex = regex::automaton(self, settings)?;
+        Ok(slot.get_or_init(|| regex))
     }
 
     /// Finds the first non-empty match in `haystack`.
     pub fn find_nonempty_match(
         &self,
         haystack: &[u8],
-        mode: ExecMode,
+        settings: VmSettings,
     ) -> Result<Option<Range<usize>>, RegexError> {
-        for m in self.automaton(mode)?.find_iter(haystack) {
+        for m in self.automaton(settings)?.find_iter(haystack) {
             let range: Range<usize> = m?.range().into();
             if !range.is_empty() {
                 return Ok(Some(range));

@@ -216,6 +216,10 @@ pub enum Token {
     RstartVariable,
     #[regex("(awk::)?RLENGTH", accept_operator)]
     RlengthVariable,
+    #[regex("(awk::)?IGNORECASE", |lex| {
+        parse_extension_variable(lex, "IGNORECASE", Token::IgnorecaseVariable)
+    })]
+    IgnorecaseVariable,
     #[regex("(awk::)?ENVIRON", accept_operator)]
     EnvironVariable,
     #[regex("(awk::)?PROCINFO", accept_operator)]
@@ -752,6 +756,15 @@ fn parse_uu_keyword(lex: &mut Lexer, other: Token) -> Token {
     } else {
         accept_expression(lex);
         other
+    }
+}
+
+fn parse_extension_variable(lex: &mut Lexer, name: &str, variable: Token) -> Token {
+    accept_operator(lex);
+    if lex.extras.posix_strict || lex.extras.traditional {
+        Token::Identifier(StaticInterner::intern_ident(name))
+    } else {
+        variable
     }
 }
 

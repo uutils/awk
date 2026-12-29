@@ -606,7 +606,7 @@ impl Interpreter<'_> {
             return Err(InterpreterError::Io(self.vm.span_opt_at(pc, metadata), err));
         }
 
-        let mode = Splitter::new(&self.vm.symbols.rs, self.vm.mode);
+        let mode = Splitter::new(&self.vm.symbols.rs, self.vm.settings.mode);
 
         if mode == Splitter::Paragraph && input.scan_start(mode) == 0 && skip_newlines(input) {
             self.vm.symbols.rt = Value::new_str(b"");
@@ -637,10 +637,12 @@ impl Interpreter<'_> {
             }
             Splitter::Regex => {
                 let re = self.vm.rs_regex.get_or_insert_with(|| {
-                    self.vm.regexes.resolve(&self.vm.symbols.rs, self.vm.mode)
+                    self.vm
+                        .regexes
+                        .resolve(&self.vm.symbols.rs, self.vm.settings.mode)
                 });
                 // A match touching the end may still grow.
-                match re.find_nonempty_match(data, self.vm.mode) {
+                match re.find_nonempty_match(data, self.vm.settings) {
                     Ok(m) => m
                         .filter(|m| eof || m.end < data.len())
                         .map(|m| (m.start, m.end)),
