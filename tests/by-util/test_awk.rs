@@ -3039,6 +3039,17 @@ fn paragraph_mode_follows_rs_changes_from_the_next_record() {
             "a©béc\nd\n\néé\n",
             "3\na©b|c\n3\n|\n",
         ),
+        // ...and so is a regex of one character, whichever is set first.
+        (
+            r#"BEGIN { RS = ""; FS = @/:/ } { print NF }"#,
+            "a:b\nc:d\n",
+            "3\n",
+        ),
+        (
+            r#"BEGIN { FS = @/:/; RS = "" } { print NF }"#,
+            "a:b\nc:d\n",
+            "3\n",
+        ),
     ];
     for (program, input, expected) in cases {
         ucmd()
@@ -4742,6 +4753,10 @@ fn split_on_a_regex() {
             (r#""a,,b,c", a, @/,+/"#, "3 1[a] 2[b] 3[c]"),
             (r#""a,b", a, /,/"#, "2 1[a] 2[b]"),
             (r#""a.b", a, /./"#, "4 1[] 2[] 3[] 4[]"),
+            (r#""a^b", a, /^/"#, "1 1[a^b]"),
+            (r#""a$b", a, /$/"#, "1 1[a$b]"),
+            (r#""a|b", a, /|/"#, "1 1[a|b]"),
+            (r#""aébéc", a, /é/"#, "3 1[a] 2[b] 3[c]"),
             (r#""a.b", a, "\\.""#, "2 1[a] 2[b]"),
             (r#""a12b", a, 12"#, "2 1[a] 2[b]"),
             (r#"" a b", a, / /"#, "3 1[] 2[a] 3[b]"),

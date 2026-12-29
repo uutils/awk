@@ -358,13 +358,15 @@ impl Record {
         mode: ExecMode,
     ) {
         self.split_mode = SplitMode::from_fs(fs, regexes, mode);
-        self.sync_rs_splitting(rs);
+        self.sync_rs_splitting(fs, rs);
     }
 
     /// Follows `RS` for the splitting mode: in paragraph mode (`RS = ""`) a
     /// newline also separates fields when `FS` is a single character.
-    pub fn sync_rs_splitting(&mut self, rs: &Value) {
-        if let SplitMode::FsSingleChar(c) | SplitMode::FsCharOrNewline(c) = self.split_mode {
+    pub fn sync_rs_splitting(&mut self, fs: &Value, rs: &Value) {
+        if let SplitMode::FsSingleChar(c) | SplitMode::FsCharOrNewline(c) = self.split_mode
+            && !fs.is_regex()
+        {
             self.split_mode = SplitMode::single_char(c, rs);
         }
     }
@@ -738,9 +740,11 @@ impl SplitMode {
     pub(crate) fn from_separator(sep: &Value, regexes: &mut RegexCache, mode: ExecMode) -> Self {
         match &*sep.to_bytes() {
             b"" => Self::FsFieldPerChar,
-            // `@/./` is any character, not a literal dot.
             // BUG(gawk): a variable set to `@/ /` splits like `" "`, unlike a literal `@/ /`.
-            _ if sep.is_regex() => Self::FsRegex(regexes.resolve(sep, mode)),
+            bytes if sep.is_regex() => match exactly_one_char(bytes) {
+                Some(c) if matches_only_itself(c) => Self::FsSingleChar(c),
+                _ => Self::FsRegex(regexes.resolve(sep, mode)),
+            },
             b" " => Self::FsWhitespace,
             bytes if let Some(c) = exactly_one_char(bytes) => Self::FsSingleChar(c),
             _ => Self::FsRegex(regexes.resolve(sep, mode)),
@@ -762,6 +766,11 @@ impl SplitMode {
             Self::FsSingleChar(c)
         }
     }
+}
+
+/// Letters are excluded because of `IGNORECASE`.
+fn matches_only_itself(c: char) -> bool {
+    c.is_ascii() && !c.is_ascii_alphabetic() && !r"\^$.[]|()*+?{}".contains(c)
 }
 
 trait SplitByExt {

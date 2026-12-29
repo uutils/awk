@@ -1301,7 +1301,7 @@ impl<'a> VmState<'a> {
             }
             BuiltInVar::Rs => {
                 self.rs_regex = None;
-                self.record.sync_rs_splitting(&val);
+                self.record.sync_rs_splitting(&self.symbols.fs, &val);
             }
             BuiltInVar::Fpat => self
                 .record
