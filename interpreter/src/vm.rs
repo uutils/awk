@@ -38,7 +38,7 @@ use thunderdome::Arena as Thunderdome;
 use crate::{
     AssignError, InterpreterError,
     builtins::{call_builtin, substitute_value},
-    io::IoTable,
+    io::{IoTable, Lookahead},
     ir::{
         Arg, ArgTy, BuiltInVar, Instruction, IxWidth, Label, PlaceTy, Reg, RegWidth, UserNonLocal,
         lower::{Bytecode, CodeGen},
@@ -111,8 +111,8 @@ pub(crate) struct VmState<'a> {
     pub(crate) regexes: RegexCache,
     /// Spare buffer for a new `$0`.
     pub(crate) subst_buf: StdVec<u8>,
-    /// Regex for the current `RS`, if it was needed; reset when `RS` is assigned.
-    rs_regex: Option<Rc<AwkRegex>>,
+    /// Regex for the current `RS` and its lookahead; reset when `RS` is assigned.
+    rs_regex: Option<(Rc<AwkRegex>, Lookahead)>,
     consts: Consts<'a>,
     pub(crate) io: IoTable,
     pub(crate) settings: VmSettings,
