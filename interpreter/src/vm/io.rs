@@ -6,6 +6,7 @@
 #[cfg(unix)]
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 use std::{
+    ffi::OsString,
     io, mem,
     num::NonZero,
     path::{Path, PathBuf},
@@ -35,10 +36,28 @@ pub enum FilePath {
     Path(PathBuf),
 }
 
+#[derive(Debug)]
+pub enum StreamSource {
+    File(FilePath),
+    Command(OsString),
+    Coprocess(OsString),
+}
+
+impl StreamSource {
+    fn new(name: &[u8], kind: StreamKind) -> Self {
+        match kind {
+            StreamKind::File if name == b"-" => Self::File(FilePath::Stdin),
+            StreamKind::File => Self::File(name.into()),
+            StreamKind::Command => Self::Command(os_string(name)),
+            StreamKind::Coprocess => Self::Coprocess(os_string(name)),
+        }
+    }
+}
+
 /// An I/O operation the VM hands to the driver.
 #[derive(Debug)]
 pub enum IoRequest {
-    Open { id: StreamId, source: FilePath },
+    Open { id: StreamId, source: StreamSource },
     Read { id: StreamId, buf: Vec<u8> },
     Write { id: StreamId, buf: Vec<u8> },
     Dependent(Box<[Self]>),
@@ -236,6 +255,8 @@ impl InputBuf {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StreamKind {
     File,
+    Command,
+    Coprocess,
 }
 
 pub type Waiters = SmallVec<[TaskId; 1]>;
@@ -476,11 +497,15 @@ impl From<&[u8]> for FilePath {
                 // the `is_positive` check.
                 Self::Fd(unsafe { NonZero::new_unchecked(n) })
             }
-            s => cfg_select! {
-                unix => Self::Path(OsStr::from_bytes(s).into()),
-                _ => Self::Path(String::from_utf8_lossy(s).into_owned().into()),
-            },
+            s => Self::Path(os_string(s).into()),
         }
+    }
+}
+
+fn os_string(bytes: &[u8]) -> OsString {
+    cfg_select! {
+        unix => OsStr::from_bytes(bytes).into(),
+        _ => String::from_utf8_lossy(bytes).into_owned().into(),
     }
 }
 
@@ -515,6 +540,12 @@ impl Interpreter<'_> {
 
     pub const fn current_input_stream(&self) -> Option<StreamId> {
         self.vm.io.current_input()
+    }
+
+    pub fn has_unflushed_prompt(&mut self) -> bool {
+        let stdout = self.vm.io.stdout();
+        let stdout = self.vm.io.get_mut(stdout);
+        stdout.flush == FlushBehavior::Line && !stdout.out.is_empty()
     }
 
     pub fn flush_one(&mut self) -> Option<IoRequest> {
@@ -702,11 +733,7 @@ impl Interpreter<'_> {
             }
             let id = ctx.vm.io.open_named(name, kind);
             self.park_reader(current, id);
-            let source = if name == b"-" {
-                FilePath::Stdin
-            } else {
-                name.into()
-            };
+            let source = StreamSource::new(name, kind);
             return Ok(Some(Signal::Suspend(IoRequest::Open { id, source })));
         };
 

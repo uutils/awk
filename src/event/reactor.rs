@@ -28,9 +28,11 @@ use std::{
 
 use interpreter::{
     TaskId,
-    io::{FilePath, IoRequest, LARGE_BLOCK_SIZE, StreamId},
+    io::{IoRequest, LARGE_BLOCK_SIZE, StreamId, StreamSource},
 };
 use parking_lot::Mutex;
+#[cfg(unix)]
+use polling::Event;
 use polling::{Events, Poller};
 
 use crate::event::{Completion, InputSource, IoDispatch, StreamMap, stdout};
@@ -52,6 +54,8 @@ pub struct ReactiveDispatch {
     blocking_buf: Vec<BlockingCompletion>,
     /// Workers hold a clone, so closing mid-read is safe.
     inputs: StreamMap<Arc<InputSource>>,
+    #[cfg(unix)]
+    pipe_reads: StreamMap<Vec<u8>>,
     stdout: StreamId,
     stderr: StreamId,
     /// Per-stream write queues so concurrent writes to stdout/stderr preserve
@@ -186,6 +190,8 @@ impl ReactiveDispatch {
             ready: VecDeque::new(),
             blocking_buf: Vec::new(),
             inputs,
+            #[cfg(unix)]
+            pipe_reads: StreamMap::default(),
             stdout,
             stderr,
             stdout_writes: WriteQueue::default(),
@@ -232,19 +238,43 @@ impl ReactiveDispatch {
         .detach();
     }
 
-    fn submit_open(&mut self, id: StreamId, path: FilePath) {
+    fn submit_open(&mut self, id: StreamId, source: StreamSource) {
+        let StreamSource::File(path) = source else {
+            // Only opening a file may block.
+            let res = InputSource::open(source).map(|(source, child)| {
+                self.inputs.insert(id, Arc::new(source));
+                child
+            });
+            self.ready.push_back(Completion::Open { stream: id, res });
+            return;
+        };
         self.blocking_inputs_in_flight += 1;
         self.spawn_blocking(move || {
-            let res = InputSource::open(path);
+            let res = InputSource::open_file(path);
             BlockingCompletion::Open { stream: id, res }
         });
     }
 
     fn submit_read(&mut self, id: StreamId, buf: Vec<u8>) {
-        self.blocking_inputs_in_flight += 1;
         let Some(source) = self.inputs.get(id).cloned() else {
             unreachable!("read on unregistered input stream {id:?}");
         };
+        #[cfg(unix)]
+        if let InputSource::Pipe(pipe) = &*source {
+            // SAFETY: the pipe is deleted from the poller before it is closed.
+            match unsafe { self.wake.reactor.add(pipe, Event::readable(id.slot())) } {
+                Ok(()) => {
+                    self.reactor_in_flight += 1;
+                    self.pipe_reads.insert(id, buf);
+                }
+                Err(err) => {
+                    let res = Err(err);
+                    self.ready.push_back(Completion::Read { stream: id, res });
+                }
+            }
+            return;
+        }
+        self.blocking_inputs_in_flight += 1;
         self.spawn_blocking(move || {
             let res = source.read(buf, LARGE_BLOCK_SIZE);
             BlockingCompletion::Read { stream: id, res }
@@ -299,7 +329,10 @@ impl ReactiveDispatch {
             match completion {
                 BlockingCompletion::Open { stream, res } => {
                     self.blocking_inputs_in_flight -= 1;
-                    let res = res.map(|source| self.inputs.insert(stream, Arc::new(source)));
+                    let res = res.map(|source| {
+                        self.inputs.insert(stream, Arc::new(source));
+                        None
+                    });
                     self.ready.push_back(Completion::Open { stream, res });
                 }
                 BlockingCompletion::Read { stream, res } => {
@@ -355,10 +388,33 @@ impl ReactiveDispatch {
     fn wait_reactor(&mut self, timeout: Option<Duration>) -> Result<()> {
         self.events.clear();
         match self.wake.reactor.wait(&mut self.events, timeout) {
-            Ok(_) => Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => Ok(()),
-            Err(err) => Err(err),
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
         }
+        #[cfg(unix)]
+        for event in self.events.iter() {
+            let Some((stream, buf)) = self.pipe_reads.take_slot(event.key) else {
+                continue;
+            };
+            self.reactor_in_flight -= 1;
+            let Some(source) = self.inputs.get(stream) else {
+                unreachable!("event on unregistered input stream {stream:?}");
+            };
+            let res = stop_polling(&self.wake.reactor, source)
+                // The pipe is ready and nobody else reads it, so this does not block.
+                .and_then(|()| source.read(buf, LARGE_BLOCK_SIZE));
+            self.ready.push_back(Completion::Read { stream, res });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn stop_polling(reactor: &Poller, source: &InputSource) -> Result<()> {
+    match source {
+        InputSource::Pipe(pipe) => reactor.delete(pipe),
+        InputSource::Stdin | InputSource::File(_) => Ok(()),
     }
 }
 
@@ -394,6 +450,17 @@ impl IoDispatch for ReactiveDispatch {
 
     fn unregister(&mut self, id: StreamId) {
         self.inputs.remove(id);
+    }
+
+    fn close_inputs(&mut self) {
+        #[cfg(unix)]
+        for (stream, _) in self.pipe_reads.0.drain(..).flatten() {
+            self.reactor_in_flight -= 1;
+            if let Some(source) = self.inputs.get(stream) {
+                let _ = stop_polling(&self.wake.reactor, source);
+            }
+        }
+        self.inputs = StreamMap::default();
     }
 
     fn submit(&mut self, req: IoRequest, task: Option<TaskId>) {

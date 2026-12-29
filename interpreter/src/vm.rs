@@ -983,18 +983,22 @@ impl<'a> Interpreter<'a> {
                     ctx = self.ctx(current);
                 }
                 Instruction::GetlineInput { .. } => todo!(),
-                Instruction::GetlineFile { dest, lhs, rhs, tyl, tyr } => {
+                Instruction::GetlineFile { dest, lhs, rhs, tyl, tyr }
+                | Instruction::GetlinePipe { dest, lhs, rhs, tyl, tyr }
+                | Instruction::GetlineCoproc { dest, lhs, rhs, tyl, tyr } => {
+                    let kind = match instr {
+                        Instruction::GetlineFile { .. } => StreamKind::File,
+                        Instruction::GetlinePipe { .. } => StreamKind::Command,
+                        _ => StreamKind::Coprocess,
+                    };
                     let place = tyl.map(|ty| Place::new(lhs, ty));
-                    let file = (rhs, tyr);
                     if let Some(sig) =
-                        self.step_getline(current, dest, place, file, StreamKind::File, metadata)?
+                        self.step_getline(current, dest, place, (rhs, tyr), kind, metadata)?
                     {
                         return Ok(sig);
                     }
                     ctx = self.ctx(current);
                 }
-                Instruction::GetlinePipe { .. } => todo!(),
-                Instruction::GetlineCoproc { .. } => todo!(),
             }
             ctx.ctx.program_counter += 1;
         }
