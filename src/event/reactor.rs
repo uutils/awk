@@ -28,12 +28,12 @@ use std::{
 
 use interpreter::{
     TaskId,
-    io::{IoRequest, LARGE_BLOCK_SIZE, StreamId},
+    io::{FilePath, IoRequest, LARGE_BLOCK_SIZE, StreamId},
 };
 use parking_lot::Mutex;
 use polling::{Events, Poller};
 
-use crate::event::{Completion, IoDispatch, read_chunk, stdin, stdout};
+use crate::event::{Completion, InputSource, IoDispatch, StreamMap, stdout};
 
 type QueuedWrite = (Vec<u8>, Option<TaskId>);
 
@@ -47,12 +47,11 @@ pub struct ReactiveDispatch {
     wake: Arc<ReactorWake>,
     events: Events,
     reactor_in_flight: usize,
-    blocking_reads_in_flight: usize,
+    blocking_inputs_in_flight: usize,
     ready: VecDeque<Completion>,
     blocking_buf: Vec<BlockingCompletion>,
-    /// Indexed by [`StreamId::slot`]. Workers hold a clone, so closing mid-read is safe.
-    stream_files: Vec<Option<(StreamId, Arc<File>)>>,
-    stdin: Option<StreamId>,
+    /// Workers hold a clone, so closing mid-read is safe.
+    inputs: StreamMap<Arc<InputSource>>,
     stdout: StreamId,
     stderr: StreamId,
     /// Per-stream write queues so concurrent writes to stdout/stderr preserve
@@ -92,6 +91,7 @@ impl ReactorWake {
 }
 
 enum BlockingCompletion {
+    Open { stream: StreamId, res: Result<InputSource> },
     Read { stream: StreamId, res: Result<Vec<u8>> },
     StdioWrite { out: StdioOut, result: WriteCompletion },
 }
@@ -170,6 +170,10 @@ impl WriteQueue {
 
 impl ReactiveDispatch {
     pub fn new(stdin: Option<StreamId>, stdout: StreamId, stderr: StreamId) -> Result<Self> {
+        let mut inputs = StreamMap::default();
+        if let Some(stdin) = stdin {
+            inputs.insert(stdin, Arc::new(InputSource::Stdin));
+        }
         Ok(Self {
             wake: Arc::new(ReactorWake {
                 reactor: Poller::new()?,
@@ -178,11 +182,10 @@ impl ReactiveDispatch {
             }),
             events: Events::with_capacity(INITIAL_EVENTS_CAPACITY),
             reactor_in_flight: 0,
-            blocking_reads_in_flight: 0,
+            blocking_inputs_in_flight: 0,
             ready: VecDeque::new(),
             blocking_buf: Vec::new(),
-            stream_files: Vec::new(),
-            stdin,
+            inputs,
             stdout,
             stderr,
             stdout_writes: WriteQueue::default(),
@@ -208,7 +211,7 @@ impl ReactiveDispatch {
     const fn has_blocking_in_flight(&self) -> bool {
         self.stdout_writes.is_in_flight()
             || self.stderr_writes.is_in_flight()
-            || self.blocking_reads_in_flight > 0
+            || self.blocking_inputs_in_flight > 0
     }
 
     #[inline]
@@ -229,26 +232,21 @@ impl ReactiveDispatch {
         .detach();
     }
 
+    fn submit_open(&mut self, id: StreamId, path: FilePath) {
+        self.blocking_inputs_in_flight += 1;
+        self.spawn_blocking(move || {
+            let res = InputSource::open(path);
+            BlockingCompletion::Open { stream: id, res }
+        });
+    }
+
     fn submit_read(&mut self, id: StreamId, buf: Vec<u8>) {
-        self.blocking_reads_in_flight += 1;
-        let file = if self.stdin == Some(id) {
-            None
-        } else {
-            let Some((_, file)) = self
-                .stream_files
-                .get(id.slot())
-                .and_then(|entry| entry.as_ref())
-                .filter(|(open, _)| *open == id)
-            else {
-                unreachable!("read on unregistered input stream {id:?}");
-            };
-            Some(Arc::clone(file))
+        self.blocking_inputs_in_flight += 1;
+        let Some(source) = self.inputs.get(id).cloned() else {
+            unreachable!("read on unregistered input stream {id:?}");
         };
         self.spawn_blocking(move || {
-            let res = match file {
-                Some(file) => read_chunk(&mut &*file, buf, LARGE_BLOCK_SIZE),
-                None => read_chunk(&mut stdin(), buf, LARGE_BLOCK_SIZE),
-            };
+            let res = source.read(buf, LARGE_BLOCK_SIZE);
             BlockingCompletion::Read { stream: id, res }
         });
     }
@@ -299,8 +297,13 @@ impl ReactiveDispatch {
         };
         for completion in completed.drain(..) {
             match completion {
+                BlockingCompletion::Open { stream, res } => {
+                    self.blocking_inputs_in_flight -= 1;
+                    let res = res.map(|source| self.inputs.insert(stream, Arc::new(source)));
+                    self.ready.push_back(Completion::Open { stream, res });
+                }
                 BlockingCompletion::Read { stream, res } => {
-                    self.blocking_reads_in_flight -= 1;
+                    self.blocking_inputs_in_flight -= 1;
                     self.ready.push_back(Completion::Read { stream, res });
                 }
                 BlockingCompletion::StdioWrite { out, result } => {
@@ -386,22 +389,16 @@ fn write_stdio_batch(writer: &mut impl Write, batch: WriteBatch) -> WriteComplet
 
 impl IoDispatch for ReactiveDispatch {
     fn register_file(&mut self, id: StreamId, file: File) {
-        let slot = id.slot();
-        if self.stream_files.len() <= slot {
-            self.stream_files.resize_with(slot + 1, || None);
-        }
-        debug_assert!(self.stream_files[slot].is_none());
-        self.stream_files[slot] = Some((id, Arc::new(file)));
+        self.inputs.insert(id, Arc::new(InputSource::File(file)));
     }
 
     fn unregister(&mut self, id: StreamId) {
-        if let Some(slot) = self.stream_files.get_mut(id.slot()) {
-            slot.take_if(|(open, _)| *open == id);
-        }
+        self.inputs.remove(id);
     }
 
     fn submit(&mut self, req: IoRequest, task: Option<TaskId>) {
         match req {
+            IoRequest::Open { id, source } => self.submit_open(id, source),
             IoRequest::Read { id, buf } => self.submit_read(id, buf),
             IoRequest::Write { id, buf } if id == self.stdout => {
                 self.submit_stdio_write(StdioOut::Stdout, buf, task);
