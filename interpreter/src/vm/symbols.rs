@@ -560,13 +560,23 @@ impl Record {
         Ok(())
     }
 
-    /// Gets access to the byte span of the `n`th field. Splits if unsplit.
+    /// Gets access to the byte span of the `n`th field. Splits if unsplit, except for `$0`.
     fn get_raw(&mut self, n: usize, settings: VmSettings) -> Result<Option<&[u8]>, RegexError> {
+        if n == 0 {
+            // An invalid regex is an error even if no field is read.
+            if let SplitMode::FsRegex(re) | SplitMode::Fpat(re) = &self.split_mode
+                && self.fields.is_empty()
+                && !self.raw.is_empty()
+            {
+                re.automaton(settings)?;
+            }
+            return Ok(Some(&self.raw));
+        }
         let span = self.split_fields_raw(settings)?.get(n).copied();
         Ok(span.and_then(|span| self.raw.get(span.ix())))
     }
 
-    /// Materializes the value of the `n`th field. Splits the fields if unsplit.
+    /// Materializes the value of the `n`th field. Splits the fields if unsplit, except for `$0`.
     pub fn get_val<'a>(&mut self, n: usize, settings: VmSettings) -> Result<Value<'a>, RegexError> {
         self.get_raw(n, settings).map(|val| match val {
             Some(val) => Value::new_string(val.into()),
@@ -972,5 +982,25 @@ mod tests {
         assert!(StaticInterner::resolve_ident(a.literal, |s| s.starts_with('@')));
         assert!(StaticInterner::resolve_ident(b.literal, |s| s == "@range1"));
         assert!(st.user_var_id(a).is_some());
+    }
+
+    #[test]
+    fn reading_the_record_does_not_split_it() {
+        let settings = VmSettings { mode: ExecMode::Uu, icase: false };
+        let regex = |src: &[u8]| Rc::new(AwkRegex::new(src.into()));
+        for (split_mode, nf) in [
+            (SplitMode::FsWhitespace, "2"),
+            (SplitMode::FsSingleChar(','), "2"),
+            (SplitMode::FsRegex(regex(b"[ ,]")), "3"),
+            (SplitMode::Fpat(regex(b"[a-z]")), "3"),
+        ] {
+            let mut record = Record { split_mode, ..Record::new() };
+            record.write_new().extend_from_slice(b"a b,c");
+
+            let val = record.get_val(0, settings).unwrap();
+            assert_eq!(val.to_string(), "a b,c");
+            assert_eq!(record.fields, []);
+            assert_eq!(record.nf(settings).unwrap().to_string(), nf);
+        }
     }
 }
