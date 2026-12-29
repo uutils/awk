@@ -4448,3 +4448,25 @@ fn invalid_sub_calls_fail() {
             .stderr_contains(stderr);
     }
 }
+
+#[test]
+fn whole_numbers_keep_every_digit_as_strings() {
+    for (number, expected) in [
+        ("-0", "0"),
+        ("-7", "-7"),
+        ("2^53 + 2", "9007199254740994"),
+        ("2^63 - 1024", "9223372036854774784"),
+        ("2^63", "9223372036854775808"),
+        ("-2^63", "-9223372036854775808"),
+        ("-2^63 - 2048", "-9223372036854777856"),
+        ("2^64", "18446744073709551616"),
+        ("1e30", "1000000000000000019884624838656"),
+    ] {
+        ucmd()
+            .arg(format!(
+                r#"BEGIN {{ n = {number}; print n; print n ""; a[n]; for (k in a) print k }}"#
+            ))
+            .succeeds()
+            .stdout_only(format!("{expected}\n{expected}\n{expected}\n"));
+    }
+}
