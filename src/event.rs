@@ -15,6 +15,7 @@ use std::{
     ffi::OsStr,
     fs::File,
     io::{self, IsTerminal, PipeReader, Read, Write, stderr},
+    mem,
     ops::ControlFlow,
     path::Path,
     process::{Child, Command, Stdio},
@@ -59,6 +60,11 @@ pub struct AwkRt<'a, 'b, D> {
     bc: Bytecode<'a>,
     queue: &'a [ArgQueueItem],
     main_task: TaskId,
+    idle_tasks: Vec<TaskId>,
+    file_started: bool,
+    file_rule: Option<&'static str>,
+    ending: bool,
+    exit_code: Option<ExitCode>,
     driver: D,
     diagnostics: DiagnosticStore,
     children: Vec<Child>,
@@ -111,6 +117,12 @@ pub trait TaskDriver {
 
     fn close_inputs(&mut self);
 
+    fn suspend_root(&mut self, _root: TaskId) {}
+
+    fn resume_root(&mut self) {}
+
+    fn wake_tasks(&mut self, _woken: Waiters) {}
+
     /// Drives all remaining spawned tasks to completion.
     fn join_tasks(&mut self) -> Result<CtrlSig>;
 
@@ -136,6 +148,8 @@ pub struct SyncDriver {
 /// injected in [`Self::dispatch`].
 pub struct AsyncDriver<E: IoDispatch> {
     ready: VecDeque<TaskId>,
+    suspended: Vec<TaskId>,
+    held: Vec<TaskId>,
     inflight_writes: usize,
     // TODO: use dyn when there is an io_uring engine.
     dispatch: E,
@@ -169,21 +183,32 @@ where
             bc,
             queue,
             main_task,
+            idle_tasks: Vec::new(),
+            file_started: false,
+            file_rule: None,
+            ending: false,
+            exit_code: None,
             driver,
             diagnostics,
             children: Vec::new(),
         }
     }
 
-    fn open_input_file(&mut self, file: File) {
-        let id = self.intrp.open_input_stream();
-        self.register_file(id, file);
+    fn start_input(&mut self, file: Option<File>) {
+        if let Some(file) = file {
+            let id = self.intrp.open_input_stream();
+            self.register_file(id, file);
+        } else {
+            self.intrp.select_stdin();
+        }
+        self.file_started = true;
     }
 
     fn close_current_input(&mut self) {
         if let Some(stream) = self.intrp.current_input_stream() {
             self.unregister(stream);
-            self.intrp.close_input_stream(stream);
+            let woken = self.intrp.close_input_stream(stream);
+            self.wake_tasks(woken);
         }
     }
 
@@ -298,33 +323,51 @@ where
         }
     }
 
-    /// Called by [`Self::rule_event_loop`] each time a file or stdin is processed. This is
+    /// Called by [`Self::next_input`] each time a file or stdin is processed. This is
     /// important since the VM must set some variables and handle I/O errors logic.
     #[must_use = "Handle file skipping"]
     pub fn begin_file_event_loop(
         &mut self,
         path: Option<&Path>,
-        res: Option<io::Error>,
+        file: io::Result<Option<File>>,
     ) -> Result<bool> {
         let code = self.bc.begin_file_code();
-        let open_res = self.intrp.begin_file_prelude(path, res, !code.is_empty());
-        match self.drive(code)? {
+        let (file, err) = match file {
+            Ok(file) => (file, None),
+            Err(err) => (None, Some(err)),
+        };
+        let open_res = self.intrp.begin_file_prelude(path, err, !code.is_empty());
+        match self.drive_file_rule("BEGINFILE", code)? {
             // Like gawk, BEGINFILE may skip a file that didn't open; if it doesn't, that's fatal.
-            CtrlSig::NextFile => Ok(true),
-            CtrlSig::End => open_res
-                .map(|()| false)
-                .map_err_context(|| {
-                    let path = path.unwrap_or(Path::new("-")).display();
-                    format!("cannot open file `{path}' for reading")
-                })
-                .map_err(|err| RtStop::Error(fatal(err))),
-            CtrlSig::Exit(code) => self.end_event_loop(EndCause::Exit(code)).map(|_| false),
+            CtrlSig::NextFile => {
+                if path.is_none() {
+                    self.close_stdin();
+                }
+                Ok(true)
+            }
+            CtrlSig::End => {
+                open_res
+                    .map_err_context(|| {
+                        let path = path.unwrap_or(Path::new("-")).display();
+                        format!("cannot open file `{path}' for reading")
+                    })
+                    .map_err(|err| RtStop::Error(fatal(err)))?;
+                self.start_input(file);
+                Ok(false)
+            }
+            CtrlSig::Exit(code) => {
+                // END may still read the file.
+                if open_res.is_ok() {
+                    self.start_input(file);
+                }
+                self.end_event_loop(EndCause::Exit(code)).map(|_| false)
+            }
             sig @ CtrlSig::Next => Err(misplaced_ctrl_sig(&sig, "BEGINFILE").into()),
         }
     }
 
     pub fn end_file_event_loop(&mut self) -> Result<()> {
-        match self.drive(self.bc.end_file_code())? {
+        match self.drive_file_rule("ENDFILE", self.bc.end_file_code())? {
             CtrlSig::End => Ok(()),
             CtrlSig::Exit(code) => self.end_event_loop(EndCause::Exit(code))?,
             sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
@@ -354,6 +397,8 @@ where
             }
         };
 
+        self.ending = true;
+        self.exit_code = code;
         let end_exited = match self.drive(self.bc.end_code())? {
             CtrlSig::Exit(end_code) => {
                 code = end_code.or(code).or(Some(EXIT_SUCCESS));
@@ -389,7 +434,14 @@ where
     /// Normal EOF drains prior tasks first; explicit `exit` aborts them and
     /// preserves its status unless overridden in END.
     pub fn end_event_loop(&mut self, cause: EndCause) -> Result<Infallible> {
-        let code = self.run_end(cause)?;
+        let code = match cause {
+            // The END rules read the input, and a file rule called `exit`.
+            EndCause::Exit(code) if self.ending => {
+                self.abort_tasks()?;
+                code.or(self.exit_code).or(Some(EXIT_SUCCESS))
+            }
+            _ => self.run_end(cause)?,
+        };
         // Unlike in the final flush, these errors are fatal.
         self.drain_writes()?;
         Err(RtStop::Exit(code))
@@ -408,47 +460,62 @@ where
             return Ok(());
         }
 
+        let mut more = self.file_started || self.next_input()?;
+        while more {
+            match self.drive(range.clone())? {
+                CtrlSig::End | CtrlSig::Next => {} // read next record & run rules
+                CtrlSig::NextFile => more = self.next_input()?,
+                CtrlSig::Exit(code) => self.end_event_loop(EndCause::Exit(code))?,
+            }
+        }
+        Ok(())
+    }
+
+    fn next_input(&mut self) -> Result<bool> {
+        let task = match self.idle_tasks.pop() {
+            Some(task) => task,
+            None => self.intrp.spawn(CodeRange::default()),
+        };
+        let main_task = mem::replace(&mut self.main_task, task);
+        self.suspend_root(main_task);
+
+        if mem::take(&mut self.file_started) {
+            self.close_current_input(); // close file before ENDFILE and opening next one
+            self.end_file_event_loop()?;
+        }
+        let more = self.start_next_file()?;
+        if !more {
+            self.intrp.end_input();
+        }
+
+        let task = mem::replace(&mut self.main_task, main_task);
+        self.idle_tasks.push(task);
+        self.resume_root();
+        Ok(more)
+    }
+
+    fn start_next_file(&mut self) -> Result<bool> {
         while let Some(item) = self.queue.split_off_first() {
-            match item {
-                ArgQueueItem::File(path) => match File::open(path) {
-                    Ok(file) => {
-                        if self.begin_file_event_loop(Some(path), None)? {
-                            continue;
-                        }
-                        self.open_input_file(file);
-                    }
-                    Err(err) => {
-                        self.begin_file_event_loop(Some(path), Some(err))?;
-                        continue; // it not returning an error here implies `Ok(true)`.
-                    }
-                },
-                ArgQueueItem::Stdio => {
-                    if self.begin_file_event_loop(None, None)? {
-                        self.close_stdin();
-                        continue;
-                    }
-                    self.intrp.select_stdin();
-                }
+            let (path, file) = match item {
+                ArgQueueItem::File(path) => (Some(path.as_ref()), File::open(path).map(Some)),
+                ArgQueueItem::Stdio => (None, Ok(None)),
                 ArgQueueItem::Assignment(KeyValue { .. }) => {
                     // TODO assign variable
                     continue;
                 }
+            };
+            if !self.begin_file_event_loop(path, file)? {
+                return Ok(true);
             }
-
-            loop {
-                match self.drive(range.clone())? {
-                    CtrlSig::End | CtrlSig::Next => {} // read next record & run rules
-                    CtrlSig::NextFile => break,        // clean-up & read next file
-                    CtrlSig::Exit(code) => {
-                        self.close_current_input();
-                        self.end_event_loop(EndCause::Exit(code))?;
-                    }
-                }
-            }
-            self.close_current_input(); // close file before ENDFILE and opening next one
-            self.end_file_event_loop()?;
         }
-        Ok(())
+        Ok(false)
+    }
+
+    fn drive_file_rule(&mut self, rule: &'static str, code: CodeRange) -> Result<CtrlSig> {
+        self.file_rule = Some(rule);
+        let sig = self.drive(code);
+        self.file_rule = None;
+        sig
     }
 }
 
@@ -506,6 +573,12 @@ impl TaskDriver for AwkRt<'_, '_, SyncDriver> {
                     _ => todo!(),
                 },
                 Ok(Signal::Terminal(t, None)) => return Ok(t),
+                Ok(Signal::NextInput) => {
+                    if let Some(rule) = self.file_rule {
+                        return Err(EventError::MisplacedCtrlSig { stmt: "getline", rule }.into());
+                    }
+                    self.next_input()?;
+                }
                 Ok(Signal::Yield) => {} // no-op
                 Err(err) => return self.report(&err),
                 Ok(Signal::Spawn(_) | Signal::Wait | Signal::Terminal(_, Some(_))) => {
@@ -593,6 +666,26 @@ impl<E: IoDispatch> TaskDriver for AwkRt<'_, '_, AsyncDriver<E>> {
         self.driver.dispatch.close_inputs();
     }
 
+    fn suspend_root(&mut self, root: TaskId) {
+        self.driver.suspended.push(root);
+        for task in mem::take(&mut self.driver.ready) {
+            self.driver.wake(task);
+        }
+    }
+
+    fn resume_root(&mut self) {
+        self.driver.suspended.pop();
+        for task in mem::take(&mut self.driver.held) {
+            self.driver.wake(task);
+        }
+    }
+
+    fn wake_tasks(&mut self, woken: Waiters) {
+        for task in woken {
+            self.driver.wake(task);
+        }
+    }
+
     fn join_tasks(&mut self) -> Result<CtrlSig> {
         while let Some(task) = self.next_live_task()? {
             // `Break(End)` is a reported, recoverable error: keep draining.
@@ -606,6 +699,7 @@ impl<E: IoDispatch> TaskDriver for AwkRt<'_, '_, AsyncDriver<E>> {
 
     fn abort_tasks(&mut self) -> io::Result<()> {
         self.driver.ready.clear();
+        self.driver.held.clear();
         self.intrp.abort_live_tasks()
     }
 
@@ -664,13 +758,23 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
                     self.driver.ready.push_back(child);
                     continue;
                 }
+                Signal::NextInput => {
+                    let Some(rule) = self.file_rule else {
+                        self.next_input()?;
+                        continue;
+                    };
+                    if task == self.main_task {
+                        return Err(EventError::MisplacedCtrlSig { stmt: "getline", rule }.into());
+                    }
+                    self.driver.held.push(task);
+                }
                 // Parked inside the VM until its target finishes or its stream read completes.
                 Signal::Wait => {}
                 Signal::Yield => self.driver.ready.push_back(task),
                 Signal::Terminal(sig, woken) => {
                     let woke_waiter = woken.is_some();
                     if let Some(waiter) = woken {
-                        self.driver.ready.push_back(waiter);
+                        self.driver.wake(waiter);
                     }
                     if !matches!(sig, CtrlSig::End) {
                         break Ok(sig);
@@ -706,16 +810,16 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
             Completion::Write { stream, task, res } => {
                 self.driver.inflight_writes -= 1;
                 if let Some(woken) = self.intrp.complete_write(task, stream, res)? {
-                    self.driver.ready.push_back(woken);
+                    self.driver.wake(woken);
                 }
             }
             Completion::Open { stream, res } => {
                 let woken = self.complete_open(stream, res);
-                self.driver.ready.extend(woken);
+                self.wake_tasks(woken);
             }
             Completion::Read { stream, res } => {
                 let woken = self.complete_read(stream, res);
-                self.driver.ready.extend(woken);
+                self.wake_tasks(woken);
             }
         }
         Ok(())
@@ -781,8 +885,18 @@ impl<E: IoDispatch> AsyncDriver<E> {
     pub const fn new(dispatch: E) -> Self {
         Self {
             ready: VecDeque::new(),
+            suspended: Vec::new(),
+            held: Vec::new(),
             inflight_writes: 0,
             dispatch,
+        }
+    }
+
+    fn wake(&mut self, task: TaskId) {
+        if self.suspended.contains(&task) {
+            self.held.push(task);
+        } else {
+            self.ready.push_back(task);
         }
     }
 

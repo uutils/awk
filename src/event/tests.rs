@@ -299,7 +299,7 @@ fn task_calling_nextfile_while_awaited_by_root_consumes_its_join() {
             ENDFILE { join(t) }
         "#;
     with_async_rt(src, true, MockDispatch::default(), |rt, dispatch| {
-        assert!(rt.begin_file_event_loop(None, None).unwrap());
+        assert!(rt.begin_file_event_loop(None, Ok(None)).unwrap());
         assert_eq!(dispatch.0.borrow().submitted, Vec::<Vec<u8>>::new());
 
         rt.main_task
@@ -330,7 +330,7 @@ fn abandoning_root_mid_io_keeps_background_io_in_flight_and_ignores_late_complet
         "#;
     with_async_rt(src, true, MockDispatch::default(), |rt, dispatch| {
         let old_main = rt.main_task;
-        assert!(rt.begin_file_event_loop(None, None).unwrap());
+        assert!(rt.begin_file_event_loop(None, Ok(None)).unwrap());
         assert_ne!(rt.main_task, old_main);
         assert_eq!(
             rt.driver.inflight_writes, 2,
@@ -370,7 +370,7 @@ fn sibling_waiter_receives_unassigned_after_nextfile() {
             ENDFILE { join(w) }
         "#;
     with_async_rt(src, true, MockDispatch::default(), |rt, dispatch| {
-        assert!(rt.begin_file_event_loop(None, None).unwrap());
+        assert!(rt.begin_file_event_loop(None, Ok(None)).unwrap());
         rt.end_file_event_loop().unwrap();
         assert_eq!(dispatch.0.borrow().submitted, vec![b"w:[]\n".to_vec()]);
     });

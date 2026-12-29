@@ -247,6 +247,8 @@ pub enum Signal {
     /// [`Interpreter::complete_read`], or pending on another task, indirectly
     /// woken by [`Self::Terminal`] with a `Some(waiter)`.
     Wait,
+    /// The task needs the next input file.
+    NextInput,
     /// The task has forfeited its execution turn. The driver may park another
     /// one, or keep polling this if there are no other ready tasks.
     Yield,
@@ -982,7 +984,13 @@ impl<'a> Interpreter<'a> {
                     }
                     ctx = self.ctx(current);
                 }
-                Instruction::GetlineInput { .. } => todo!(),
+                Instruction::GetlineInput { dest, lhs, tyl } => {
+                    let place = tyl.map(|ty| Place::new(lhs, ty));
+                    if let Some(sig) = self.step_getline(current, dest, place, None, metadata)? {
+                        return Ok(sig);
+                    }
+                    ctx = self.ctx(current);
+                }
                 Instruction::GetlineFile { dest, lhs, rhs, tyl, tyr }
                 | Instruction::GetlinePipe { dest, lhs, rhs, tyl, tyr }
                 | Instruction::GetlineCoproc { dest, lhs, rhs, tyl, tyr } => {
@@ -992,9 +1000,8 @@ impl<'a> Interpreter<'a> {
                         _ => StreamKind::Coprocess,
                     };
                     let place = tyl.map(|ty| Place::new(lhs, ty));
-                    if let Some(sig) =
-                        self.step_getline(current, dest, place, (rhs, tyr), kind, metadata)?
-                    {
+                    let named = Some((rhs, tyr, kind));
+                    if let Some(sig) = self.step_getline(current, dest, place, named, metadata)? {
                         return Ok(sig);
                     }
                     ctx = self.ctx(current);

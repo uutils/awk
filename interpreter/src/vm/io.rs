@@ -269,6 +269,7 @@ pub(crate) struct IoTable {
     stdout: StreamId,
     stderr: StreamId,
     current_input: Option<StreamId>,
+    input_ended: bool,
     read_size: usize,
 }
 
@@ -364,6 +365,7 @@ impl IoTable {
             stdout,
             stderr,
             current_input: None,
+            input_ended: false,
             read_size: DEFAULT_BLOCK_SIZE,
         }
     }
@@ -509,7 +511,7 @@ fn os_string(bytes: &[u8]) -> OsString {
     }
 }
 
-impl Interpreter<'_> {
+impl<'a> Interpreter<'a> {
     /// A bit dirty, but does the trick.
     pub fn set_stdout_tty(&mut self, is_a_tty: bool) {
         let flush = if is_a_tty {
@@ -568,8 +570,14 @@ impl Interpreter<'_> {
         self.vm.io.open_input()
     }
 
-    pub fn close_input_stream(&mut self, id: StreamId) {
+    pub fn close_input_stream(&mut self, id: StreamId) -> Waiters {
+        let waiters = self.wake_readers(id);
         self.vm.io.close_input(id);
+        waiters
+    }
+
+    pub const fn end_input(&mut self) {
+        self.vm.io.input_ended = true;
     }
 
     /// Pushes a completion result for a read operation of the given stream to
@@ -715,10 +723,39 @@ impl Interpreter<'_> {
         current: TaskId,
         dest: Reg,
         place: Option<Place>,
-        (name, ty): (Arg, ArgTy),
-        kind: StreamKind,
+        named: Option<(Arg, ArgTy, StreamKind)>,
         metadata: &[Option<MetaId>],
     ) -> crate::vm::Result<Option<Signal>> {
+        let store = |record: &mut Record, data: &[u8]| {
+            if place.is_none() {
+                record.replace(data);
+            }
+            place.map(|place| (place, Value::new_input_string(data.into())))
+        };
+        let Some((name, ty, kind)) = named else {
+            let step = match self.vm.io.current_input() {
+                Some(id) => self.step_input(current, id, metadata, store)?,
+                None => InputStep::Eof,
+            };
+            if matches!(step, InputStep::Eof) && !self.vm.io.input_ended {
+                return Ok(Some(Signal::NextInput));
+            }
+            match step {
+                InputStep::Record(_) => {
+                    self.vm.symbols.nr.increment();
+                    self.vm.symbols.fnr.increment();
+                }
+                // Go on with the next file, or a loop over a directory never ends.
+                InputStep::Failed(_) => {
+                    if let Some(id) = self.vm.io.current_input() {
+                        self.vm.io.get_mut(id).input.eof = true;
+                    }
+                }
+                InputStep::Eof | InputStep::Park(_) => {}
+            }
+            return self.finish_getline(current, dest, step, metadata);
+        };
+
         let mut ctx = self.ctx(current);
         let name = ctx.get_val(name, ty, metadata, Value::clone)?;
         let name = &*name.to_bytes();
@@ -737,12 +774,20 @@ impl Interpreter<'_> {
             return Ok(Some(Signal::Suspend(IoRequest::Open { id, source })));
         };
 
-        let step = self.step_input(current, id, metadata, |record, data| {
-            if place.is_none() {
-                record.replace(data);
-            }
-            place.map(|place| (place, Value::new_input_string(data.into())))
-        })?;
+        let step = self.step_input(current, id, metadata, store)?;
+        if matches!(step, InputStep::Failed(_)) && self.vm.io.get_mut(id).input.opening {
+            self.vm.io.remove_named(name, id);
+        }
+        self.finish_getline(current, dest, step, metadata)
+    }
+
+    fn finish_getline(
+        &mut self,
+        current: TaskId,
+        dest: Reg,
+        step: InputStep<Option<(Place, Value<'a>)>>,
+        metadata: &[Option<MetaId>],
+    ) -> crate::vm::Result<Option<Signal>> {
         let ret = match step {
             InputStep::Record(var) => {
                 if let Some((place, val)) = var {
@@ -754,9 +799,6 @@ impl Interpreter<'_> {
             InputStep::Eof => 0,
             InputStep::Failed(err) => {
                 self.vm.symbols.errno = Value::new_string(strip_errno(&err).as_bytes().into());
-                if self.vm.io.get_mut(id).input.opening {
-                    self.vm.io.remove_named(name, id);
-                }
                 -1
             }
             InputStep::Park(sig) => return Ok(Some(sig)),
