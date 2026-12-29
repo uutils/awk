@@ -325,6 +325,7 @@ pub struct Extra {
     ctx: Context,
     posix_strict: bool,
     gnu_strict: bool,
+    traditional: bool,
     encoding: LocaleEncoding,
 }
 
@@ -355,15 +356,27 @@ pub enum LexingError {
 }
 
 impl Token {
-    pub fn lex(source: &[u8], posix_strict: bool, gnu_strict: bool) -> Lexer<'_> {
+    pub fn lex(
+        source: &[u8],
+        posix_strict: bool,
+        gnu_strict: bool,
+        traditional: bool,
+    ) -> Lexer<'_> {
         assert!(source.len() < u32::MAX as usize - 1);
-        Self::lex_with_encoding(source, posix_strict, gnu_strict, LocaleEncoding::detect())
+        Self::lex_with_encoding(
+            source,
+            posix_strict,
+            gnu_strict,
+            traditional,
+            LocaleEncoding::detect(),
+        )
     }
 
     pub fn lex_with_encoding(
         source: &[u8],
         posix_strict: bool,
         gnu_strict: bool,
+        traditional: bool,
         encoding: LocaleEncoding,
     ) -> Lexer<'_> {
         Lexer::with_extras(
@@ -372,6 +385,7 @@ impl Token {
                 ctx: Context::AcceptExpression,
                 posix_strict,
                 gnu_strict,
+                traditional,
                 encoding,
             },
         )
