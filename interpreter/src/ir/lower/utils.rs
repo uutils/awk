@@ -314,6 +314,8 @@ pub(super) enum RtType {
     Regex,
     Array,
     Any,
+    /// An argument of a user function, which types an untyped variable for the caller too.
+    Shared,
 }
 
 // Thin newtype wrapper is dependency-injected an will only implement IntoIterator.

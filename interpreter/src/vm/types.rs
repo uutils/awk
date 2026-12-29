@@ -54,7 +54,9 @@ enum AwkValue<'a> {
     Array(Rc<RefCell<ArrayMap<'a>>>),
     Bool(AwkBool),
     Int(AwkInt),
-    Untyped,
+    /// A variable that was never used. If it was passed to a function, the cell is shared
+    /// with the parameter, and the first use of either gives both a type.
+    Untyped(Option<Rc<OnceCell<Self>>>),
     Unassigned,
     /// The keys a `for (k in a)` loop visits. Only ever held in a register.
     Keys(Rc<[Value<'a>]>),
@@ -224,7 +226,7 @@ impl<'a> Value<'a> {
 
     #[inline(always)]
     pub const fn new_untyped() -> Self {
-        Self(AwkValue::Untyped)
+        Self(AwkValue::Untyped(None))
     }
 
     #[inline(always)]
@@ -291,9 +293,18 @@ impl<'a> Value<'a> {
         self.0.array_context().map(Self::from_ref_mut)
     }
 
+    /// Clones the value for a parameter, which gets its type along with `self` if untyped.
     #[inline(always)]
-    pub const fn type_of(&self) -> Self {
-        Self(self.0.type_of())
+    pub(crate) fn share(&mut self) -> Self {
+        if let AwkValue::Untyped(cell @ None) = &mut self.0 {
+            *cell = Some(Rc::default());
+        }
+        self.clone()
+    }
+
+    #[inline(always)]
+    pub fn type_of(&self) -> Self {
+        Self(self.0.settled().type_of())
     }
 
     #[inline(always)]
@@ -363,8 +374,8 @@ impl<'a> Value<'a> {
         self.0.array_len()
     }
 
-    pub const fn is_array(&self) -> bool {
-        matches!(self, Self(AwkValue::Array(_)))
+    pub fn is_array(&self) -> bool {
+        matches!(self.0.settled(), AwkValue::Array(_))
     }
 
     pub fn array_insert(&mut self, key: Vec<u8>, val: Self) -> Option<()> {
@@ -381,6 +392,10 @@ impl<'a> Value<'a> {
 
     pub fn get_array_elem(&mut self, key: &[u8]) -> Option<Self> {
         self.0.get_array_elem(key)
+    }
+
+    pub fn share_array_elem(&mut self, key: &[u8]) -> Option<Self> {
+        self.0.share_array_elem(key)
     }
 
     pub fn has_array_elem(&mut self, key: &[u8]) -> Option<bool> {
@@ -418,7 +433,7 @@ impl<'a> AwkValue<'a> {
                 | Self::Str(_)
                 | Self::Bool(_)
                 | Self::Int(_)
-                | Self::Untyped
+                | Self::Untyped(None)
                 | Self::Unassigned
         )
     }
@@ -428,7 +443,10 @@ impl<'a> AwkValue<'a> {
     #[inline(always)]
     fn scalar_context(&mut self) -> Option<&mut Self> {
         match self {
-            Self::Untyped => *self = Self::Unassigned,
+            Self::Untyped(None) => *self = Self::Unassigned,
+            Self::Untyped(Some(_)) => {
+                return self.settle_shared(|| Self::Unassigned).scalar_context();
+            }
             Self::Array(_) => return None,
             _ => {}
         }
@@ -438,11 +456,32 @@ impl<'a> AwkValue<'a> {
     #[inline(always)]
     fn array_context(&mut self) -> Option<&mut Self> {
         match self {
-            Self::Untyped => *self = Self::empty_array(),
+            Self::Untyped(None) => *self = Self::empty_array(),
+            Self::Untyped(Some(_)) => {
+                return self.settle_shared(Self::empty_array).array_context();
+            }
             Self::Array(_) => {}
             _ => return None,
         }
         Some(self)
+    }
+
+    /// Gives a shared untyped value its type: `default` if this is the first use.
+    #[cold]
+    fn settle_shared(&mut self, default: impl FnOnce() -> Self) -> &mut Self {
+        if let Self::Untyped(Some(cell)) = self {
+            let val = cell.get_or_init(default).clone();
+            *self = val;
+        }
+        self
+    }
+
+    /// The type a shared untyped value has by now, or `self`.
+    fn settled(&self) -> &Self {
+        match self {
+            Self::Untyped(Some(cell)) if let Some(val) = cell.get() => val,
+            _ => self,
+        }
     }
 
     pub fn empty_array() -> Self {
@@ -516,7 +555,7 @@ impl<'a> AwkValue<'a> {
     }
 
     fn array_len(&self) -> Option<usize> {
-        if let Self::Array(arr) = self {
+        if let Self::Array(arr) = self.settled() {
             Some(arr.borrow().len())
         } else {
             None
@@ -542,10 +581,19 @@ impl<'a> AwkValue<'a> {
     /// exist creates it, uninitialized.
     fn get_array_elem(&mut self, key: &[u8]) -> Option<Value<'a>> {
         self.as_array().map(|arr| {
+            let mut arr = arr.borrow_mut();
+            let elem = arr.entry_ref(key).or_insert_with(Value::new_untyped);
+            Value(elem.0.settled().clone())
+        })
+    }
+
+    /// Like [`Self::get_array_elem`], but for an element passed to a function.
+    fn share_array_elem(&mut self, key: &[u8]) -> Option<Value<'a>> {
+        self.as_array().map(|arr| {
             arr.borrow_mut()
                 .entry_ref(key)
                 .or_insert_with(Value::new_untyped)
-                .clone()
+                .share()
         })
     }
 
@@ -627,7 +675,7 @@ impl<'a> AwkValue<'a> {
             Self::StrNum(_) => b"strnum",
             Self::Regex(_) => b"regexp",
             Self::Array(_) => b"array",
-            Self::Untyped | Self::Keys(_) => b"untyped",
+            Self::Untyped(_) | Self::Keys(_) => b"untyped",
             Self::Unassigned => b"unassigned",
         };
         Self::Str(AwkStr::new(name))
@@ -709,7 +757,7 @@ impl AwkValue<'_> {
                     | Self::Int(_)
                     | Self::Bool(_)
                     | Self::StrNum(_)
-                    | Self::Untyped
+                    | Self::Untyped(_)
                     | Self::Unassigned
             )
         };
@@ -733,10 +781,14 @@ impl PartialEq for AwkValue<'_> {
             (&Self::Int(AwkInt(f)), &Self::Bool(AwkBool(b)))
             | (&Self::Bool(AwkBool(b)), &Self::Int(AwkInt(f))) => b && f == 1,
             // An uninitialized value compares as 0 against a number
-            (Self::Untyped | Self::Unassigned, Self::Float(_) | Self::Int(_) | Self::Bool(_))
-            | (Self::Float(_) | Self::Int(_) | Self::Bool(_), Self::Untyped | Self::Unassigned) => {
-                self.to_num() == other.to_num()
-            }
+            (
+                Self::Untyped(_) | Self::Unassigned,
+                Self::Float(_) | Self::Int(_) | Self::Bool(_),
+            )
+            | (
+                Self::Float(_) | Self::Int(_) | Self::Bool(_),
+                Self::Untyped(_) | Self::Unassigned,
+            ) => self.to_num() == other.to_num(),
             _ if self.is_numeric_against_strnum(other) => self.to_num() == other.to_num(),
             // String-based comparisons
             _ if let (Some(lhs), Some(rhs)) = (self.as_str(), other.as_str()) => lhs == rhs,
@@ -759,10 +811,14 @@ impl PartialEq for AwkValue<'_> {
                 (if b { b"1" } else { b"0" }) == s
             }
             // True on empty string value.
-            (Self::Untyped | Self::Unassigned, _) if let Some(s) = other.as_str() => s.is_empty(),
-            (_, Self::Untyped | Self::Unassigned) if let Some(s) = self.as_str() => s.is_empty(),
-            (Self::Untyped | Self::Unassigned, Self::Untyped | Self::Unassigned) => true,
-            (Self::Untyped | Self::Unassigned, _) | (_, Self::Untyped | Self::Unassigned) => false,
+            (Self::Untyped(_) | Self::Unassigned, _) if let Some(s) = other.as_str() => {
+                s.is_empty()
+            }
+            (_, Self::Untyped(_) | Self::Unassigned) if let Some(s) = self.as_str() => s.is_empty(),
+            (Self::Untyped(_) | Self::Unassigned, Self::Untyped(_) | Self::Unassigned) => true,
+            (Self::Untyped(_) | Self::Unassigned, _) | (_, Self::Untyped(_) | Self::Unassigned) => {
+                false
+            }
             (Self::Array(_), _) | (_, Self::Array(_)) => {
                 panic!("Attempted to use array in scalar context!")
             }
@@ -786,10 +842,14 @@ impl PartialOrd for AwkValue<'_> {
             (&Self::Bool(AwkBool(b)), Self::Float(AwkNum(f))) => (b as usize as f64).partial_cmp(f),
             (&Self::Int(AwkInt(n)), &Self::Bool(AwkBool(b))) => n.partial_cmp(&(b as i32)),
             (&Self::Bool(AwkBool(b)), Self::Int(AwkInt(f))) => (b as i32).partial_cmp(f),
-            (Self::Untyped | Self::Unassigned, Self::Float(_) | Self::Int(_) | Self::Bool(_))
-            | (Self::Float(_) | Self::Int(_) | Self::Bool(_), Self::Untyped | Self::Unassigned) => {
-                self.to_num().partial_cmp(&other.to_num())
-            }
+            (
+                Self::Untyped(_) | Self::Unassigned,
+                Self::Float(_) | Self::Int(_) | Self::Bool(_),
+            )
+            | (
+                Self::Float(_) | Self::Int(_) | Self::Bool(_),
+                Self::Untyped(_) | Self::Unassigned,
+            ) => self.to_num().partial_cmp(&other.to_num()),
             _ if self.is_numeric_against_strnum(other) => {
                 self.to_num().partial_cmp(&other.to_num())
             }
@@ -815,16 +875,16 @@ impl PartialOrd for AwkValue<'_> {
             (_, &Self::Bool(AwkBool(b))) if let Some(s) = self.as_str() => {
                 s.as_ref().partial_cmp(if b { b"1" } else { b"0" })
             }
-            (Self::Untyped | Self::Unassigned, _) if let Some(s) = other.as_str() => {
+            (Self::Untyped(_) | Self::Unassigned, _) if let Some(s) = other.as_str() => {
                 b"".as_ref().partial_cmp(s)
             }
-            (_, Self::Untyped | Self::Unassigned) if let Some(s) = self.as_str() => {
+            (_, Self::Untyped(_) | Self::Unassigned) if let Some(s) = self.as_str() => {
                 s.as_ref().partial_cmp(b"")
             }
             (Self::Array(_), _) | (_, Self::Array(_)) => {
                 panic!("Attempted to use array in scalar context!")
             }
-            (Self::Untyped | Self::Unassigned, Self::Untyped | Self::Unassigned) => {
+            (Self::Untyped(_) | Self::Unassigned, Self::Untyped(_) | Self::Unassigned) => {
                 b"".partial_cmp(b"")
             }
             // Copying comparisons
@@ -864,9 +924,10 @@ impl Display for AwkValue<'_> {
             AwkValue::StrNum(s) => write!(f, "{}", String::from_utf8_lossy(&s.str)),
             AwkValue::Regex(s) => write!(f, "/{}/", String::from_utf8_lossy(s)),
             &AwkValue::Bool(AwkBool(b)) => write!(f, "{}", b as usize),
-            AwkValue::Array(_) | AwkValue::Untyped | AwkValue::Unassigned | AwkValue::Keys(_) => {
-                Ok(())
-            }
+            AwkValue::Array(_)
+            | AwkValue::Untyped(_)
+            | AwkValue::Unassigned
+            | AwkValue::Keys(_) => Ok(()),
         }
     }
 }

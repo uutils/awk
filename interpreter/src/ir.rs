@@ -76,6 +76,8 @@ pub enum Instruction {
     CopyP { dest: Reg, arg: Arg, ty: ArgTy },
     CopyS { dest: Reg, arg: Arg, ty: ArgTy },
     CopyA { dest: Reg, arg: Arg, ty: PlaceTy },
+    // `CopyP` of a user variable passed to a function.
+    Share { dest: Reg, arg: Arg, ty: PlaceTy },
     DeleteA { arg: Arg, ty: PlaceTy },
 
     // Binary operations
@@ -101,6 +103,8 @@ pub enum Instruction {
     StoreF { dest: Reg, src: Arg, arg: Arg, ty: ArgTy, tys: ArgTy },
     Insert { dest: Reg, lhs: Arg, rhs: Arg, start: Reg, end: Reg, tyl: PlaceTy, tyr: ArgTy },
     IndexS { dest: Reg, arg: Arg, start: Reg, end: Reg, ty: PlaceTy },
+    // `IndexS` of an element passed to a function.
+    ShareElem { dest: Reg, arg: Arg, start: Reg, end: Reg, ty: PlaceTy },
     InA { dest: Reg, arg: Arg, start: Reg, end: Reg, ty: PlaceTy },
     IndexA { dest: Reg, arg: Arg, start: Reg, end: Reg, ty: PlaceTy },
     DeleteP { arg: Arg, start: Reg, end: Reg, ty: PlaceTy },
@@ -425,7 +429,7 @@ impl Display for Instruction {
                 write!(f, "{op} {dest}")?;
                 fmt_arg(f, arg, ty, ", ")
             }
-            Self::CopyA { dest, arg, ty } => {
+            Self::CopyA { dest, arg, ty } | Self::Share { dest, arg, ty } => {
                 write!(f, "{op} {dest}")?;
                 fmt_arg(f, arg, ty, ", ")
             }
@@ -475,6 +479,7 @@ impl Display for Instruction {
                 fmt_arg(f, rhs, tyr, ", ")
             }
             Self::IndexS { dest, arg, start, end, ty }
+            | Self::ShareElem { dest, arg, start, end, ty }
             | Self::IndexA { dest, arg, start, end, ty }
             | Self::InA { dest, arg, start, end, ty } => {
                 write!(f, "{op} {dest}")?;
@@ -592,12 +597,14 @@ impl Instruction {
             Self::StoreF { .. } => "fstore",
             Self::Insert { .. } => "insert",
             Self::IndexS { .. } => "sindex",
+            Self::ShareElem { .. } => "eshare",
             Self::IndexA { .. } => "aindex",
             Self::In { .. } => "in",
             Self::InA { .. } => "ain",
             Self::CopyS { .. } => "scpy",
             Self::CopyA { .. } => "acpy",
             Self::CopyP { .. } => "pcpy",
+            Self::Share { .. } => "share",
             Self::DeleteA { .. } => "adel",
             Self::DeleteP { .. } => "pdel",
             Self::ForInKeys { .. } => "fkeys",

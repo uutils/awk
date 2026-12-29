@@ -737,7 +737,7 @@ impl<'a> CodeGen<'a> {
                             ));
                         }
                         let name = this.symbols.get_user_fun(name);
-                        let range = this.gen_call_convention(RtType::Any, args);
+                        let range = this.gen_call_convention(RtType::Shared, args);
                         let (start, end) = range.as_range();
                         this.emit(Instruction::UserCall { dest, start, end, name });
                         this.regs.free_many(range);
@@ -751,7 +751,7 @@ impl<'a> CodeGen<'a> {
                         this.lower_placing_call(fun, dest, args, place);
                     }
                     ExprNode::IndirectCall(var, args) => {
-                        let range = this.gen_call_convention(RtType::Any, args);
+                        let range = this.gen_call_convention(RtType::Shared, args);
                         let (start, end) = range.as_range();
                         let (name, ty) = TypedPlace::new_var(this, var).into_arg();
                         this.emit(Instruction::IndirectCall { dest, start, end, name, ty });
@@ -883,7 +883,7 @@ impl<'a> CodeGen<'a> {
                     PlaceTy::Reg => {
                         // SAFETY: `TypedPlace::new_user` pairs `PlaceTy::Reg` only with `reg`.
                         let var_reg = unsafe { var.reg };
-                        self.emit(Instruction::CopyP { dest: var_reg, arg, ty });
+                        self.emit(Instruction::CopyS { dest: var_reg, arg, ty });
                         if var_reg != dest {
                             let (arg, ty) = TypedArg::new_reg(var_reg).into_arg();
                             self.emit(Instruction::CopyP { dest, arg, ty });
@@ -1178,7 +1178,11 @@ impl<'a> CodeGen<'a> {
                             let (arg, ty) = TypedPlace::new_var(this, var).into_place();
                             Instruction::CopyA { dest, arg, ty }
                         }
-                        RtType::Any => {
+                        RtType::Shared if let Variable::User(ident) = var => {
+                            let (arg, ty) = TypedPlace::new_user(this, *ident).into_place();
+                            Instruction::Share { dest, arg, ty }
+                        }
+                        RtType::Any | RtType::Shared => {
                             let (arg, ty) = TypedPlace::new_var(this, var).into_arg();
                             Instruction::CopyP { dest, arg, ty }
                         }
@@ -1187,6 +1191,13 @@ impl<'a> CodeGen<'a> {
                 } else if let (RtType::Regex, Expr::Leaf(Atom::Regex(r), _)) = (rt_ty, arg) {
                     let (arg, ty) = TypedArg::new_cnt(this, Value::new_regex_ref(*r)).into_arg();
                     this.emit(Instruction::CopyS { dest, arg, ty });
+                } else if matches!(rt_ty, RtType::Shared)
+                    && let Some((place, metadata)) = as_array_index(arg)
+                {
+                    let mut this = this.with_metadata(metadata);
+                    this.resolve_array_place(dest, place, |this, arg, ty, (start, end)| {
+                        this.emit(Instruction::ShareElem { dest, arg, start, end, ty });
+                    });
                 } else {
                     this.lower_expr_into(arg, dest);
                 }
@@ -1208,7 +1219,7 @@ impl<'a> CodeGen<'a> {
         }
         self.bc.needs_concurrency = true;
         let name = self.symbols.get_user_fun(name);
-        let range = self.gen_call_convention(RtType::Any, args);
+        let range = self.gen_call_convention(RtType::Shared, args);
         let (start, end) = range.as_range();
         self.emit(instr(start, end, name));
         self.regs.free_many(range);
@@ -1425,6 +1436,18 @@ impl Instruction {
             BinaryOperator::Raise => Self::Raise { dest, lhs, rhs, tyl, tyr },
             BinaryOperator::Modulo => Self::Modulo { dest, lhs, rhs, tyl, tyr },
         }
+    }
+}
+
+/// The element an expression refers to, as in `a[1]` or `(a[1])`.
+fn as_array_index<'e, 'a>(expr: &'e Expr<'a>) -> Option<(&'e ArrayPlace<'a>, MetaId)> {
+    let Expr::Node(node, metadata) = expr else {
+        return None;
+    };
+    match node.as_ref() {
+        ExprNode::ArrayIndex(place) => Some((place, *metadata)),
+        ExprNode::Parenthesized(expr) => as_array_index(expr),
+        _ => None,
     }
 }
 

@@ -826,6 +826,17 @@ impl<'a> Interpreter<'a> {
                         return Ok(Signal::Suspend(req));
                     }
                 }
+                Instruction::Share { dest, arg, ty } => {
+                    let val = Place::new(arg, ty).get_mut(&mut ctx).share();
+                    ctx.write_reg(dest, val);
+                }
+                Instruction::ShareElem { dest, arg, start, end, ty } => {
+                    let key = ctx.make_array_key(start, end);
+                    let place = Place::new(arg, ty);
+                    let val = ctx.get_array(place, metadata, |arr| arr.share_array_elem(&key))?;
+
+                    ctx.write_reg(dest, val);
+                }
                 Instruction::UserCall { dest, start, end, name } => {
                     ctx.user_call(dest, start, end, name, metadata)?;
                     continue;
@@ -1509,6 +1520,16 @@ impl Place {
 
     /// Forces array typeck and returns the resolved place.
     fn array<'v, 'a>(self, intrp: &'v mut Ctx<'_, 'a>) -> Option<&'v mut Value<'a>> {
+        // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
+        if matches!(self.ty, PlaceTy::BtInVal) && unsafe { self.arg.sys }.is_always_scalar() {
+            return None;
+        }
+        self.get_mut(intrp).array_context()
+    }
+
+    /// Returns the resolved place without scalar/array side-effects.
+    #[inline(always)]
+    fn get_mut<'v, 'a>(self, intrp: &'v mut Ctx<'_, 'a>) -> &'v mut Value<'a> {
         // `Place` is built from an instruction's (arg, `PlaceTy`) pair, and the
         // lowering only writes the union field matching that tag.
         match self.ty {
@@ -1517,11 +1538,8 @@ impl Place {
             // SAFETY: tag is `UserVal`, so `arg.usr` is the initialized field.
             PlaceTy::UserVal => intrp.vm.symbols.user_mut(unsafe { self.arg.usr }),
             // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
-            PlaceTy::BtInVal if unsafe { self.arg.sys }.is_always_scalar() => return None,
-            // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
             PlaceTy::BtInVal => intrp.vm.symbols.get_btin_mut(unsafe { self.arg.sys }),
         }
-        .array_context()
     }
 
     #[inline(always)]
@@ -1531,7 +1549,7 @@ impl Place {
         val: Value<'a>,
         metadata: &[Option<MetaId>],
     ) -> Result<()> {
-        // Same (arg, `PlaceTy`) invariant as in `Place::array`.
+        // Same (arg, `PlaceTy`) invariant as in `Place::get_mut`.
         match self.ty {
             PlaceTy::Reg => {
                 // SAFETY: tag is `Reg`, so `arg.reg` is the initialized field.
