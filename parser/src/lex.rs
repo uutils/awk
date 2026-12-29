@@ -291,6 +291,7 @@ impl TokenExt for Token {
                 | Self::RstartVariable
                 | Self::RlengthVariable
                 | Self::IgnorecaseVariable
+                | Self::ErrnoVariable
                 | Self::EnvironVariable
                 | Self::ProcinfoVariable
                 | Self::SymtabVariable

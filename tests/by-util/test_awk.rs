@@ -5462,3 +5462,67 @@ fn file_rule_waiting_for_a_plain_getline_does_not_hang() {
     .fails_with_code(2)
     .stderr_does_not_contain("panicked");
 }
+
+#[uutests::wasi_ignore(ErrnoMessageMismatch)]
+#[test]
+fn errno_describes_why_getline_failed() {
+    check_getline(
+        r#"BEGIN { print "[" ERRNO "]"; getline l < "nofile"; print ERRNO, ERRNO + 0, typeof(ERRNO)
+                   print getline l < "a", ERRNO; getline l < "."; print ERRNO; getline; print "[" ERRNO "]" }"#,
+        &["b"],
+        "[]\nNo such file or directory 0 string\n1 No such file or directory\nIs a directory\n[]\n",
+    );
+}
+
+#[uutests::wasi_ignore(ErrnoMessageMismatch)]
+#[test]
+fn errno_describes_why_a_file_did_not_open_in_beginfile() {
+    check_getline(
+        r#"BEGINFILE { if (ERRNO) { print "skip", ERRNO; nextfile } } { print }"#,
+        &["nofile", "two"],
+        "skip No such file or directory\n2\n",
+    );
+}
+
+#[test]
+fn errno_can_be_assigned() {
+    check_getline(r#"BEGIN { ERRNO = "x"; print ERRNO }"#, &[], "x\n");
+}
+
+#[test]
+fn errno_is_an_ordinary_variable_in_posix_and_traditional_modes() {
+    for mode in ["--posix", "--traditional"] {
+        for (program, expected) in [
+            (
+                r#"BEGIN { ERRNO["a"] = 1; for (k in ERRNO) print k, ERRNO[k] }"#,
+                "a 1\n",
+            ),
+            (
+                "function f(ERRNO) { return ERRNO + 1 } BEGIN { print f(4) }",
+                "5\n",
+            ),
+            (
+                "function ERRNO() { return 7 } BEGIN { print ERRNO() }",
+                "7\n",
+            ),
+            (
+                r#"BEGIN { ERRNO = "x"; r = (getline l < "nofile"); print r, ERRNO }"#,
+                "-1 x\n",
+            ),
+        ] {
+            ucmd()
+                .args(&[mode, program])
+                .succeeds()
+                .stdout_only(expected);
+        }
+        ucmd()
+            .args(&[
+                mode,
+                "-v",
+                "ERRNO=5",
+                "BEGIN { print ERRNO; ERRNO++; print ERRNO }",
+            ])
+            .succeeds()
+            .stdout_only("5\n6\n");
+    }
+}

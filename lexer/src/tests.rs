@@ -603,9 +603,23 @@ fn lexer_test_ignorecase_is_an_identifier_in_posix_and_traditional_modes() {
 }
 
 #[test]
+fn lexer_test_errno_is_an_identifier_in_posix_and_traditional_modes() {
+    let src = b"ERRNO awk::ERRNO";
+    let lex = |posix_strict, gnu_strict, traditional| {
+        Token::lex(src, posix_strict, gnu_strict, traditional)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(lex(false, false, false), [Token::ErrnoVariable; 2]);
+    assert_eq!(lex(false, true, false), [Token::ErrnoVariable; 2]);
+    assert_eq!(lex(true, false, false), [ident("ERRNO"); 2]);
+    assert_eq!(lex(false, false, true), [ident("ERRNO"); 2]);
+}
+
+#[test]
 fn lexer_test_builtin_variables() {
     let str = b"NR FNR NF FS FPAT FIELDWIDTHS RS RT OFS ORS FILENAME ARGC ARGV SUBSEP ARGIND OFMT \
-                RSTART RLENGTH IGNORECASE ENVIRON PROCINFO SYMTAB FUNCTAB";
+                RSTART RLENGTH IGNORECASE ERRNO ENVIRON PROCINFO SYMTAB FUNCTAB";
     assert_eq!(
         &lex(str, false, false),
         &[
@@ -628,6 +642,7 @@ fn lexer_test_builtin_variables() {
             Token::RstartVariable,
             Token::RlengthVariable,
             Token::IgnorecaseVariable,
+            Token::ErrnoVariable,
             Token::EnvironVariable,
             Token::ProcinfoVariable,
             Token::SymtabVariable,
