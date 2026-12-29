@@ -3,85 +3,212 @@
 // For the full copyright and license information, please view the LICENSE
 // files that was distributed with this source code.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod reactor;
+#[cfg(test)]
+mod tests;
+// mod proactor;
+
 use std::{
+    collections::VecDeque,
     convert::Infallible,
     fs::File,
-    io::{self, BufRead, BufReader, IsTerminal, Read, Result, StdinLock, Write, stderr, stdin},
-    mem::ManuallyDrop,
+    io::{self, IsTerminal, Read, Write, stderr},
+    ops::ControlFlow,
     path::Path,
-    process::exit,
 };
 
 use interpreter::{
-    Bytecode, CodeRange, CtrlSig, Interpreter, InterpreterError, Signal, Task,
-    io::{IoRequest, IoResponse, StreamId},
+    Bytecode, CodeRange, CtrlSig, Interpreter, InterpreterError, Signal, TaskId,
+    io::{DEFAULT_BLOCK_SIZE, IoRequest, LARGE_BLOCK_SIZE, StreamId},
 };
 use parser::DiagnosticStore;
-
-use crate::{
-    cli::{ArgQueueItem, KeyValue},
-    utils::{AWK_FATAL_CODE, exit_err},
+#[cfg(not(target_arch = "wasm32"))]
+pub use reactor::ReactiveDispatch;
+use uucore::{
+    error::{FromIo, UError, UIoError, UResult, USimpleError, strip_errno},
+    show_warning,
 };
 
-pub struct AwkRt<'a, 'b> {
+use crate::{
+    AWK_FATAL_CODE, EXIT_FAILURE, EXIT_SUCCESS, ExitCode,
+    cli::{ArgQueueItem, KeyValue},
+    fatal,
+};
+
+type Result<T, E = RtStop> = std::result::Result<T, E>;
+
+#[derive(Debug)]
+pub enum RtStop {
+    /// The status is `None` if no `exit` statement ran.
+    Exit(Option<ExitCode>),
+    Error(Box<dyn UError>),
+}
+
+/// A central point for all logic of an AWK runtime, besides the
+/// language execution itself. This contains the VM driver, the
+/// bytecode, the arguments queue, diagnostic information, etc.
+pub struct AwkRt<'a, 'b, D> {
     intrp: &'b mut Interpreter<'a>,
-    /// The task every rule chunk runs on. Today the driver is sequential, so a
-    /// single task is reused (see [`Task::recycle`]); a concurrent driver
-    /// would keep a set of these instead.
-    task: Task<'a>,
     // Owned (not `&'a Bytecode<'a>`) so arena-invariant values like
     // `Rc<RefCell<_>>` arrays do not force a self-borrow of a local.
     bc: Bytecode<'a>,
     queue: &'a [ArgQueueItem],
+    main_task: TaskId,
+    driver: D,
     diagnostics: DiagnosticStore,
 }
 
-impl<'a, 'b> AwkRt<'a, 'b> {
+/// An I/O completion event. Reads are stream-scoped, while writes are scoped
+/// to the `task` that requested them or the driver.
+pub(super) enum Completion {
+    Read { stream: StreamId, res: io::Result<Vec<u8>> },
+    Write { stream: StreamId, task: Option<TaskId>, res: io::Result<Vec<u8>> },
+}
+
+/// A common I/O interface for io_uring-esque interfaces, but it is also
+/// adaptable to reactive I/O APIs.
+pub(super) trait IoDispatch {
+    /// Registers an opened file stream under `id`.
+    fn register_file(&mut self, id: StreamId, file: File);
+
+    /// Unregisters `id` and drops its file handle once no longer in flight.
+    fn unregister(&mut self, id: StreamId);
+
+    /// Enqueues an I/O operation, from a task or from the driver itself.
+    /// Do note reads are stream-scoped.
+    fn submit(&mut self, req: IoRequest, task: Option<TaskId>);
+
+    /// Blocks on available I/O completion.
+    fn complete(&mut self) -> io::Result<Option<Completion>>;
+
+    /// Fetches an available I/O completion, if any.
+    fn try_complete(&mut self) -> io::Result<Option<Completion>>;
+}
+
+/// This trait abstracts the driving of the VM, so we can especialize certain
+/// workloads (especially, those that need not use concurrency).
+pub trait TaskDriver {
+    /// Buffer size for each input read.
+    const READ_SIZE: usize;
+
+    /// Drives `self.main_task` to completion. Returns the first [`CtrlSig`] on success.
+    fn drive_task(&mut self) -> Result<CtrlSig>;
+
+    /// Hands an opened input file over to the driver.
+    fn register_file(&mut self, id: StreamId, file: File);
+
+    /// Drops the driver's handle on an input stream, if it has one.
+    fn unregister(&mut self, id: StreamId);
+
+    /// Drives all remaining spawned tasks to completion.
+    fn join_tasks(&mut self) -> Result<CtrlSig>;
+
+    /// Drops all unfinished spawned tasks without polling them further.
+    /// Returns any write error they had yet to see.
+    fn abort_tasks(&mut self) -> io::Result<()>;
+
+    /// Waits for in-flight writes, returning the first error if any.
+    fn drain_writes(&mut self) -> io::Result<()>;
+
+    /// Flushes all the buffered I/O operations.
+    fn flush_streams(&mut self) -> io::Result<()>;
+}
+
+/// A driver that encodes the basic logic needed to run regular, non-concurrent
+/// awk code with direct blocking I/O.
+#[derive(Default)]
+pub struct SyncDriver {
+    input_file: Option<(StreamId, File)>,
+}
+
+/// A VM driver that supports scheduling concurrent tasks. The I/O interface is
+/// injected in [`Self::dispatch`].
+pub struct AsyncDriver<E: IoDispatch> {
+    ready: VecDeque<TaskId>,
+    inflight_writes: usize,
+    // TODO: use dyn when there is an io_uring engine.
+    dispatch: E,
+}
+
+/// Why execution is entering the `END` phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndCause {
+    Eof,
+    Exit(Option<ExitCode>),
+}
+
+/// The common code for all VM drivers. This encodes the runtime logic; that is,
+/// when certain rules are run, how arguments are handled, etc.
+impl<'a, 'b, D> AwkRt<'a, 'b, D>
+where
+    Self: TaskDriver,
+{
     pub fn new(
         intrp: &'b mut Interpreter<'a>,
         bc: Bytecode<'a>,
         queue: &'a [ArgQueueItem],
+        driver: D,
         diagnostics: DiagnosticStore,
     ) -> Self {
-        let task = intrp.spawn(CodeRange::default());
-        intrp.set_stdout_tty(stdout().is_terminal());
-        Self { intrp, task, bc, queue, diagnostics }
+        let main_task = intrp.spawn(CodeRange::default());
+        intrp.set_stdout_tty(io::stdout().is_terminal());
+        intrp.set_read_size(Self::READ_SIZE);
+        Self { intrp, bc, queue, main_task, driver, diagnostics }
     }
 
-    pub fn main_event_loop(&mut self) -> Result<()> {
-        // Only fatal errors are `?` up the call stack. These include I/O errors
-        // the VM does not handle, as well as runtime errors like div by zero.
-        let res = self.run_phases();
-        // A fatal error must not lose the output that came before it.
-        let _ = self.flush_streams();
-        res
+    fn open_input_file(&mut self, file: File) {
+        let id = self.intrp.open_input_stream();
+        self.register_file(id, file);
     }
 
-    fn run_phases(&mut self) -> Result<()> {
+    fn close_current_input(&mut self) {
+        if let Some(stream) = self.intrp.current_input_stream() {
+            self.unregister(stream);
+            self.intrp.close_input_stream(stream);
+        }
+    }
+
+    fn close_stdin(&mut self) {
+        if let Some(id) = self.intrp.stdin_stream() {
+            self.intrp.close_input_stream(id);
+        }
+    }
+
+    pub fn main_event_loop(&mut self) -> UResult<()> {
+        let Err(stop) = self.run_phases();
+        let flushed = self.flush_streams(); // flush before finishing
+
+        match stop {
+            RtStop::Exit(code) => {
+                let default = if let Err(err) = flushed {
+                    show_warning!("error writing standard output: {}", strip_errno(&err));
+                    EXIT_FAILURE
+                } else {
+                    EXIT_SUCCESS
+                };
+                // BUG(gawk): `exit 0` hides the failed write from the status.
+                match code.unwrap_or(default) {
+                    EXIT_SUCCESS => Ok(()),
+                    code => Err(code.into()),
+                }
+            }
+            RtStop::Error(err) => Err(err),
+        }
+    }
+
+    /// Runs the awk program's rules to completion. Returns [`RtStop::Exit`] or
+    /// [`RtStop::Error`] in the [`Err`] branch.
+    fn run_phases(&mut self) -> Result<Infallible> {
         self.begin_event_loop()?;
         self.rule_event_loop()?;
-        match self.end_event_loop(None)? {}
-    }
-
-    /// Flushes the output and exits.
-    fn finish(&mut self, code: i32) -> ! {
-        match self.flush_streams() {
-            Ok(()) => exit(code),
-            Err(err) => exit_err(Some(err), AWK_FATAL_CODE),
-        }
+        self.end_event_loop(EndCause::Eof)
     }
 
     /// Runs `code` to completion, dispatching I/O signals from the VM.
     fn drive(&mut self, code: CodeRange) -> Result<CtrlSig> {
-        self.task.recycle(code);
-        let mut wake = None;
-        loop {
-            match self.intrp.poll(&mut self.task, &self.bc, wake.take()) {
-                Ok(Signal::Suspend(req)) => wake = Some(self.perform_io(&req)),
-                Ok(Signal::Terminal(t)) => return Ok(t),
-                Err(err) => return self.report(&err),
-            }
-        }
+        self.main_task.recycle(self.intrp, code)?;
+        self.drive_task()
     }
 
     /// Reports a runtime error. The task that raised it is dead, so the chunk
@@ -90,10 +217,13 @@ impl<'a, 'b> AwkRt<'a, 'b> {
     fn report(&mut self, err: &InterpreterError) -> Result<CtrlSig> {
         // Keep stdout and stderr in program order.
         let _ = self.flush_streams();
-        err.emit_diagnostic(&mut self.diagnostics);
-        self.diagnostics.flush()?;
-        if self.diagnostics.is_unrecoverable() {
-            exit_err(Option::<io::Error>::None, AWK_FATAL_CODE);
+        if err.emit_diagnostic(&mut self.diagnostics) {
+            self.diagnostics.flush()?;
+            if self.diagnostics.is_unrecoverable() {
+                return Err(RtStop::Exit(Some(AWK_FATAL_CODE)));
+            }
+        } else {
+            return Err(RtStop::Error(fatal(err)));
         }
         Ok(CtrlSig::End)
     }
@@ -101,7 +231,7 @@ impl<'a, 'b> AwkRt<'a, 'b> {
     pub fn begin_event_loop(&mut self) -> Result<()> {
         match self.drive(self.bc.begin_code())? {
             CtrlSig::End => Ok(()),
-            CtrlSig::Exit(code) => self.end_event_loop(code).map(|_| ()),
+            CtrlSig::Exit(code) => self.end_event_loop(EndCause::Exit(code))?,
             sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
                 Err(misplaced_ctrl_sig(&sig, "BEGIN").into())
             }
@@ -121,8 +251,14 @@ impl<'a, 'b> AwkRt<'a, 'b> {
         match self.drive(code)? {
             // Like gawk, BEGINFILE may skip a file that didn't open; if it doesn't, that's fatal.
             CtrlSig::NextFile => Ok(true),
-            CtrlSig::End => open_res.map(|_| false),
-            CtrlSig::Exit(code) => self.end_event_loop(code).map(|_| false),
+            CtrlSig::End => open_res
+                .map(|()| false)
+                .map_err_context(|| {
+                    let path = path.unwrap_or(Path::new("-")).display();
+                    format!("cannot open file `{path}' for reading")
+                })
+                .map_err(|err| RtStop::Error(fatal(err))),
+            CtrlSig::Exit(code) => self.end_event_loop(EndCause::Exit(code)).map(|_| false),
             sig @ CtrlSig::Next => Err(misplaced_ctrl_sig(&sig, "BEGINFILE").into()),
         }
     }
@@ -130,115 +266,562 @@ impl<'a, 'b> AwkRt<'a, 'b> {
     pub fn end_file_event_loop(&mut self) -> Result<()> {
         match self.drive(self.bc.end_file_code())? {
             CtrlSig::End => Ok(()),
-            CtrlSig::Exit(code) => self.end_event_loop(code).map(|_| ()),
+            CtrlSig::Exit(code) => self.end_event_loop(EndCause::Exit(code))?,
             sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
                 Err(misplaced_ctrl_sig(&sig, "ENDFILE").into())
             }
         }
     }
 
-    /// Runs the END rules and exits. `code` is the status of an earlier `exit`, if any; a bare
-    /// `exit` in END keeps it, and with neither the status is 0.
-    pub fn end_event_loop(&mut self, code: Option<i32>) -> Result<Infallible> {
-        match self.drive(self.bc.end_code())? {
-            CtrlSig::Exit(end_code) => self.finish(end_code.or(code).unwrap_or(0)),
-            CtrlSig::End => self.finish(code.unwrap_or(0)),
+    /// Gives the status of the last `exit` that had one, or 0 if none did.
+    /// `None` means that no `exit` ran.
+    fn run_end(&mut self, cause: EndCause) -> Result<Option<ExitCode>> {
+        let mut code = match cause {
+            EndCause::Eof => match self.join_tasks()? {
+                CtrlSig::End => None,
+                CtrlSig::Exit(exit_code) => {
+                    self.abort_tasks()?;
+                    exit_code.or(Some(EXIT_SUCCESS))
+                }
+                sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
+                    self.abort_tasks()?;
+                    return Err(misplaced_ctrl_sig(&sig, "END").into());
+                }
+            },
+            EndCause::Exit(exit_code) => {
+                self.abort_tasks()?;
+                exit_code.or(Some(EXIT_SUCCESS))
+            }
+        };
+
+        let end_exited = match self.drive(self.bc.end_code())? {
+            CtrlSig::Exit(end_code) => {
+                code = end_code.or(code).or(Some(EXIT_SUCCESS));
+                true
+            }
+            CtrlSig::End => false,
             sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
-                Err(misplaced_ctrl_sig(&sig, "END").into())
+                self.abort_tasks()?;
+                return Err(misplaced_ctrl_sig(&sig, "END").into());
+            }
+        };
+
+        if end_exited {
+            self.abort_tasks()?;
+        } else {
+            match self.join_tasks()? {
+                CtrlSig::End => {}
+                CtrlSig::Exit(end_code) => {
+                    self.abort_tasks()?;
+                    code = end_code.or(code).or(Some(EXIT_SUCCESS));
+                }
+                sig @ (CtrlSig::Next | CtrlSig::NextFile) => {
+                    self.abort_tasks()?;
+                    return Err(misplaced_ctrl_sig(&sig, "END").into());
+                }
             }
         }
+
+        Ok(code)
+    }
+
+    /// Runs the END rules and returns the exit code for the whole program.
+    /// Normal EOF drains prior tasks first; explicit `exit` aborts them and
+    /// preserves its status unless overridden in END.
+    pub fn end_event_loop(&mut self, cause: EndCause) -> Result<Infallible> {
+        let code = self.run_end(cause)?;
+        // Unlike in the final flush, these errors are fatal.
+        self.drain_writes()?;
+        Err(RtStop::Exit(code))
     }
 
     /// Executes the user's regular rules. Will consume the arguments queue and dispatch as needed.
     pub fn rule_event_loop(&mut self) -> Result<()> {
-        let range = self.bc.rules_code();
-        // Input is read unless the program has only BEGIN rules
-        if range.is_empty()
-            && self.bc.end_code().is_empty()
-            && self.bc.begin_file_code().is_empty()
-            && self.bc.end_file_code().is_empty()
-        {
+        // Spawned tasks get their turns between records.
+        let range = if self.bc.needs_concurrency {
+            self.bc.rules_code()
+        } else {
+            self.bc.rules_loop_code()
+        };
+        // Input is read unless the program has only BEGIN rules.
+        if range.is_empty() {
             return Ok(());
         }
 
-        let mut reader = BufReader::new(ReadSource::None);
-
         while let Some(item) = self.queue.split_off_first() {
-            let (path, res) = match item {
-                ArgQueueItem::File(path) => {
-                    (Some(path.as_path()), File::open(path).map(ReadSource::File))
+            match item {
+                ArgQueueItem::File(path) => match File::open(path) {
+                    Ok(file) => {
+                        if self.begin_file_event_loop(Some(path), None)? {
+                            continue;
+                        }
+                        self.open_input_file(file);
+                    }
+                    Err(err) => {
+                        self.begin_file_event_loop(Some(path), Some(err))?;
+                        continue; // it not returning an error here implies `Ok(true)`.
+                    }
+                },
+                ArgQueueItem::Stdio => {
+                    if self.begin_file_event_loop(None, None)? {
+                        self.close_stdin();
+                        continue;
+                    }
+                    self.intrp.select_stdin();
                 }
-                ArgQueueItem::Stdio => (None, Ok(ReadSource::Stdin(stdin().lock()))),
                 ArgQueueItem::Assignment(KeyValue { .. }) => {
                     // TODO assign variable
                     continue;
                 }
-            };
-            let src = match res {
-                Ok(src) => {
-                    if self.begin_file_event_loop(path, None)? {
-                        continue;
-                    }
-                    src
-                }
-                Err(err) => {
-                    self.begin_file_event_loop(path, Some(err))?;
-                    continue; // it not returning an error here implies `Ok(true)`.
-                }
-            };
+            }
 
-            reader.consume(reader.buffer().len());
-            *reader.get_mut() = src;
-
-            // File event loop: read record, wrap rule event loop, endfile.
-            while self.intrp.read_record(&mut reader)? {
+            loop {
                 match self.drive(range.clone())? {
                     CtrlSig::End | CtrlSig::Next => {} // read next record & run rules
                     CtrlSig::NextFile => break,        // clean-up & read next file
-                    CtrlSig::Exit(code) => return self.end_event_loop(code).map(|_| ()),
+                    CtrlSig::Exit(code) => {
+                        self.close_current_input();
+                        self.end_event_loop(EndCause::Exit(code))?;
+                    }
                 }
             }
+            self.close_current_input(); // close file before ENDFILE and opening next one
             self.end_file_event_loop()?;
-            *reader.get_mut() = ReadSource::None; // close file before opening next one
         }
         Ok(())
     }
+}
 
-    /// Writes out everything the VM still buffers.
-    fn flush_streams(&mut self) -> Result<()> {
-        // on a sync driver, draining each stream is less wasteful since it
-        // doesn't incur the batched request for io_uring.
-        while let Some(req) = self.intrp.flush_one() {
-            self.perform_io(&req)?;
+impl AwkRt<'_, '_, SyncDriver> {
+    fn perform_blocking_read(&mut self, id: StreamId, buf: Vec<u8>) -> io::Result<Vec<u8>> {
+        if Some(id) == self.intrp.stdin_stream() {
+            return read_chunk(&mut stdin(), buf, Self::READ_SIZE);
         }
-        Ok(())
+        let Some((active_id, ref mut file)) = self.driver.input_file else {
+            unreachable!("read on unregistered input stream {id:?}");
+        };
+        debug_assert_eq!(id, active_id);
+        read_chunk(file, buf, Self::READ_SIZE)
     }
 
-    fn perform_io(&mut self, req: &IoRequest) -> Result<IoResponse> {
-        match req {
-            IoRequest::Write { id: StreamId::STDOUT, buf } => {
-                stdout().write_all(buf).map(|()| IoResponse::Empty)
-            }
-            IoRequest::Write { id: StreamId::STDERR, buf } => {
-                stderr().write_all(buf).map(|()| IoResponse::Empty)
-            }
-            _ => todo!(),
+    fn perform_blocking_write(&mut self, id: StreamId, buf: Vec<u8>) -> io::Result<Vec<u8>> {
+        if id == self.intrp.stdout_stream() {
+            stdout().write_all(&buf).map(|()| buf)
+        } else if id == self.intrp.stderr_stream() {
+            stderr().write_all(&buf).map(|()| buf)
+        } else {
+            todo!()
         }
     }
 }
 
+impl TaskDriver for AwkRt<'_, '_, SyncDriver> {
+    const READ_SIZE: usize = DEFAULT_BLOCK_SIZE;
+
+    /// This is the event loop for any VM task when there is no concurrency.
+    #[inline]
+    fn drive_task(&mut self) -> Result<CtrlSig> {
+        loop {
+            match self.intrp.poll(self.main_task, &self.bc) {
+                Ok(Signal::Suspend(req)) => match req {
+                    IoRequest::Read { id, buf } => {
+                        let res = self.perform_blocking_read(id, buf);
+                        let woken = self.intrp.complete_read(id, res);
+                        debug_assert_eq!(woken, Some(self.main_task));
+                    }
+                    IoRequest::Write { id, buf } => {
+                        let res = self.perform_blocking_write(id, buf);
+                        let woken = self.intrp.complete_write(Some(self.main_task), id, res);
+                        debug_assert!(matches!(woken, Ok(Some(t)) if t == self.main_task));
+                    }
+                    _ => todo!(),
+                },
+                Ok(Signal::Terminal(t, None)) => return Ok(t),
+                Ok(Signal::Yield) => {} // no-op
+                Err(err) => return self.report(&err),
+                Ok(Signal::Spawn(_) | Signal::Wait | Signal::Terminal(_, Some(_))) => {
+                    unreachable!()
+                }
+            }
+        }
+    }
+
+    fn register_file(&mut self, id: StreamId, file: File) {
+        self.driver.input_file = Some((id, file));
+    }
+
+    fn unregister(&mut self, id: StreamId) {
+        self.driver.input_file.take_if(|&mut (open, _)| open == id);
+    }
+
+    #[inline]
+    fn join_tasks(&mut self) -> Result<CtrlSig> {
+        Ok(CtrlSig::End)
+    }
+
+    #[inline]
+    fn abort_tasks(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    #[inline]
+    fn drain_writes(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn flush_streams(&mut self) -> io::Result<()> {
+        while let Some(req) = self.intrp.flush_one() {
+            let IoRequest::Write { id, buf } = req else {
+                unreachable!()
+            };
+            let buf = self.perform_blocking_write(id, buf)?;
+            self.intrp.complete_write(None, id, Ok(buf))?;
+        }
+        Ok(())
+    }
+}
+
+impl<E: IoDispatch> TaskDriver for AwkRt<'_, '_, AsyncDriver<E>> {
+    // Each read is a round trip to another thread.
+    const READ_SIZE: usize = LARGE_BLOCK_SIZE;
+
+    /// This is the core of the concurrent event loop, scheduling tasks and
+    /// polling for I/O completions at [`Signal`] boundaries. Tasks are scheduled
+    /// with a Round-robin scheduler with no priority, and gives spawned tasks
+    /// an execution turn on spawn and when the main task completes.
+    fn drive_task(&mut self) -> Result<CtrlSig> {
+        let mut task = self.main_task;
+        // Once the root task finishes normally (`CtrlSig::End`), already-ready tasks
+        // (including tasks spawned by it) get a bounded non-blocking turn so they
+        // can submit their initial I/O before advancing to the next chunk.
+        let mut post_root_turns = None;
+
+        loop {
+            if let ControlFlow::Break(sig) = self.step_task(task, Some(&mut post_root_turns))? {
+                return Ok(sig);
+            }
+
+            let Some(next) = self.next_for_turn(&mut post_root_turns)? else {
+                return Ok(CtrlSig::End);
+            };
+            task = next;
+        }
+    }
+
+    fn register_file(&mut self, id: StreamId, file: File) {
+        self.driver.dispatch.register_file(id, file);
+    }
+
+    fn unregister(&mut self, id: StreamId) {
+        self.driver.dispatch.unregister(id);
+    }
+
+    fn join_tasks(&mut self) -> Result<CtrlSig> {
+        while let Some(task) = self.next_live_task()? {
+            // `Break(End)` is a reported, recoverable error: keep draining.
+            match self.step_task(task, None)? {
+                ControlFlow::Continue(()) | ControlFlow::Break(CtrlSig::End) => {}
+                ControlFlow::Break(sig) => return Ok(sig),
+            }
+        }
+        Ok(CtrlSig::End)
+    }
+
+    fn abort_tasks(&mut self) -> io::Result<()> {
+        self.driver.ready.clear();
+        self.intrp.abort_live_tasks()
+    }
+
+    fn drain_writes(&mut self) -> io::Result<()> {
+        let mut first_err = Ok(());
+        while self.driver.inflight_writes > 0 {
+            match self.driver.dispatch.complete() {
+                Ok(Some(done)) => first_err = first_err.and(self.accept(done)),
+                Ok(None) => break,
+                Err(err) => return first_err.and(Err(err)),
+            }
+        }
+        first_err
+    }
+
+    fn flush_streams(&mut self) -> io::Result<()> {
+        // Wait only for in-flight writes so an abandoned read on a blocked pipe
+        // never stalls flushing on `exit` or fatal error reporting.
+        let inflight_res = self.drain_writes();
+
+        for req in self.intrp.flush_iter() {
+            self.driver.submit_flush(req);
+        }
+
+        let flush_res = self.drain_writes();
+        inflight_res.and(flush_res)
+    }
+}
+
+impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
+    /// Runs a task for one execution turn, until it parks, yields, or ends.
+    /// Returning [`ControlFlow::Continue`] means we should keep running; the
+    /// task parked, yielded, or ended normally with [`CtrlSig::End`], whereas
+    /// [`ControlFlow::Break`] means a terminating control signal or an error.
+    fn step_task(
+        &mut self,
+        task: TaskId,
+        post_root_turns: Option<&mut Option<usize>>,
+    ) -> Result<ControlFlow<CtrlSig>> {
+        let stop = loop {
+            let sig = match self.intrp.poll(task, &self.bc) {
+                Ok(sig) => sig,
+                Err(err) => break Err(err),
+            };
+            self.poll_completions()?;
+
+            match sig {
+                // Parked until its completion arrives, so it must not be in `ready`.
+                Signal::Suspend(req) => self.driver.submit_task(req, task),
+                Signal::Spawn(child) => {
+                    self.driver.ready.push_back(child);
+                    continue;
+                }
+                // Parked inside the VM until its target finishes or its stream read completes.
+                Signal::Wait => {}
+                Signal::Yield => self.driver.ready.push_back(task),
+                Signal::Terminal(sig, woken) => {
+                    let woke_waiter = woken.is_some();
+                    if let Some(waiter) = woken {
+                        self.driver.ready.push_back(waiter);
+                    }
+                    if !matches!(sig, CtrlSig::End) {
+                        break Ok(sig);
+                    }
+                    if let Some(post_root_turns) = post_root_turns {
+                        if task == self.main_task {
+                            *post_root_turns = Some(self.driver.ready.len());
+                        } else if woke_waiter && let Some(turns) = post_root_turns {
+                            *turns += 1;
+                        }
+                    }
+                }
+            }
+            return Ok(ControlFlow::Continue(()));
+        };
+
+        // An error, `next`, `nextfile` or `exit` in a child ends the root's chunk too.
+        if post_root_turns.as_ref().is_some_and(|p| p.is_none()) && task != self.main_task {
+            self.abandon()?;
+        }
+        let sig = match stop {
+            Ok(sig) => sig,
+            Err(err) => self.report(&err)?,
+        };
+        Ok(ControlFlow::Break(sig))
+    }
+
+    /// Processes an I/O [`Completion`]; this is handed to the VM so it can
+    /// store the relevant data for the task until we re-schedule it.
+    /// Re-queues woken tasks and returns write errors that no task can take.
+    fn accept(&mut self, completion: Completion) -> io::Result<()> {
+        match completion {
+            Completion::Write { stream, task, res } => {
+                self.driver.inflight_writes -= 1;
+                if let Some(woken) = self.intrp.complete_write(task, stream, res)? {
+                    self.driver.ready.push_back(woken);
+                }
+            }
+            Completion::Read { stream, res } => {
+                if let Some(waiter) = self.intrp.complete_read(stream, res) {
+                    self.driver.ready.push_back(waiter);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Drains all currently ready completions without blocking.
+    fn poll_completions(&mut self) -> io::Result<()> {
+        while let Some(done) = self.driver.dispatch.try_complete()? {
+            self.accept(done)?;
+        }
+        Ok(())
+    }
+
+    /// Pops the next task while `root` is still active (blocking on I/O if needed), or consumes
+    /// one non-blocking post-`root` turn once `root` has finished.
+    fn next_for_turn(&mut self, post_root_turns: &mut Option<usize>) -> Result<Option<TaskId>> {
+        let Some(turns) = post_root_turns else {
+            return self.next_task().map(Some);
+        };
+        let Some(rem) = turns.checked_sub(1) else {
+            return Ok(None);
+        };
+        *turns = rem;
+        Ok(self.driver.ready.pop_front())
+    }
+
+    /// Takes the next runnable task while draining background tasks, blocking on
+    /// I/O if needed. Returns `None` once no unfinished tasks remain. This is
+    /// similar to the `poll_next`/`poll_progress` design.
+    fn next_live_task(&mut self) -> Result<Option<TaskId>> {
+        if self.driver.ready.is_empty() && !self.intrp.has_live_tasks() {
+            return Ok(None);
+        }
+        self.next_task().map(Some)
+    }
+
+    /// Takes the next runnable task, blocking on I/O if there is none.
+    fn next_task(&mut self) -> Result<TaskId> {
+        loop {
+            if let Some(task) = self.driver.ready.pop_front() {
+                return Ok(task);
+            }
+            if !self.intrp.has_pending_io() {
+                // Nothing can wake anyone, e.g. tasks joining each other.
+                return Err(EventError::Deadlock.into());
+            }
+            let Some(done) = self.driver.dispatch.complete()? else {
+                return Err(EventError::Deadlock.into());
+            };
+            self.accept(done)?;
+        }
+    }
+
+    /// Clears the main task's inner data and de-queues it.
+    fn abandon(&mut self) -> io::Result<()> {
+        let old = self.main_task;
+        self.driver.ready.retain(|&task| task != old);
+        self.main_task.recycle(self.intrp, CodeRange::default())
+    }
+}
+
+impl<E: IoDispatch> AsyncDriver<E> {
+    pub const fn new(dispatch: E) -> Self {
+        Self {
+            ready: VecDeque::new(),
+            inflight_writes: 0,
+            dispatch,
+        }
+    }
+
+    fn submit_task(&mut self, req: IoRequest, id: TaskId) {
+        if matches!(req, IoRequest::Write { .. }) {
+            self.inflight_writes += 1;
+        }
+        self.dispatch.submit(req, Some(id));
+    }
+
+    fn submit_flush(&mut self, req: IoRequest) {
+        self.dispatch.submit(req, None);
+        self.inflight_writes += 1;
+    }
+}
+
+/// Performs a blocking read of at most `limit` bytes into `buf`
+/// from `reader`, and returns the buf back. This appends to the buffer and
+/// requires there is some available space.
 #[inline]
-fn stdout() -> ManuallyDrop<File> {
+pub(super) fn read_chunk(
+    reader: &mut impl Read,
+    mut buf: Vec<u8>,
+    limit: usize,
+) -> io::Result<Vec<u8>> {
+    let start = buf.len();
+    let target = buf.capacity().min(start + limit);
+    debug_assert!(target > start);
+    buf.resize(target, 0);
+    loop {
+        match reader.read(&mut buf[start..]) {
+            Ok(n) => {
+                buf.truncate(start + n);
+                return Ok(buf);
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// Returns an unbuffered handle to stdin.
+#[inline]
+pub(super) fn stdin() -> impl Read {
     cfg_select! {
-        windows => {
-            use std::os::windows::io::{AsRawHandle, FromRawHandle};
-            // SAFETY: stdout handle stays open; ManuallyDrop never closes it (assumes it is valid).
-            ManuallyDrop::new(unsafe { File::from_raw_handle(io::stdout().as_raw_handle()) })
+        any(unix, target_os = "wasi") => {
+            use std::{
+                mem::ManuallyDrop,
+                os::fd::{AsRawFd, FromRawFd},
+            };
+
+            struct RawStdin(ManuallyDrop<File>);
+
+            impl Read for RawStdin {
+                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                    self.0.read(buf)
+                }
+            }
+
+            // SAFETY: fd 0 stays open; ManuallyDrop never closes it (assumes it was open at start).
+            RawStdin(ManuallyDrop::new(unsafe {
+                File::from_raw_fd(io::stdin().as_raw_fd())
+            }))
+        }
+        _ => io::stdin().lock(),
+    }
+}
+
+/// Returns an unbuffered handle to stdout.
+#[inline]
+fn stdout() -> impl Write {
+    cfg_select! {
+        any(unix, target_os = "wasi") => {
+            use std::{
+                mem::ManuallyDrop,
+                os::fd::{AsRawFd, FromRawFd},
+            };
+
+            struct RawStdout(ManuallyDrop<File>);
+
+            impl Write for RawStdout {
+                fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                    let res = self.0.write(buf);
+                    // Retrying with the default handler dies from SIGPIPE, like gawk.
+                    #[cfg(unix)]
+                    if res.as_ref().is_err_and(|err| err.kind() == io::ErrorKind::BrokenPipe)
+                        && uucore::signals::enable_pipe_errors().is_ok()
+                    {
+                        return self.0.write(buf);
+                    }
+                    res
+                }
+
+                fn flush(&mut self) -> io::Result<()> {
+                    self.0.flush()
+                }
+            }
+
+            // SAFETY: fd 1 stays open; ManuallyDrop never closes it (assumes it was open at start).
+            RawStdout(ManuallyDrop::new(unsafe {
+                File::from_raw_fd(io::stdout().as_raw_fd())
+            }))
         }
         _ => {
-            use std::os::fd::{AsRawFd, FromRawFd};
-            // SAFETY: fd 1 stays open; ManuallyDrop never closes it (assumes it was open at start).
-            ManuallyDrop::new(unsafe { File::from_raw_fd(io::stdout().as_raw_fd()) })
+            struct RawStdout(io::StdoutLock<'static>);
+
+            impl Write for RawStdout {
+                fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                    let n = self.0.write(buf)?;
+                    self.0.flush()?;
+                    Ok(n)
+                }
+
+                fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+                    self.0.write_all(buf)?;
+                    self.0.flush()
+                }
+
+                fn flush(&mut self) -> io::Result<()> {
+                    self.0.flush()
+                }
+            }
+
+            RawStdout(io::stdout().lock())
         }
     }
 }
@@ -249,11 +832,20 @@ enum EventError {
     /// a function called from there can still reach one. gawk makes that fatal at run time.
     #[error("fatal: `{stmt}' cannot be called from a `{rule}' rule")]
     MisplacedCtrlSig { stmt: &'static str, rule: &'static str },
+    /// No runnable task and no in-flight I/O remain (e.g. tasks joining each other).
+    #[error("fatal: all tasks are blocked")]
+    Deadlock,
 }
 
-impl From<EventError> for io::Error {
+impl From<EventError> for RtStop {
     fn from(err: EventError) -> Self {
-        Self::other(err)
+        Self::Error(USimpleError::new(AWK_FATAL_CODE, err.to_string()))
+    }
+}
+
+impl From<io::Error> for RtStop {
+    fn from(err: io::Error) -> Self {
+        Self::Error(fatal(UIoError::from(err)))
     }
 }
 
@@ -264,20 +856,4 @@ const fn misplaced_ctrl_sig(sig: &CtrlSig, rule: &'static str) -> EventError {
         "nextfile"
     };
     EventError::MisplacedCtrlSig { stmt, rule }
-}
-
-enum ReadSource<'a> {
-    Stdin(StdinLock<'a>),
-    File(File),
-    None,
-}
-
-impl Read for ReadSource<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        match self {
-            Self::File(f) => f.read(buf),
-            Self::Stdin(f) => f.read(buf),
-            Self::None => Ok(0),
-        }
-    }
 }

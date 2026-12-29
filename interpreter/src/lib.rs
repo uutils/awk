@@ -16,7 +16,8 @@ pub use ir::{
 };
 use minrx::RegexError;
 use parser::{AriadneSpan, Diagnostic, DiagnosticStore, Span};
-pub use vm::{CodeRange, CtrlSig, ExecMode, Interpreter, Signal, Task, io};
+use vm::FormatError;
+pub use vm::{CodeRange, CtrlSig, ExecMode, Interpreter, Signal, TaskId, io};
 
 /// Compile-time name-space errors found while lowering (not parse syntax).
 /// The source span comes from expression/statement metadata, not from the error.
@@ -92,17 +93,25 @@ pub enum InterpreterError {
     #[error("Attempted to use negative value `{1}` in a bitwise operation!")]
     NegativeBitwiseOperand(AriadneSpan, String),
     #[error("{1}")]
-    Regex(AriadneSpan, RegexError),
-    /// The driver failed to perform an I/O request (e.g. a write error).
+    Printf(AriadneSpan, FormatError),
+    #[error("{1}")]
+    Regex(Option<AriadneSpan>, RegexError),
     #[error("I/O error: {1}")]
-    Io(AriadneSpan, std::io::Error),
+    Io(Option<AriadneSpan>, std::io::Error),
+    #[error("Attempted to join a task from within itself!")]
+    SelfJoin(AriadneSpan),
+    #[error("Attempted to join an invalid or already joined task!")]
+    InvalidTask(AriadneSpan),
 }
 
 impl InterpreterError {
-    pub fn emit_diagnostic(&self, store: &mut DiagnosticStore) {
+    pub fn emit_diagnostic(&self, store: &mut DiagnosticStore) -> bool {
         match self {
-            Self::Regex(span, _)
-            | Self::Io(span, _)
+            Self::Regex(Some(span), _)
+            | Self::Io(Some(span), _)
+            | Self::Printf(span, _)
+            | Self::SelfJoin(span)
+            | Self::InvalidTask(span)
             | Self::ArrayUseOfScalar(span)
             | Self::ScalarUseOfArrary(span)
             | Self::DivByZeroAttempted(span, _)
@@ -115,7 +124,9 @@ impl InterpreterError {
             | Self::NegativeField(span, _)
             | Self::NegativeBitwiseOperand(span, _) => {
                 self.add_diagnostic_cached(store, span.clone());
+                true
             }
+            Self::Regex(None, _) | Self::Io(None, _) => false,
         }
     }
 }
@@ -126,8 +137,11 @@ impl Diagnostic for InterpreterError {
     }
     fn span(&self) -> Option<Span> {
         match self {
-            &Self::Regex(AriadneSpan(_, span), _)
-            | &Self::Io(AriadneSpan(_, span), _)
+            &Self::Regex(Some(AriadneSpan(_, span)), _)
+            | &Self::Io(Some(AriadneSpan(_, span)), _)
+            | &Self::Printf(AriadneSpan(_, span), _)
+            | &Self::SelfJoin(AriadneSpan(_, span))
+            | &Self::InvalidTask(AriadneSpan(_, span))
             | &Self::ArrayUseOfScalar(AriadneSpan(_, span))
             | &Self::ScalarUseOfArrary(AriadneSpan(_, span))
             | &Self::DivByZeroAttempted(AriadneSpan(_, span), _)
@@ -139,6 +153,7 @@ impl Diagnostic for InterpreterError {
             | &Self::NegativeNf(AriadneSpan(_, span), _)
             | &Self::NegativeField(AriadneSpan(_, span), _)
             | &Self::NegativeBitwiseOperand(AriadneSpan(_, span), _) => Some(span),
+            Self::Regex(None, _) | Self::Io(None, _) => None,
         }
     }
     fn add_labels(&self, span: AriadneSpan, report: &mut ReportBuilder<AriadneSpan>) {
@@ -200,6 +215,14 @@ impl Diagnostic for InterpreterError {
                 "`and`, `or`, `xor`, `compl`, `lshift` and `rshift` operate on non-negative \
                 integers, so a negative operand or shift count is always fatal.\nUse a \
                 non-negative value, e.g. `and(x, 255)` instead of `and(-1, 255)`."
+            }
+            Self::SelfJoin(_) => {
+                "A concurrent task cannot wait on its own completion because it would deadlock \
+                immediately."
+            }
+            Self::InvalidTask(_) => {
+                "The argument to `join()` must be a task handle returned by `@concurrent`, and \
+                each task can only be joined once (by a single waiter)."
             }
             _ => return,
         };

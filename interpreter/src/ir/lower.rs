@@ -15,16 +15,15 @@ use std::{
 
 use bumpalo::{Bump, collections::Vec};
 use parser::{
-    ArrayPlace, Ast, Atom, BinaryOperator, BinaryPlaceOperator, Body, Command, Expr, ExprNode,
-    Function as AstFunction, FunctionTable, Getline, Identifier, MetaId, Place, PlacingFunction,
-    Rule, RulePattern, SimpleStatement, Statement, StaticInterner, UnaryOperator,
+    AriadneSpan, ArrayPlace, Ast, Atom, BinaryOperator, BinaryPlaceOperator, Body, Command, Expr,
+    ExprNode, Function as AstFunction, FunctionTable, Getline, Identifier, MetaId, Place,
+    PlacingFunction, Rule, RulePattern, SimpleStatement, Statement, StaticInterner, UnaryOperator,
     UnaryPlaceOperator, Variable,
 };
 use smallvec::SmallVec;
 
-use crate::LoweringError;
 use crate::{
-    CodeRange,
+    CodeRange, LoweringError,
     ir::{
         Arg, ConstNonLocal, Instruction, IxWidth, Label, PlaceTy, Reg, RegWidth, UserNonLocal,
         lower::utils::{
@@ -34,19 +33,19 @@ use crate::{
     },
     vm::{Consts, Function, SymbolTable, types::Value},
 };
-use parser::AriadneSpan;
 
 #[derive(Debug)]
 pub struct Bytecode<'a> {
     pub code: Vec<'a, Instruction>,
-    pub functions: SymbolTable<'a>,
-    pub metadata: StdVec<MetaId>,
+    pub metadata: StdVec<Option<MetaId>>,
     pub(crate) funs_label: Label,
     pub(crate) begin_label: Label,
     pub(crate) begin_file_label: Label,
     pub(crate) end_file_label: Label,
     pub(crate) end_label: Label,
     pub(crate) rules_label: Label,
+    pub(crate) rules_end_label: Label,
+    pub needs_concurrency: bool,
 }
 
 pub struct CodeGen<'a> {
@@ -55,7 +54,7 @@ pub struct CodeGen<'a> {
     pub(crate) consts: Consts<'a>,
     pub(crate) symbols: SymbolTable<'a>,
     pub(crate) regs: RegAlloc,
-    current_metadata: MetaId,
+    current_metadata: Option<MetaId>,
     break_exits: Option<SmallVec<[Label; 4]>>,
     continue_label: Option<Label>,
     local_args: SmallVec<[UserNonLocal; 4]>,
@@ -77,7 +76,7 @@ impl<'a> CodeGen<'a> {
             consts: Consts::new_in(arena),
             symbols: SymbolTable::new_in(arena),
             regs: RegAlloc::new(),
-            current_metadata: MetaId::default(),
+            current_metadata: None,
             break_exits: None,
             continue_label: None,
             local_args: SmallVec::new(),
@@ -100,9 +99,19 @@ impl<'a> CodeGen<'a> {
         self.bc.end_file_label = self.lower_special_rules(&ast.end_file);
         self.bc.end_label = self.lower_special_rules(&ast.end);
         self.bc.rules_label = Label(self.bc.len());
-
-        for rule in &ast.rules {
-            self.lower_rule(rule);
+        let reads_input = !ast.rules.is_empty()
+            || !ast.begin_file.is_empty()
+            || !ast.end_file.is_empty()
+            || !ast.end.is_empty();
+        if reads_input {
+            self.emit(Instruction::ReadRecord);
+            for rule in &ast.rules {
+                self.lower_rule(rule);
+            }
+            let to = self.bc.rules_label;
+            self.bc.rules_end_label = self.emit(Instruction::Jump { to });
+        } else {
+            self.bc.rules_end_label = self.bc.rules_label;
         }
 
         if let Some((meta, err)) = self.lowering_error.take() {
@@ -113,7 +122,7 @@ impl<'a> CodeGen<'a> {
 
     pub(super) fn fail_namespace(&mut self, err: LoweringError) {
         if self.lowering_error.is_none() {
-            self.lowering_error = Some((self.current_metadata, err));
+            self.lowering_error = Some((self.current_metadata.unwrap_or_default(), err));
         }
     }
 
@@ -388,7 +397,17 @@ impl<'a> CodeGen<'a> {
     fn lower_simple_statement(&mut self, stmnt: &SimpleStatement) {
         match stmnt {
             SimpleStatement::Expression(expr, metadata) => {
-                self.with_metadata(*metadata).lower_expr(expr);
+                let this = &mut *self.with_metadata(*metadata);
+                if let Expr::Node(node, metadata) = expr
+                    && let &ExprNode::SpawnUserFunction(name, ref args) = node.as_ref()
+                {
+                    this.with_metadata(*metadata)
+                        .lower_spawn(name, args, |start, end, name| {
+                            Instruction::SpawnDetachedTask { start, end, name }
+                        });
+                } else {
+                    this.lower_expr(expr);
+                }
             }
             SimpleStatement::Command { name, args, redirection, metadata } => {
                 let this = &mut *self.with_metadata(*metadata);
@@ -737,6 +756,19 @@ impl<'a> CodeGen<'a> {
                         let (name, ty) = TypedPlace::new_var(this, var).into_arg();
                         this.emit(Instruction::IndirectCall { dest, start, end, name, ty });
                         this.regs.free_many(range);
+                    }
+                    &ExprNode::SpawnUserFunction(name, ref args) => {
+                        this.lower_spawn(name, args, |start, end, name| {
+                            Instruction::SpawnUserTask { dest, start, end, name }
+                        });
+                    }
+                    ExprNode::JoinTask(id) => {
+                        let (mut this, id) = this.lower_expr(id);
+                        let (arg, ty) = id.into_arg();
+                        this.emit(Instruction::JoinTask { dest, arg, ty });
+                    }
+                    ExprNode::Yield => {
+                        this.emit(Instruction::Yield { dest });
                     }
                     ExprNode::Getline(Getline::FromInput(place)) => {
                         this.emit_getline(dest, place.as_ref(), |lhs, tyl| {
@@ -1154,6 +1186,23 @@ impl<'a> CodeGen<'a> {
         (range, ret)
     }
 
+    fn lower_spawn(
+        &mut self,
+        name: Identifier,
+        args: &[Expr],
+        instr: impl FnOnce(Reg, Reg, UserNonLocal) -> Instruction,
+    ) {
+        if self.is_local_name(name) {
+            self.fail_namespace(LoweringError::NonFunctionCall(name.literal.to_string()));
+        }
+        self.bc.needs_concurrency = true;
+        let name = self.symbols.get_user_fun(name);
+        let range = self.gen_call_convention(RtType::Any, args);
+        let (start, end) = range.as_range();
+        self.emit(instr(start, end, name));
+        self.regs.free_many(range);
+    }
+
     fn emit_getline(
         &mut self,
         dest: Reg,
@@ -1167,7 +1216,10 @@ impl<'a> CodeGen<'a> {
             return;
         }
 
-        let record = Place::Record(Expr::Leaf(Atom::Integer(0), self.current_metadata));
+        let record = Place::Record(Expr::Leaf(
+            Atom::Integer(0),
+            self.current_metadata.unwrap_or_default(),
+        ));
         let place = place.unwrap_or(&record);
 
         // gawk evaluates the place eagerly, so even if getline hits EOF, side
@@ -1205,7 +1257,7 @@ impl<'a> CodeGen<'a> {
 
     /// Sets the current metadata until the returned guard is dropped.
     fn with_metadata(&mut self, metadata: MetaId) -> impl DerefMut<Target = Self> {
-        let old = replace(&mut self.current_metadata, metadata);
+        let old = self.current_metadata.replace(metadata);
         Scope::new(self, move |this| this.current_metadata = old)
     }
 
@@ -1261,14 +1313,15 @@ impl<'a> Bytecode<'a> {
     fn with_capacity_in(cap: usize, arena: &'a Bump) -> Self {
         Self {
             code: Vec::with_capacity_in(cap, arena),
-            functions: SymbolTable::new_in(arena),
             metadata: StdVec::with_capacity(cap),
             begin_label: Label(0),
             begin_file_label: Label(0),
             end_file_label: Label(0),
             end_label: Label(0),
             rules_label: Label(0),
+            rules_end_label: Label(0),
             funs_label: Label(0),
+            needs_concurrency: false,
         }
     }
 
@@ -1296,7 +1349,13 @@ impl<'a> Bytecode<'a> {
         CodeRange(self.end_label.0..self.rules_label.0)
     }
 
-    pub fn rules_code(&self) -> CodeRange {
+    /// Runs the rules on a single record.
+    pub const fn rules_code(&self) -> CodeRange {
+        CodeRange(self.rules_label.0..self.rules_end_label.0)
+    }
+
+    /// Runs the rules on every record left in the current input.
+    pub fn rules_loop_code(&self) -> CodeRange {
         CodeRange(self.rules_label.0..self.len())
     }
 

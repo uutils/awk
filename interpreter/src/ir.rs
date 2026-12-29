@@ -114,14 +114,22 @@ pub enum Instruction {
     OutputCall { start: Reg, end: Reg, cmd: Command, redir: Option<Redirection> },
     UserCall { dest: Reg, start: Reg, end: Reg, name: UserNonLocal },
     IndirectCall { dest: Reg, start: Reg, end: Reg, name: Arg, ty: ArgTy },
+    SpawnUserTask { dest: Reg, start: Reg, end: Reg, name: UserNonLocal },
+    // Same, but the handle is unused.
+    SpawnDetachedTask { start: Reg, end: Reg, name: UserNonLocal },
+    JoinTask { dest: Reg, arg: Arg, ty: ArgTy },
+    Yield { dest: Reg },
     Jump { to: Label },
     Branch { then_label: Label, else_label: Label, condition: Reg },
 
-    // Various getline incarnations; TODO: consider variants for `$0` target.
+    // Various getline incantations; TODO: consider variants for `$0` target.
     GetlineInput { dest: Reg, lhs: Arg, tyl: PlaceTy },
     GetlineFile { dest: Reg, lhs: Arg, rhs: Arg, tyl: PlaceTy, tyr: ArgTy },
     GetlinePipe { dest: Reg, lhs: Arg, rhs: Arg, tyl: PlaceTy, tyr: ArgTy },
     GetlineCoproc { dest: Reg, lhs: Arg, rhs: Arg, tyl: PlaceTy, tyr: ArgTy },
+    // Internal instruction, but essentially [`Self::GetlineInput`] with `$0`
+    // destination. Raises [`crate::CtrlSig::NextFile`] on EOF or no input.
+    ReadRecord,
 
     // Traps
     Exit { arg: Arg, ty: ArgTy },
@@ -400,7 +408,8 @@ impl Display for Instruction {
             | Self::ToInt { dest, arg, ty }
             | Self::Negative { dest, arg, ty }
             | Self::CopyS { dest, arg, ty }
-            | Self::CopyP { dest, arg, ty } => {
+            | Self::CopyP { dest, arg, ty }
+            | Self::JoinTask { dest, arg, ty } => {
                 write!(f, "{op} {dest}")?;
                 fmt_arg(f, arg, ty, ", ")
             }
@@ -503,10 +512,18 @@ impl Display for Instruction {
             Self::OutputCall { start, end, cmd, redir: None } => {
                 write!(f, "{cmd} {start}..{end}")
             }
-            Self::UserCall { dest, start, end, name } => {
+            Self::UserCall { dest, start, end, name }
+            | Self::SpawnUserTask { dest, start, end, name } => {
                 write!(f, "{op} {dest}, {name}, {start}..{end}")
             }
-            Self::Next | Self::NextFile | Self::ReturnUnassigned | Self::ExitKeep => {
+            Self::SpawnDetachedTask { start, end, name } => {
+                write!(f, "{op} {name}, {start}..{end}")
+            }
+            Self::Next
+            | Self::NextFile
+            | Self::ReturnUnassigned
+            | Self::ExitKeep
+            | Self::ReadRecord => {
                 write!(f, "{op}")
             }
             Self::ForInKeys { dest, arg, ty } => {
@@ -527,6 +544,7 @@ impl Display for Instruction {
                 fmt_arg(f, lhs, tyl, ", ")?;
                 fmt_arg(f, rhs, tyr, ", ")
             }
+            Self::Yield { dest } => write!(f, "{op} {dest}"),
         }
     }
 }
@@ -577,6 +595,10 @@ impl Instruction {
             Self::UserCall { .. } => "ucall",
             Self::IndirectCall { .. } => "icall",
             Self::OutputCall { .. } => "out",
+            Self::SpawnUserTask { .. } => "uspwn",
+            Self::SpawnDetachedTask { .. } => "dspwn",
+            Self::JoinTask { .. } => "join",
+            Self::Yield { .. } => "yield",
             Self::Jump { .. } => "jmp",
             Self::Return { .. } => "retval",
             Self::ReturnUnassigned => "ret",
@@ -588,6 +610,7 @@ impl Instruction {
             Self::GetlineFile { .. } => "glf",
             Self::GetlinePipe { .. } => "glp",
             Self::GetlineCoproc { .. } => "glc",
+            Self::ReadRecord => "rrec",
         }
     }
 }

@@ -5,12 +5,13 @@
 
 use std::{
     borrow::Cow,
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     cmp::Ordering,
     fmt::Display,
     hash::{Hash, Hasher},
     hint::cold_path,
-    ops::{Add, BitXor, Deref, Div, Mul, Rem, Sub},
+    mem,
+    ops::{Add, BitXor, Deref, Div, Mul, Range, Rem, Sub},
     rc::Rc,
 };
 
@@ -150,9 +151,9 @@ struct AwkStrNum {
 }
 
 #[derive(Debug)]
-struct AwkRegex {
+pub struct AwkRegex {
     #[debug(skip)]
-    automaton: RefCell<Option<Regex>>,
+    automaton: OnceCell<Regex>,
     src: Rc<AwkStr>,
 }
 
@@ -204,10 +205,7 @@ impl<'a> Value<'a> {
     }
 
     pub fn new_regex(vec: RcVec<u8>) -> Self {
-        Self(AwkValue::Regex(Rc::new(AwkRegex {
-            automaton: RefCell::new(None),
-            src: AwkStr::new_rc(RcVec::into_uniq_slice(vec)).into(),
-        })))
+        Self(AwkValue::Regex(Rc::new(AwkRegex::new(vec))))
     }
 
     pub fn new_regex_ref(blob: BlobId) -> Self {
@@ -232,6 +230,30 @@ impl<'a> Value<'a> {
     #[inline(always)]
     pub fn empty_array() -> Self {
         Self(AwkValue::empty_array())
+    }
+
+    #[inline(always)]
+    pub(crate) fn set(&mut self, val: Self) {
+        mem::replace(self, val).discard();
+    }
+
+    /// Drops `self`, skipping the drop glue if there is nothing to free.
+    #[inline(always)]
+    pub(crate) fn discard(self) {
+        if self.0.needs_drop() {
+            drop(self);
+        } else {
+            mem::forget(self);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn increment(&mut self) {
+        let next = match self.0 {
+            AwkValue::Int(AwkInt(n)) if let Some(n) = n.checked_add(1) => Self::new_int(n),
+            _ => Self::new_num(self.to_num() + 1.),
+        };
+        self.set(next);
     }
 
     #[inline(always)]
@@ -275,6 +297,20 @@ impl<'a> Value<'a> {
     }
 
     #[inline(always)]
+    pub(crate) const fn is_string(&self) -> bool {
+        matches!(self.0, AwkValue::String(_) | AwkValue::Str(_))
+    }
+
+    /// True for a string value, which `%c` formats as its first character.
+    #[inline(always)]
+    pub const fn is_textual(&self) -> bool {
+        matches!(
+            self.0,
+            AwkValue::String(_) | AwkValue::Str(_) | AwkValue::Regex(_)
+        )
+    }
+
+    #[inline(always)]
     pub fn string_size_hint(&self) -> usize {
         self.0.string_size_hint()
     }
@@ -303,35 +339,15 @@ impl<'a> Value<'a> {
         }
     }
 
-    pub fn matches_regex(&self, pattern: &Self, mode: ExecMode) -> Result<bool, RegexError> {
-        self.0.matches_regex(&pattern.0, mode)
+    pub const fn as_regex(&self) -> Option<&Rc<AwkRegex>> {
+        match &self.0 {
+            AwkValue::Regex(regex) => Some(regex),
+            _ => None,
+        }
     }
 
-    /// Find the first non-empty match of this regex `Value` in `haystack`.
-    ///
-    /// Compiles and caches the automaton on `AwkRegex` (same path as
-    /// `matches_regex`). Returns `Ok(None)` if `self` is not a regex value.
-    pub fn find_nonempty_match(
-        &self,
-        haystack: &[u8],
-        mode: ExecMode,
-    ) -> Result<Option<std::ops::Range<usize>>, RegexError> {
-        let AwkValue::Regex(pattern) = &self.0 else {
-            return Ok(None);
-        };
-        let mut slot = pattern.automaton.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(regex::automaton(pattern, mode, false)?);
-        }
-        let re = slot.as_ref().expect("regex automaton just ensured");
-        for m in re.find_iter(haystack) {
-            let m = m?;
-            let range: std::ops::Range<usize> = m.range().into();
-            if !range.is_empty() {
-                return Ok(Some(range));
-            }
-        }
-        Ok(None)
+    pub fn matches_regex(&self, pattern: &AwkRegex, mode: ExecMode) -> Result<bool, RegexError> {
+        self.0.matches_regex(pattern, mode)
     }
 
     pub fn array_len(&self) -> Option<usize> {
@@ -385,6 +401,19 @@ impl<'a> Value<'a> {
 }
 
 impl<'a> AwkValue<'a> {
+    #[inline(always)]
+    const fn needs_drop(&self) -> bool {
+        !matches!(
+            self,
+            Self::Float(_)
+                | Self::Str(_)
+                | Self::Bool(_)
+                | Self::Int(_)
+                | Self::Untyped
+                | Self::Unassigned
+        )
+    }
+
     /// Called when loading a variable's value. Forces subsequent uses to be
     /// typed as an AWK scalar (anything that's not an array, basically).
     #[inline(always)]
@@ -424,7 +453,17 @@ impl<'a> AwkValue<'a> {
         }
     }
 
+    #[inline(always)]
     fn to_num(&self) -> f64 {
+        match *self {
+            Self::Float(AwkNum(f)) => f,
+            Self::Int(AwkInt(n)) => n as f64,
+            _ => self.to_num_slow(),
+        }
+    }
+
+    #[inline(never)]
+    fn to_num_slow(&self) -> f64 {
         match self {
             &Self::Float(AwkNum(f)) => f,
             &Self::Int(AwkInt(n)) => n as f64,
@@ -443,6 +482,7 @@ impl<'a> AwkValue<'a> {
         self.to_num().trunc() as i32
     }
 
+    #[inline]
     fn as_str(&self) -> Option<&[u8]> {
         match self {
             Self::String(s) => Some(s),
@@ -453,19 +493,11 @@ impl<'a> AwkValue<'a> {
         }
     }
 
-    fn matches_regex(&self, pattern: &Self, mode: ExecMode) -> Result<bool, RegexError> {
+    fn matches_regex(&self, pattern: &AwkRegex, mode: ExecMode) -> Result<bool, RegexError> {
         let mut subject = Vec::with_capacity(self.string_size_hint());
         self.write_string(&mut subject);
-        let Self::Regex(pattern) = pattern else {
-            todo!("Conversion via lexer!")
-        };
         // TODO: icase wiring
-        let mut r = pattern.automaton.borrow_mut();
-        let r = match &mut *r {
-            Some(r) => r,
-            None => r.insert(regex::automaton(pattern, mode, false)?),
-        };
-        Ok(r.is_match(&subject)?)
+        Ok(pattern.automaton(mode)?.is_match(&subject)?)
     }
 
     fn as_array(&mut self) -> Option<Rc<RefCell<ArrayMap<'a>>>> {
@@ -597,13 +629,14 @@ impl AwkStr {
 
     fn new_rc(ptr: UniqRc<[u8]>) -> UniqRc<Self> {
         // SAFETY: it is repr(transparent). There's no safe way around it :/
-        unsafe { std::mem::transmute::<UniqRc<[u8]>, UniqRc<Self>>(ptr) }
+        unsafe { mem::transmute::<UniqRc<[u8]>, UniqRc<Self>>(ptr) }
     }
 }
 
 impl<'a> Add for &'_ Value<'a> {
     type Output = Value<'a>;
 
+    #[inline(always)]
     fn add(self, rhs: Self) -> Self::Output {
         Value::new_num(AwkNum(self.to_num() + rhs.to_num()))
     }
@@ -830,6 +863,39 @@ impl Deref for AwkStr {
 
     fn deref(&self) -> &Self::Target {
         &self.0
+    }
+}
+
+impl AwkRegex {
+    pub fn new(source: RcVec<u8>) -> Self {
+        Self {
+            automaton: OnceCell::new(),
+            src: AwkStr::new_rc(RcVec::into_uniq_slice(source)).into(),
+        }
+    }
+
+    /// Compiles the regex on first use.
+    pub fn automaton(&self, mode: ExecMode) -> Result<&Regex, RegexError> {
+        if let Some(regex) = self.automaton.get() {
+            return Ok(regex);
+        }
+        let regex = regex::automaton(self, mode, false)?;
+        Ok(self.automaton.get_or_init(|| regex))
+    }
+
+    /// Finds the first non-empty match in `haystack`.
+    pub fn find_nonempty_match(
+        &self,
+        haystack: &[u8],
+        mode: ExecMode,
+    ) -> Result<Option<Range<usize>>, RegexError> {
+        for m in self.automaton(mode)?.find_iter(haystack) {
+            let range: Range<usize> = m?.range().into();
+            if !range.is_empty() {
+                return Ok(Some(range));
+            }
+        }
+        Ok(None)
     }
 }
 

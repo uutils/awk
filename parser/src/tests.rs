@@ -284,6 +284,21 @@ fn test_parser_arrays() {
         ],
     });
 
+    test_parser!(
+        r#"{
+            $1 in a; -1 in a; !x in a; 1 2 in a; 1 + 2 in a; 1 == 2 in a; x ~ y in a
+            x && y in a; x in a in b; x = y in a; x in a ? 1 : 2; getline < "f" in a; getline x in a
+        }"# => {
+            rules: [s![(body
+                (In awk::a (Record 1)) (In awk::a (Negative 1)) (In awk::a (Negation awk::x))
+                (In awk::a (Concat 1 2)) (In awk::a (Add 1 2)) (In awk::a (Eq 1 2))
+                (In awk::a (Matches awk::x awk::y)) (And awk::x (In awk::a awk::y))
+                (In awk::b (In awk::a awk::x)) (Assignment awk::x (In awk::a awk::y))
+                (?: (In awk::a awk::x) 1 2) (In awk::a (getline< "f")) (In awk::a (getline awk::x))
+            )]],
+        }
+    );
+
     test_parser!(is_err!(
         "$(1, 2) in arr",
         "x in 2",
@@ -761,14 +776,14 @@ fn test_parser_builtin_variables() {
 #[test]
 fn test_parser_concurrent() {
     let source = r"
-        @concurrent { print 1 }
-        @concurrent $1 { print 2 }
+        { @concurrent foo(1) }
+        function foo(x) {}
     ";
     test_parser!(source => {
-        concurrent: [
-            s![(body (Print 1))],
-            s![(Record 1)] => s![(body (Print 2))],
+        rules: [
+            s![(body (@concurrent awk::foo 1))],
         ],
+        functions: [("awk::foo", &["awk::x"], s![(body)])],
     });
 }
 

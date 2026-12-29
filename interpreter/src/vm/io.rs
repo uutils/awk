@@ -6,8 +6,7 @@
 #[cfg(unix)]
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 use std::{
-    io::{self, BufRead, ErrorKind},
-    mem::{self},
+    io, mem,
     num::NonZero,
     path::{Path, PathBuf},
 };
@@ -15,11 +14,15 @@ use std::{
 use atoi::atoi;
 use hashbrown::HashMap;
 use memchr::memmem;
-use slab::Slab;
+use parser::MetaId;
 use smallvec::SmallVec;
+use thunderdome::Arena as Thunderdome;
 
-use super::ExecMode;
-use crate::{Interpreter, exactly_one_char, first_char, vm::types::Value};
+use super::{ExecMode, Pending};
+use crate::{
+    CtrlSig, Interpreter, InterpreterError, Signal, TaskId, exactly_one_char, first_char,
+    vm::types::Value,
+};
 
 #[derive(Debug)]
 pub enum FilePath {
@@ -39,24 +42,25 @@ pub enum IoRequest {
     Batched(Box<[Self]>),
 }
 
-#[derive(Debug)]
-pub enum IoResponse {
-    Empty,
-}
-
-/// Identifies a stream in the VM's [`IoTable`]. The first three are stdio and
-/// registered when the table is created.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StreamId(usize);
+/// Generational handle to a stream in the VM's [`IoTable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(transparent)]
+pub struct StreamId(thunderdome::Index);
 
 impl StreamId {
-    pub const STDIN: Self = Self(0);
-    pub const STDOUT: Self = Self(1);
-    pub const STDERR: Self = Self(2);
+    #[inline]
+    pub const fn slot(self) -> usize {
+        self.0.slot() as usize
+    }
 }
 
-/// Default buffer size for block-buffered streams.
-const DEFAULT_BLOCK_SIZE: usize = 8 * 1024;
+/// Default buffer size for block-buffered streams and input reads.
+pub const DEFAULT_BLOCK_SIZE: usize = 8 * 1024;
+/// Buffer size for input reads that are expensive to dispatch.
+pub const LARGE_BLOCK_SIZE: usize = 64 * 1024;
+const DEFAULT_LINE_SIZE: usize = 128;
+// Drop oversized buffers on recycle so one huge write or record does not pin memory.
+const MAX_RETAINED_BUF_CAP: usize = LARGE_BLOCK_SIZE;
 
 /// It is a bit unfortunate that the VM has to own the flushing logic IMO.
 /// Unfortunately, it's the only sensible way to keep a fast path for buffered
@@ -69,10 +73,170 @@ pub(crate) enum FlushBehavior {
     Unbuffered,
 }
 
+/// How `RS` splits input. Also tags the scan cursor, so that changing `RS`
+/// between reads restarts the scan.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Splitter {
+    Regex,
+    Delim([u8; 4], u8),
+    Paragraph,
+}
+
+impl Splitter {
+    #[inline]
+    fn new(rs: &Value, mode: ExecMode) -> Self {
+        if let Some(&[byte @ ..=0x7F]) = rs.as_str()
+            && !rs.is_regex()
+        {
+            return Self::Delim([byte, 0, 0, 0], 1);
+        }
+        let bytes = rs.to_bytes();
+        // Checked first: an empty `@//` also means paragraph mode.
+        if bytes.is_empty() {
+            return Self::Paragraph;
+        }
+        if rs.is_regex() {
+            return Self::Regex;
+        }
+        let posix = mode == ExecMode::Posix;
+        let delim = if posix {
+            first_char(&bytes)
+        } else {
+            exactly_one_char(&bytes)
+        };
+        match delim {
+            Some(c) => Self::delim(c.encode_utf8(&mut [0; 4]).as_bytes()),
+            // POSIX never treats `RS` as a regexp: fall back to the first byte.
+            None if posix => Self::delim(&bytes[..1]),
+            None => Self::Regex,
+        }
+    }
+
+    fn delim(bytes: &[u8]) -> Self {
+        let mut buf = [0; 4];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Self::Delim(buf, bytes.len() as u8)
+    }
+}
+
+pub(crate) struct InputBuf {
+    buf: Vec<u8>,
+    pos: usize,
+    scanned: usize,
+    scan_mode: Splitter,
+    /// Length of `buf` when lent to the driver; `Some` while a read is in flight.
+    inflight_len: Option<usize>,
+    pub(crate) waiter: Option<TaskId>,
+    err: Option<io::Error>,
+    eof: bool,
+}
+
+impl InputBuf {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            pos: 0,
+            scanned: 0,
+            scan_mode: Splitter::Regex,
+            inflight_len: None,
+            waiter: None,
+            err: None,
+            eof: false,
+        }
+    }
+
+    #[inline]
+    fn data(&self) -> &[u8] {
+        &self.buf[self.pos..]
+    }
+
+    #[inline]
+    const fn eof(&self) -> bool {
+        self.eof
+    }
+
+    #[inline]
+    const fn read_in_flight(&self) -> bool {
+        self.inflight_len.is_some()
+    }
+
+    #[inline]
+    fn scan_start(&self, mode: Splitter) -> usize {
+        if self.scan_mode == mode {
+            self.scanned
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    const fn set_scanned(&mut self, mode: Splitter, offset: usize) {
+        self.scan_mode = mode;
+        self.scanned = offset;
+    }
+
+    #[inline]
+    fn consume(&mut self, n: usize) {
+        self.pos += n;
+        self.scanned = 0;
+        if self.pos == self.buf.len() {
+            self.pos = 0;
+            if self.buf.capacity() > MAX_RETAINED_BUF_CAP {
+                self.buf = Vec::new();
+            } else {
+                self.buf.clear();
+            }
+        }
+    }
+
+    fn take_read_buf(&mut self, block_size: usize) -> Vec<u8> {
+        debug_assert!(self.inflight_len.is_none());
+        if self.pos > 0 {
+            let rem = self.buf.len() - self.pos;
+            self.buf.copy_within(self.pos.., 0);
+            self.buf.truncate(rem);
+            self.pos = 0;
+        }
+        if self.buf.capacity() - self.buf.len() < block_size / 2 {
+            self.buf.reserve(block_size);
+        }
+        self.inflight_len = Some(self.buf.len());
+        mem::take(&mut self.buf)
+    }
+
+    fn ingest(&mut self, res: io::Result<Vec<u8>>) {
+        let prev_len = self
+            .inflight_len
+            .take()
+            .expect("read completed without an in-flight read");
+        match res {
+            Ok(buf) => {
+                debug_assert!(buf.len() >= prev_len);
+                if buf.len() == prev_len {
+                    self.eof = true;
+                }
+                self.buf = buf;
+                self.pos = 0;
+            }
+            Err(err) => {
+                self.pos = 0;
+                self.scanned = 0;
+                self.err = Some(err);
+            }
+        }
+    }
+}
+
 pub(crate) struct IoTable {
     // bikeshed: there might be a read and write stream.
     _by_name: HashMap<Box<[u8]>, SmallVec<[StreamId; 2]>>,
-    slots: Slab<Stream>,
+    slots: Thunderdome<Stream>,
+    stdin: Option<StreamId>,
+    stdout: StreamId,
+    stderr: StreamId,
+    current_input: Option<StreamId>,
+    read_size: usize,
 }
 
 pub(crate) struct Stream {
@@ -80,26 +244,40 @@ pub(crate) struct Stream {
     // state: StreamState,      // bikeshed: Opening | Open { flush } | Closed
     /// Bytes printed but not yet handed to the driver.
     out: Vec<u8>,
-    // input: Option<InputBuf>, // buffer + eof + RS leftover
+    pub(crate) input: InputBuf,
     flush: FlushBehavior,
 }
 
 impl Stream {
     #[inline]
     pub(crate) const fn new(flush: FlushBehavior) -> Self {
-        Self { out: Vec::new(), flush }
+        Self { out: Vec::new(), input: InputBuf::new(), flush }
+    }
+
+    #[inline]
+    const fn default_cap(&self) -> usize {
+        match self.flush {
+            FlushBehavior::Block(n) => n,
+            FlushBehavior::Line | FlushBehavior::Unbuffered => DEFAULT_LINE_SIZE,
+        }
     }
 
     /// Enables write access to the inner buffer; returns the inner buffer if it
-    /// needs flushing.
+    /// needs flushing. What `f` wrote is dropped if it fails.
     #[inline]
-    pub(crate) fn fill_with(&mut self, f: impl FnOnce(&mut Vec<u8>)) -> Option<Vec<u8>> {
+    pub(crate) fn fill_with<E>(
+        &mut self,
+        f: impl FnOnce(&mut Vec<u8>) -> Result<(), E>,
+    ) -> Result<Option<Vec<u8>>, E> {
+        if self.out.capacity() == 0 {
+            self.out.reserve(self.default_cap());
+        }
         let mid = self.out.len();
-        f(&mut self.out);
-        self.flush_new(mid)
+        f(&mut self.out).inspect_err(|_| self.out.truncate(mid))?;
+        Ok(self.flush_new(mid))
     }
 
-    /// Applies the flush flushing after `out[mid..]` was appended, and
+    /// Applies the flush policy after `out[mid..]` was appended, and
     /// returns the bytes to send to the driver, if any.
     fn flush_new(&mut self, mid: usize) -> Option<Vec<u8>> {
         match self.flush {
@@ -119,38 +297,93 @@ impl Stream {
         }
     }
 
-    /// Replaces the inner buffer with a fresh one if it is not empty.
+    /// Takes the inner buffer if it is not empty.
     pub(crate) fn take(&mut self) -> Option<Vec<u8>> {
-        if self.out.is_empty() {
-            return None;
+        (!self.out.is_empty()).then(|| mem::take(&mut self.out))
+    }
+
+    pub(crate) fn recycle(&mut self, mut buf: Vec<u8>) {
+        let cap = buf.capacity();
+        let max_cap = MAX_RETAINED_BUF_CAP.max(self.default_cap().saturating_mul(2));
+        if self.out.is_empty() && cap > self.out.capacity() && cap <= max_cap {
+            buf.clear();
+            self.out = buf;
         }
-        let cap = match self.flush {
-            FlushBehavior::Block(n) => n,
-            FlushBehavior::Line | FlushBehavior::Unbuffered => 128,
-        };
-        Some(mem::replace(&mut self.out, Vec::with_capacity(cap)))
     }
 }
 
 impl IoTable {
     pub fn new() -> Self {
-        let mut slots = Slab::new();
-        for flush in [
-            FlushBehavior::Unbuffered, // stdin: never written to
-            FlushBehavior::Line,       // stdout: the driver sets it by tty-ness
-            FlushBehavior::Unbuffered, // stderr
-        ] {
-            slots.insert(Stream::new(flush));
+        let mut slots = Thunderdome::new();
+        let stdin = StreamId(slots.insert(Stream::new(FlushBehavior::Unbuffered)));
+        let stdout = StreamId(slots.insert(Stream::new(FlushBehavior::Line)));
+        let stderr = StreamId(slots.insert(Stream::new(FlushBehavior::Unbuffered)));
+        Self {
+            _by_name: HashMap::new(),
+            slots,
+            stdin: Some(stdin),
+            stdout,
+            stderr,
+            current_input: None,
+            read_size: DEFAULT_BLOCK_SIZE,
         }
-        Self { _by_name: HashMap::new(), slots }
     }
 
     pub(crate) fn get_mut(&mut self, id: StreamId) -> &mut Stream {
         &mut self.slots[id.0]
     }
 
+    pub(crate) fn get_mut_opt(&mut self, id: StreamId) -> Option<&mut Stream> {
+        self.slots.get_mut(id.0)
+    }
+
+    pub(crate) const fn stdin(&self) -> Option<StreamId> {
+        self.stdin
+    }
+
+    pub(crate) const fn stdout(&self) -> StreamId {
+        self.stdout
+    }
+
+    pub(crate) const fn stderr(&self) -> StreamId {
+        self.stderr
+    }
+
+    pub(crate) const fn current_input(&self) -> Option<StreamId> {
+        self.current_input
+    }
+
+    pub(crate) const fn select_stdin(&mut self) -> Option<StreamId> {
+        self.current_input = self.stdin;
+        self.stdin
+    }
+
     pub(crate) fn set_flush(&mut self, id: StreamId, flush: FlushBehavior) {
         self.get_mut(id).flush = flush;
+    }
+
+    pub(crate) fn open_input(&mut self) -> StreamId {
+        let id = StreamId(self.slots.insert(Stream::new(FlushBehavior::Unbuffered)));
+        self.current_input = Some(id);
+        id
+    }
+
+    pub(crate) fn close_input(&mut self, id: StreamId) {
+        if self.stdin == Some(id) {
+            self.stdin = None;
+        }
+        if self.current_input == Some(id) {
+            self.current_input = None;
+        }
+        self.slots.remove(id.0);
+    }
+
+    pub(crate) fn clear_read_waiter(&mut self, id: StreamId, waiter: TaskId) {
+        if let Some(s) = self.get_mut_opt(id)
+            && s.input.waiter == Some(waiter)
+        {
+            s.input.waiter = None;
+        }
     }
 
     /// Takes the buffered output of the first stream that has any.
@@ -163,15 +396,21 @@ impl IoTable {
 
     /// Takes the buffered output of all open writable streams.
     pub(crate) fn flush_all(&mut self) -> IoRequest {
-        IoRequest::Batched(
-            self.slots
-                .iter_mut()
-                .filter_map(|(i, s)| {
-                    s.take()
-                        .map(|buf| IoRequest::Write { id: StreamId(i), buf })
-                })
-                .collect(),
-        )
+        IoRequest::Batched(self.flush_iter().collect())
+    }
+
+    /// Takes the buffered output of all open writable streams.
+    pub(crate) fn flush_iter(&mut self) -> impl Iterator<Item = IoRequest> {
+        self.slots.iter_mut().filter_map(|(i, s)| {
+            s.take()
+                .map(|buf| IoRequest::Write { id: StreamId(i), buf })
+        })
+    }
+
+    pub(crate) fn recycle(&mut self, id: StreamId, buf: Vec<u8>) {
+        if let Some(stream) = self.slots.get_mut(id.0) {
+            stream.recycle(buf);
+        }
     }
 }
 
@@ -210,15 +449,104 @@ impl Interpreter<'_> {
         } else {
             FlushBehavior::Block(DEFAULT_BLOCK_SIZE)
         };
-        self.io.set_flush(StreamId::STDOUT, flush);
+        let stdout = self.vm.io.stdout();
+        self.vm.io.set_flush(stdout, flush);
+    }
+
+    /// Sets how much buffer space each input read is given.
+    pub const fn set_read_size(&mut self, size: usize) {
+        self.vm.io.read_size = size;
+    }
+
+    pub const fn stdin_stream(&self) -> Option<StreamId> {
+        self.vm.io.stdin()
+    }
+
+    pub const fn stdout_stream(&self) -> StreamId {
+        self.vm.io.stdout()
+    }
+
+    pub const fn stderr_stream(&self) -> StreamId {
+        self.vm.io.stderr()
+    }
+
+    pub const fn current_input_stream(&self) -> Option<StreamId> {
+        self.vm.io.current_input()
     }
 
     pub fn flush_one(&mut self) -> Option<IoRequest> {
-        self.io.flush_one()
+        self.vm.io.flush_one()
     }
 
     pub fn flush_all(&mut self) -> IoRequest {
-        self.io.flush_all()
+        self.vm.io.flush_all()
+    }
+
+    pub fn flush_iter(&mut self) -> impl Iterator<Item = IoRequest> {
+        self.vm.io.flush_iter()
+    }
+
+    pub const fn select_stdin(&mut self) -> Option<StreamId> {
+        self.vm.io.select_stdin()
+    }
+
+    pub fn open_input_stream(&mut self) -> StreamId {
+        self.vm.io.open_input()
+    }
+
+    pub fn close_input_stream(&mut self, id: StreamId) {
+        self.vm.io.close_input(id);
+    }
+
+    /// Pushes a completion result for a read operation of the given stream to
+    /// the I/O table, and marks the stream as available. Afterwards, the parked
+    /// task is returned and may be resumed at any time. This also reclaims the
+    /// stream's buffer. Ignores closed streams and ingests abandoned stream's
+    /// data, returning [`None`] in either case.
+    pub fn complete_read(&mut self, id: StreamId, res: io::Result<Vec<u8>>) -> Option<TaskId> {
+        let stream = self.vm.io.get_mut_opt(id)?;
+        stream.input.ingest(res);
+        let waiter = stream.input.waiter.take()?;
+        let task = self.tasks.get_mut(waiter.0)?;
+        debug_assert!(matches!(task.pending, Some(Pending::Read(s)) if s == id));
+        task.pending = None;
+        Some(waiter)
+    }
+
+    /// Pushes a completion result for a write operation of the given stream to
+    /// the original task, if any; this may be resumed if the return value is
+    /// [`Some`]. A [`None`] `task` argument means this was initiated by the
+    /// driver (e.g., error flushes), and the driver handles errors. This also
+    /// recycles the buffers for later reuse. Gives the error back if no task
+    /// will be resumed and observe it.
+    pub fn complete_write(
+        &mut self,
+        task: Option<TaskId>,
+        id: StreamId,
+        res: io::Result<Vec<u8>>,
+    ) -> io::Result<Option<TaskId>> {
+        let err = match res {
+            Ok(buf) => {
+                self.vm.io.recycle(id, buf);
+                None
+            }
+            Err(err) => Some(err),
+        };
+        let waiting = task.and_then(|tid| {
+            let slot = self.tasks.get_mut(tid.0)?;
+            matches!(slot.pending, Some(Pending::Write(s)) if s == id).then_some((tid, slot))
+        });
+        let Some((tid, slot)) = waiting else {
+            return err.map_or(Ok(None), Err);
+        };
+        match err {
+            None => {
+                slot.pending = None;
+                slot.program_counter += 1;
+            }
+            Some(err) => slot.pending = Some(Pending::WriteErr(err)),
+        }
+        Ok(Some(tid))
     }
 
     /// sets the built-in variables about the new file and handles errors from the I/O layer
@@ -238,286 +566,163 @@ impl Interpreter<'_> {
             None => 0,
         };
 
-        self.symbols.filename = Value::new_string(name.into());
-        self.symbols.errno = Value::new_int(errno);
-        self.symbols.fnr = Value::new_int(0);
+        self.vm.symbols.filename = Value::new_string(name.into());
+        self.vm.symbols.errno = Value::new_int(errno);
+        self.vm.symbols.fnr = Value::new_int(0);
         // Like gawk, BEGINFILE never sees the previous file's last record.
         // Without BEGINFILE, $0 survives an empty last file for END.
         if has_begin_file {
-            self.record.clear();
+            self.vm.record.clear();
         }
-
-        // Leftover input must not leak across files.
-        self.rs_leftover.clear();
 
         // TODO: an open error isn't fatal when `PROCINFO` marks input as non-fatal.
         res.map_or(Ok(()), Err)
     }
 
     // TODO: on Windows, we must strip `\r` depending on BINMODE.
-    pub fn read_record(&mut self, mut reader: impl BufRead) -> io::Result<bool> {
-        // At EOF, keep NR, FNR and $0 of the last record for END.
-        // Leftover bytes from a prior regexp `RS` still form a record.
-        if self.rs_leftover.is_empty() && reader.fill_buf()?.is_empty() {
-            return Ok(false);
-        }
-
-        // Update vars
-        // TODO: optimize and make more ergonomic
-        self.symbols.nr = &self.symbols.nr + &Value::new_int(1);
-        self.symbols.fnr = &self.symbols.fnr + &Value::new_int(1);
-
-        let rs = self.symbols.rs.clone();
-        let rs_bytes = &*rs.to_bytes();
-
-        if rs_bytes.is_empty() {
-            // Blank-line separated records (`RS = ""`).
-            self.read_record_blank_lines(reader)
-        } else if rs.is_regex() {
-            // `@/./` is a regexp even though it is a single character.
-            self.read_record_regex(&rs.regex_source(self.mode), reader)
-        } else if self.mode == ExecMode::Posix {
-            // POSIX: never a regexp — only the first character (or first byte).
-            if let Some(c) = first_char(rs_bytes) {
-                self.read_record_until_char(c, reader)
-            } else {
-                self.read_record_until_byte(rs_bytes[0], reader)
-            }
-        } else if let Some(c) = exactly_one_char(rs_bytes) {
-            self.read_record_until_char(c, reader)
-        } else {
-            // Multi-character (or non-UTF-8) `RS` is a regexp (gawk extension).
-            self.read_record_regex(&rs.regex_source(self.mode), reader)
-        }
-    }
-
-    pub fn read_record_regex(&mut self, rs: &[u8], mut reader: impl BufRead) -> io::Result<bool> {
-        self.ensure_rs_regex(rs);
-
-        // Grow the leftover buffer until we see a usable non-empty match or EOF.
-        // Empty matches are ignored: `RS = "()"` must not split between chars.
-        // A match that ends at the buffer end may still grow (e.g. `RS = "\n+"`),
-        // so keep reading unless we have reached EOF.
-        let mut at_eof = false;
-        loop {
-            let range = {
-                let re = self.rs_regex_cache.as_ref().unwrap();
-                re.find_nonempty_match(&self.rs_leftover, self.mode)
-                    .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?
-            };
-            if let Some(range) = range {
-                let touches_end = range.end == self.rs_leftover.len();
-                if !touches_end || at_eof {
-                    let rec = self.record.write_new();
-                    rec.extend_from_slice(&self.rs_leftover[..range.start]);
-                    self.symbols.rt =
-                        Value::new_string(self.rs_leftover[range.start..range.end].into());
-                    self.rs_leftover.drain(..range.end);
-                    return Ok(true);
-                }
-                // Match reaches the end of the buffered input; try to extend it.
-            }
-
-            if at_eof {
-                if self.rs_leftover.is_empty() {
-                    self.symbols.rt = Value::new_str(b"");
-                    return Ok(false);
-                }
-                let rec = self.record.write_new();
-                rec.append(&mut self.rs_leftover);
-                self.symbols.rt = Value::new_str(b"");
-                return Ok(true);
-            }
-
-            let buf = reader.fill_buf()?;
-            if buf.is_empty() {
-                at_eof = true;
-                continue;
-            }
-            let n = buf.len();
-            self.rs_leftover.extend_from_slice(buf);
-            reader.consume(n);
-        }
-    }
-
-    /// Caches a regex `Value` for `RS` while the pattern is unchanged.
-    ///
-    /// gawk keeps `typeof(RS)` as `"string"` after regexp splitting, so we do
-    /// not type-taint `symbols.rs`; the automaton lives in this cache instead.
-    fn ensure_rs_regex(&mut self, rs: &[u8]) {
-        let needs_compile = self
-            .rs_regex_cache
-            .as_ref()
-            .is_none_or(|v| v.as_str() != Some(rs));
-        if needs_compile {
-            self.rs_regex_cache = Some(Value::new_regex(rs.into()));
-        }
-    }
-
-    pub fn read_record_until_char(
+    pub(crate) fn step_read_record(
         &mut self,
-        c: char,
-        mut reader: impl BufRead,
-    ) -> io::Result<bool> {
-        let mut bytes = [0; 4];
-        let bytes = c.encode_utf8(&mut bytes).as_bytes();
-        self.read_record_until_delim(bytes, &mut reader)
-    }
+        current: TaskId,
+        metadata: &[Option<MetaId>],
+    ) -> crate::vm::Result<Option<Signal>> {
+        let Some(id) = self.vm.io.current_input() else {
+            return Ok(Some(self.finish(
+                current,
+                CtrlSig::NextFile,
+                Value::new_unassigned(),
+            )));
+        };
 
-    fn read_record_until_byte(&mut self, byte: u8, mut reader: impl BufRead) -> io::Result<bool> {
-        self.read_record_until_delim(&[byte], &mut reader)
-    }
-
-    /// Character / byte `RS`, consuming any `rs_leftover` from a previous regexp
-    /// `RS` before reading the underlying stream.
-    fn read_record_until_delim(
-        &mut self,
-        delim: &[u8],
-        reader: &mut impl BufRead,
-    ) -> io::Result<bool> {
-        // Drain leftover from a prior regexp RS first so mid-file RS changes
-        // do not drop already-buffered input.
-        if let Some(pos) = find_delim(&self.rs_leftover, delim) {
-            let rec = self.record.write_new();
-            rec.extend_from_slice(&self.rs_leftover[..pos]);
-            self.symbols.rt = Value::new_string(delim.into());
-            self.rs_leftover.drain(..pos + delim.len());
-            return Ok(true);
+        let read_size = self.vm.io.read_size;
+        let input = &mut self.vm.io.get_mut(id).input;
+        if input.read_in_flight() {
+            debug_assert!(input.waiter.is_none());
+            input.waiter = Some(current);
+            self.tasks[current.0].pending = Some(Pending::Read(id));
+            return Ok(Some(Signal::Wait));
+        }
+        if let Some(err) = input.err.take() {
+            let pc = self.tasks[current.0].program_counter;
+            return Err(InterpreterError::Io(self.vm.span_opt_at(pc, metadata), err));
         }
 
-        // It is correct behavior that we terminate the record on EOF too,
-        // even if the text file is malformed (no trailing newline).
-        let (read_ok, found_delim) = {
-            let rec = self.record.write_new();
-            rec.append(&mut self.rs_leftover);
-            match *delim {
-                [byte] => {
-                    // fast path: single search
-                    let read = reader.read_until(byte, rec)?;
-                    let found_delim = rec.pop_if(|&mut last| last == byte).is_some();
-                    (read > 0 || !rec.is_empty() || found_delim, found_delim)
-                }
-                [.., last] => {
-                    // slow path: loop searching multiple bytes or EOF.
-                    let mut found = false;
-                    let mut read_any = false;
-                    while reader.read_until(last, rec)? > 0 {
-                        read_any = true;
-                        if rec.ends_with(delim) {
-                            rec.truncate(rec.len() - delim.len());
-                            found = true;
-                            break;
-                        }
-                    }
-                    (found || read_any || !rec.is_empty(), found)
-                }
-                // This would be a bug in the std. It is often optimized away.
-                _ => unreachable!(),
-            }
-        };
-        self.symbols.rt = if found_delim {
-            Value::new_string(delim.into())
-        } else {
-            Value::new_str(b"")
-        };
-        Ok(read_ok)
-    }
+        let mode = Splitter::new(&self.vm.symbols.rs, self.vm.mode);
 
-    /// Blank-line record separation for `RS = ""`.
-    ///
-    /// Leading newlines are skipped. A record ends at the first blank line; the
-    /// run of separating newlines becomes `RT`. A final newline at EOF (without
-    /// a following blank line) is stripped from the record and stored in `RT`.
-    ///
-    /// Any `rs_leftover` from a previous regexp `RS` is consumed first.
-    pub fn read_record_blank_lines(&mut self, mut reader: impl BufRead) -> io::Result<bool> {
-        // Merge leftover into a working buffer so mid-file RS changes keep bytes.
-        let mut pending = mem::take(&mut self.rs_leftover);
-        let start = pending
-            .iter()
-            .position(|&b| b != b'\n')
-            .unwrap_or(pending.len());
-        pending.drain(..start);
-
-        if pending.is_empty() {
-            // Skip leading newlines on the stream (byte `\n`, not a UTF-8 char).
-            loop {
-                let buf = reader.fill_buf()?;
-                if buf.is_empty() {
-                    self.symbols.rt = Value::new_str(b"");
-                    return Ok(false);
-                }
-                if let [b'\n', ..] = buf {
-                    reader.consume(1);
-                    continue;
-                }
-                break;
-            }
+        if mode == Splitter::Paragraph && input.scan_start(mode) == 0 && skip_newlines(input) {
+            self.vm.symbols.rt = Value::new_str(b"");
         }
+        let (data, eof, start) = (input.data(), input.eof(), input.scan_start(mode));
 
-        let (rt, tail) = {
-            let rec = self.record.write_new();
-            rec.append(&mut pending);
-
-            loop {
-                if let Some((content_len, rt_len)) = blank_line_split(rec) {
-                    let rt = rec[content_len..content_len + rt_len].to_vec();
-                    let tail = rec.split_off(content_len + rt_len);
-                    rec.truncate(content_len);
-                    break (rt, tail);
-                }
-
-                let n = reader.read_until(b'\n', rec)?;
-                if n == 0 || !rec.ends_with(b"\n") {
-                    break (Vec::new(), Vec::new());
-                }
-
-                let buf = reader.fill_buf()?;
-                if buf.is_empty() {
-                    rec.pop();
-                    break (Vec::from(b"\n".as_slice()), Vec::new());
-                }
-                if let [b'\n', ..] = buf {
-                    rec.pop();
-                    let mut rt = Vec::from(b"\n".as_slice());
-                    while {
-                        let b = reader.fill_buf()?;
-                        matches!(b.first(), Some(&b'\n'))
-                    } {
-                        rt.push(b'\n');
-                        reader.consume(1);
+        // Each splitter yields `(record_len, consumed)`; `data[record_len..consumed]` is `RT`.
+        let mut resume = 0;
+        let found = match mode {
+            _ if data.is_empty() => None,
+            Splitter::Delim(buf, len) => {
+                let delim = &buf[..usize::from(len)];
+                resume = data.len().saturating_sub(delim.len() - 1);
+                let hay = &data[start..];
+                let hit = match *delim {
+                    [byte] => memchr::memchr(byte, hay),
+                    _ => memmem::find(hay, delim),
+                };
+                hit.map(|i| (start + i, start + i + delim.len()))
+            }
+            Splitter::Paragraph => {
+                let split = blank_line_split(data, start).map(|(len, rt)| (len, len + rt));
+                resume = split.map_or(
+                    data.len() - usize::from(data.ends_with(b"\n")),
+                    |(len, _)| len,
+                );
+                split.filter(|&(_, end)| eof || end < data.len())
+            }
+            Splitter::Regex => {
+                let re = self.vm.rs_regex.get_or_insert_with(|| {
+                    self.vm.regexes.resolve(&self.vm.symbols.rs, self.vm.mode)
+                });
+                // A match touching the end may still grow.
+                match re.find_nonempty_match(data, self.vm.mode) {
+                    Ok(m) => m
+                        .filter(|m| eof || m.end < data.len())
+                        .map(|m| (m.start, m.end)),
+                    Err(e) => {
+                        let pc = self.tasks[current.0].program_counter;
+                        return Err(InterpreterError::Regex(
+                            self.vm.span_opt_at(pc, metadata),
+                            e,
+                        ));
                     }
-                    break (rt, Vec::new());
                 }
             }
         };
+        let found = found.or_else(|| {
+            let trim = usize::from(mode == Splitter::Paragraph && data.ends_with(b"\n"));
+            (eof && !data.is_empty()).then(|| (data.len() - trim, data.len()))
+        });
 
-        self.rs_leftover = tail;
-        self.symbols.rt = Value::new_string(rt.as_slice().into());
-        Ok(true)
+        let Some((len, end)) = found else {
+            if eof {
+                return Ok(Some(self.finish(
+                    current,
+                    CtrlSig::NextFile,
+                    Value::new_unassigned(),
+                )));
+            }
+            input.set_scanned(mode, resume);
+            let buf = input.take_read_buf(read_size);
+            input.waiter = Some(current);
+            self.tasks[current.0].pending = Some(Pending::Read(id));
+            return Ok(Some(Signal::Suspend(IoRequest::Read { id, buf })));
+        };
+        self.vm.record.write_new().extend_from_slice(&data[..len]);
+        set_rt(&mut self.vm.symbols.rt, &data[len..end]);
+        input.consume(end);
+        self.vm.symbols.nr.increment();
+        self.vm.symbols.fnr.increment();
+        Ok(None)
     }
 }
 
-/// Finds a blank-line boundary in `buf`.
+/// Drops the newlines ahead of a paragraph. One is kept while nothing else has
+/// arrived, so that a newline-only stream still clears `RT` (returns `true`).
+fn skip_newlines(input: &mut InputBuf) -> bool {
+    let data = input.data();
+    let lead = data.iter().take_while(|&&b| b == b'\n').count();
+    if lead < data.len() {
+        input.consume(lead);
+    } else if lead > 0 {
+        if input.eof() {
+            input.consume(lead);
+            return true;
+        }
+        input.consume(lead - 1);
+    }
+    false
+}
+
+#[inline]
+fn set_rt(var: &mut Value<'_>, rt: &[u8]) {
+    var.set(match rt {
+        b"" => Value::new_str(b""),
+        b"\n" => Value::new_str(b"\n"),
+        b"\n\n" => Value::new_str(b"\n\n"),
+        // Often the same as in the last record: don't allocate it again.
+        _ if var.is_string() && var.as_str() == Some(rt) => return,
+        _ => Value::new_string(rt.into()),
+    });
+}
+
+/// Finds a blank-line boundary in `buf`, starting from `start`.
 ///
 /// Returns `(content_len, rt_len)` where `buf[..content_len]` is the record and
 /// `buf[content_len..content_len + rt_len]` is the run of separator newlines.
 /// Boundaries are newline *bytes* (`0x0A`), matching awk's byte-oriented records.
-fn blank_line_split(buf: &[u8]) -> Option<(usize, usize)> {
-    for (i, &b) in buf.iter().enumerate() {
-        if b != b'\n' || buf.get(i + 1) != Some(&b'\n') {
-            continue;
+fn blank_line_split(buf: &[u8], start: usize) -> Option<(usize, usize)> {
+    for rel in memchr::memchr_iter(b'\n', &buf[start..]) {
+        let i = start + rel;
+        if buf.get(i + 1) == Some(&b'\n') {
+            let rt_len = buf[i..].iter().take_while(|&&c| c == b'\n').count();
+            return Some((i, rt_len));
         }
-        let rt_len = buf[i..].iter().take_while(|&&c| c == b'\n').count();
-        return Some((i, rt_len));
     }
     None
-}
-
-/// Byte offset of the first occurrence of `delim` in `haystack`.
-fn find_delim(haystack: &[u8], delim: &[u8]) -> Option<usize> {
-    if delim.is_empty() {
-        return None;
-    }
-    memmem::find(haystack, delim)
 }

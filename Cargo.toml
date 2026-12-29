@@ -4,9 +4,16 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "awk"
 path = "src/main.rs"
+
+[[bench]]
+name = "benchmarks"
+harness = false
 
 [workspace.package]
 version = "0.1.0"
@@ -31,11 +38,15 @@ ahash = "0.8.12"
 derive_more = { version = "2.1.1", features = ["full"] }
 ariadne = "0.6.0"
 atoi = "3.1.0"
+bigdecimal = "0.4.11"
+uucore = { version = "0.13.0", default-features = false, features = ["format", "signals"] }
+thunderdome = "0.6.1"
 
 [dependencies]
 lexer.workspace = true
 interpreter.workspace = true
 parser.workspace = true
+uucore.workspace = true
 either.workspace = true
 memchr.workspace = true
 thiserror.workspace = true
@@ -43,10 +54,17 @@ bumpalo.workspace = true
 clap = { version = "4.6.7", features = ["derive"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-comfy-table = "8.0.0"
+comfy-table = { version = "8.0.0", default-features = false }
+blocking = "1.7.0"
+polling = "3.12.0"
+parking_lot = "0.13.0"
 
 [dev-dependencies]
 ctor = "1.0"
+divan = { version = "6.2.0", package = "codspeed-divan-compat" }
+rustix = { version = "1.1.4", default-features = false, features = ["stdio"] }
+tempfile = "3.27.0"
+uucore = { workspace = true, features = ["benchmark"] }
 uutests = "0.13"
 
 [profile.release]

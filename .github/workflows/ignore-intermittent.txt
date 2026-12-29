@@ -5,3 +5,6 @@
 # Example:
 # basic_substitution
 # line_address_test
+arrayind1
+forref
+nsforloop

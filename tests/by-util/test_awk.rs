@@ -31,6 +31,106 @@ fn bare_exit_in_end_keeps_status() {
 }
 
 #[test]
+fn printf_formats_its_arguments() {
+    ucmd()
+        .arg(r#"BEGIN { printf "%5.2f|%-4d|%x|%c|%s|%%\n", 3.14159, 7, 255, 65, "ok" }"#)
+        .succeeds()
+        .stdout_only(" 3.14|7   |ff|A|ok|%\n");
+    ucmd()
+        .arg(r#"BEGIN { printf("%d-%*d|%.2e\n", 1, 3, 2, 12345) }"#)
+        .succeeds()
+        .stdout_only("1-  2|1.23e+04\n");
+    ucmd()
+        .arg(r#"BEGIN { printf "%d %x %o %g\n", -1, -1, -8, 0.0001 }"#)
+        .succeeds()
+        .stdout_only("-1 ffffffffffffffff 1777777777777777777770 0.0001\n");
+}
+
+#[test]
+fn printf_without_newline_and_with_extra_arguments() {
+    ucmd()
+        .arg(r#"BEGIN { printf "no newline"; printf "abc\n", 1, 2 }"#)
+        .succeeds()
+        .stdout_only("no newlineabc\n");
+}
+
+#[test]
+fn printf_shares_stdout_with_print() {
+    ucmd()
+        .arg(r#"BEGIN { print "a"; printf "%s", "b"; print "c" }"#)
+        .succeeds()
+        .stdout_only("a\nbc\n");
+}
+
+#[test]
+fn printf_missing_argument_is_fatal_after_earlier_output() {
+    ucmd()
+        .arg(r#"BEGIN { print "before"; printf "%s %s\n", "a" }"#)
+        .fails_with_code(2)
+        .stdout_is("before\n")
+        .stderr_contains("Not enough arguments");
+}
+
+#[test]
+fn printf_huge_precision_is_written_out_not_a_panic() {
+    ucmd()
+        .arg(r#"BEGIN { printf "%.70000f\n", 1 }"#)
+        .succeeds()
+        .stdout_str_check(|s| s.len() == 70_003 && s.starts_with("1.0"));
+    ucmd()
+        .arg(r#"BEGIN { printf "%.70000d|", 1 }"#)
+        .succeeds()
+        .stdout_str_check(|s| s.len() == 70_001 && s.ends_with("1|"));
+}
+
+#[test]
+fn printf_width_above_the_limit_is_fatal() {
+    ucmd()
+        .arg(r#"BEGIN { printf "%999999999999d|\n", 1 }"#)
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains("larger than");
+}
+
+#[test]
+fn printf_counts_width_and_precision_in_characters() {
+    ucmd()
+        .arg(r#"BEGIN { printf "%.1s|%3s|%3c|\n", "éa", "é", "é" }"#)
+        .succeeds()
+        .stdout_only("é|  é|  é|\n");
+}
+
+#[test]
+fn printf_positional_arguments_and_mixing() {
+    ucmd()
+        .arg(r#"BEGIN { printf "%2$s%1$s|%1$s\n", "a", "b" }"#)
+        .succeeds()
+        .stdout_only("ba|a\n");
+    ucmd()
+        .arg(r#"BEGIN { printf "%s %1$s\n", "a" }"#)
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains("mix");
+}
+
+#[test]
+fn printf_negative_nan_and_alternate_g() {
+    ucmd()
+        .arg(r#"BEGIN { printf "%f|%#.3g|%#g\n", "-nan", 123, 100000 }"#)
+        .succeeds()
+        .stdout_only("-nan|123.|100000.\n");
+}
+
+#[test]
+fn printf_without_a_format_is_fatal() {
+    ucmd()
+        .arg("BEGIN { printf }")
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains("format string");
+}
+
+#[test]
 fn regex_literal_escaped_pipe_and_backslash_are_literal() {
     ucmd()
         .arg(r#"/a\|b/ { print "pipe" } /a\\b/ { print "bs" }"#)
@@ -634,6 +734,99 @@ fn source_option_takes_the_first_operand_as_input() {
 }
 
 #[test]
+fn argv_and_argc_are_set() {
+    ucmd()
+        .args(&["BEGIN { print ARGC, ARGV[1], ARGV[2] }", "first", "x=1"])
+        .succeeds()
+        .stdout_only("3 first x=1\n");
+}
+
+#[test]
+fn argv_zero_is_the_program_name() {
+    ucmd()
+        .arg("BEGIN { print ARGC, ARGV[0] }")
+        .succeeds()
+        .stdout_only("1 awk\n");
+}
+
+#[test]
+fn argv_leaves_out_options_and_the_program_text() {
+    ucmd()
+        .args(&[
+            "-F",
+            ":",
+            "--",
+            "BEGIN { print ARGC, ARGV[1], ARGV[2], ARGV[3] }",
+            "in.txt",
+            "-",
+            "n=2",
+        ])
+        .succeeds()
+        .stdout_only("4 in.txt - n=2\n");
+}
+
+#[test]
+fn argv_starts_after_options_with_attached_values() {
+    for option in ["-F:", "--field-separator=:", "-bF:"] {
+        ucmd()
+            .args(&[option, "BEGIN { print ARGC, ARGV[1], FS }", "x"])
+            .succeeds()
+            .stdout_only("2 x :\n");
+    }
+}
+
+#[test]
+fn argv_starts_at_the_first_operand_with_a_program_file() {
+    let ts = uutests::util::TestScenario::new("awk");
+    ts.fixtures
+        .write("args.awk", "BEGIN { print ARGC, ARGV[1], ARGV[2] }\n");
+    ts.cmd(crate::TESTS_BINARY)
+        .args(&["-f", "args.awk", "data", "more"])
+        .succeeds()
+        .stdout_only("3 data more\n");
+}
+
+#[test]
+fn argv_keeps_a_double_dash_after_the_program_text() {
+    ucmd()
+        .args(&["BEGIN { print ARGC, ARGV[1], ARGV[2] }", "--", "x"])
+        .succeeds()
+        .stdout_only("3 -- x\n");
+}
+
+#[test]
+fn argv_keeps_options_after_the_program_text() {
+    ucmd()
+        .args(&["BEGIN { print ARGC, ARGV[1], ARGV[2] }", "-v", "x=1"])
+        .succeeds()
+        .stdout_only("3 -v x=1\n");
+}
+
+#[test]
+fn argv_keeps_a_double_dash_after_the_first_operand_with_a_program_file() {
+    let ts = uutests::util::TestScenario::new("awk");
+    ts.fixtures.write(
+        "args.awk",
+        "BEGIN { print ARGC, ARGV[1], ARGV[2], ARGV[3] }\n",
+    );
+    ts.cmd(crate::TESTS_BINARY)
+        .args(&["-f", "args.awk", "data", "--", "-v"])
+        .succeeds()
+        .stdout_only("4 data -- -v\n");
+}
+
+#[test]
+fn argv_drops_a_double_dash_before_the_first_operand_with_a_program_file() {
+    let ts = uutests::util::TestScenario::new("awk");
+    ts.fixtures
+        .write("args.awk", "BEGIN { print ARGC, ARGV[1] }\n");
+    ts.cmd(crate::TESTS_BINARY)
+        .args(&["--file", "args.awk", "--", "data"])
+        .succeeds()
+        .stdout_only("2 data\n");
+}
+
+#[test]
 fn switch_default_in_middle_fallthrough() {
     ucmd()
         .arg("BEGIN { x = 1; switch (x) { case 1: print 1; default: print 2; case 3: print 3 } }")
@@ -853,18 +1046,170 @@ fn write_to_dev_full_does_not_panic() {
         .stderr(Stdio::piped())
         .output()
         .expect("failed to spawn awk");
-    // A panic also exits with 2, so tell them apart by the message. The write
-    // error must be reported as a fatal error rather than silently dropped.
+    // The write error must be reported rather than silently dropped.
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         !stderr.contains("panicked"),
         "awk panicked on write to /dev/full: stderr={stderr}"
     );
-    assert_eq!(output.status.code(), Some(2), "stderr={stderr}");
+    assert_eq!(output.status.code(), Some(1), "stderr={stderr}");
     assert!(
-        stderr.contains("No space left on device"),
+        stderr.contains("warning: error writing standard output: No space left on device"),
         "write error was not reported: stderr={stderr}"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_final_flush_keeps_the_exit_status() {
+    for (program, code) in [
+        ("BEGIN { print 1 } END { }", 1),
+        ("BEGIN { print 1; exit 3 }", 3),
+        ("BEGIN { print 1; exit 3 } END { exit }", 3),
+        ("BEGIN { print 1; exit 3 } END { exit 0 }", 0),
+        ("BEGIN { print 1; exit 0 }", 0),
+        ("BEGIN { print 1; exit }", 0),
+        ("{ print 1 } END { exit }", 0),
+    ] {
+        let dev_full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        ucmd()
+            .arg(program)
+            .pipe_in("x\n")
+            .set_stdout(dev_full)
+            .ignore_stdin_write_error()
+            .run()
+            .code_is(code)
+            .stderr_contains("warning: error writing standard output: No space left on device");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn syntax_error_exits_one_when_stderr_is_full() {
+    let dev_full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    ucmd()
+        .arg("BEGIN {")
+        .set_stderr(dev_full)
+        .fails_with_code(1);
+}
+
+// Unlike a failed final flush, a write that fails while the program runs is fatal.
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_write_while_running_is_fatal() {
+    let dev_full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    ucmd()
+        .arg("BEGIN { for (i = 0; i < 200000; i++) print i; exit 0 }")
+        .set_stdout(dev_full)
+        .fails_with_code(2)
+        .stderr_contains("No space left on device");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_write_of_a_dead_task_is_fatal() {
+    // More yields let the failure reach the writer before it is killed.
+    for yields in [0, 1, 1000] {
+        for program in [
+            "function kill() { pause(); nextfile }
+             { @concurrent kill(); fill() }",
+            "function kill() { pause(); exit 0 }
+             { @concurrent kill(); fill() }",
+            "BEGIN { @concurrent fill(); pause(); exit 0 }",
+            "END { @concurrent fill(); pause(); exit }",
+        ] {
+            let dev_full = std::fs::OpenOptions::new()
+                .write(true)
+                .open("/dev/full")
+                .unwrap();
+            ucmd()
+                .arg(format!(
+                    "function fill(i) {{ for (i = 0; i < 3000; i++) print i }}
+                     function pause(i) {{ yield(); for (i = 0; i < {yields}; i++) yield() }}
+                     {program}"
+                ))
+                .pipe_in("x\n")
+                .set_stdout(dev_full)
+                .ignore_stdin_write_error()
+                .fails_with_code(2)
+                .stderr_contains("No space left on device");
+        }
+    }
+}
+
+// gawk dies from SIGPIPE when stdout breaks, even if its parent ignored the signal.
+#[cfg(unix)]
+#[test]
+fn broken_stdout_kills_awk_with_sigpipe() {
+    for parent in ["", "trap '' PIPE; "] {
+        for program in [
+            "BEGIN { print 1 }",
+            "BEGIN { print 1; exit 3 }",
+            "BEGIN { for (i = 0; i < 200000; i++) print i }",
+            "function f(i) { for (i = 0; i < 200000; i++) print i } BEGIN { @concurrent f() }",
+        ] {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            uutests::util::TestScenario::new("awk")
+                .cmd("sh")
+                .arg("-c")
+                .arg(format!("{parent}exec \"$0\" \"$1\""))
+                .args(&[crate::TESTS_BINARY, program])
+                .set_stdout(writer)
+                .run()
+                .signal_name_is("PIPE")
+                .no_stderr();
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "needs output pipes"]
+fn broken_output_pipe_is_fatal() {
+    ucmd()
+        .arg(r#"BEGIN { for (i = 0; i < 200000; i++) print i | "true"; print "after" } END { print "end" }"#)
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains(r#"fatal: print to "true" failed: Broken pipe"#);
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "needs output pipes and PROCINFO nonfatal I/O"]
+fn broken_nonfatal_output_pipe_does_not_stop_awk() {
+    for key in [r#""NONFATAL""#, r#""true", "NONFATAL""#] {
+        ucmd()
+            .arg(format!(
+                r#"BEGIN {{ PROCINFO[{key}] = 1; for (i = 0; i < 200000; i++) print i | "true"; print "after" }}"#
+            ))
+            .succeeds()
+            .stdout_only("after\n");
+    }
+}
+
+// `NONFATAL` does not apply to stdout.
+#[cfg(unix)]
+#[test]
+#[ignore = "needs PROCINFO nonfatal I/O"]
+fn broken_stdout_kills_awk_despite_nonfatal() {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    ucmd()
+        .arg(r#"BEGIN { PROCINFO["NONFATAL"] = 1; for (i = 0; i < 200000; i++) print i }"#)
+        .set_stdout(writer)
+        .run()
+        .signal_name_is("PIPE")
+        .no_stderr();
 }
 
 // Buffered output must still come out before a fatal runtime error.
@@ -875,6 +1220,26 @@ fn output_before_a_fatal_error_is_kept() {
         .fails()
         .code_is(2)
         .stdout_is("before\n");
+}
+
+// Reading NF splits the record, so an invalid FS or FPAT regex must be a
+// fatal error there too, not a panic (which also exits with 2).
+#[test]
+fn nf_with_an_invalid_split_regex_is_a_fatal_error() {
+    for args in [
+        &["BEGIN { FS = \"a(\" } { print NF }"][..],
+        &["BEGIN { FPAT = \"a(\" } { print NF }"],
+        &["BEGIN { FS = \"a(\" } { NF++ }"],
+        &["-F", "a(", "{ x = NF }"],
+        &["BEGIN { FS = \"a(\" } { NF = 2 }"],
+    ] {
+        ucmd()
+            .args(args)
+            .pipe_in("xaxbx\n")
+            .fails_with_code(2)
+            .stderr_does_not_contain("panicked")
+            .stderr_contains("unbalanced (");
+    }
 }
 
 // Chaining non-associative operators must report this help text.
@@ -1307,6 +1672,24 @@ fn rs_single_char_splits_and_sets_rt() {
         .pipe_in("AmeliauAnthonyuBill")
         .succeeds()
         .stdout_is("[Amelia] RT=[u]\n[Anthony] RT=[u]\n[Bill] RT=[]\n");
+}
+
+#[test]
+fn rt_is_set_again_after_the_program_assigns_it() {
+    ucmd()
+        .arg(r#"BEGIN { RS = ";" } { print "[" RT "]"; RT = "x" }"#)
+        .pipe_in("a;b;c")
+        .succeeds()
+        .stdout_is("[;]\n[;]\n[]\n");
+}
+
+#[test]
+fn nr_counts_past_i32_max() {
+    ucmd()
+        .arg("BEGIN { NR = 2147483645 } { print NR, FNR }")
+        .pipe_in("a\nb\nc\n")
+        .succeeds()
+        .stdout_is("2147483646 1\n2147483647 2\n2147483648 3\n");
 }
 
 /// gawk manual "Record Splitting with gawk": regexp `RS` and `RT`.
@@ -1773,7 +2156,10 @@ fn missing_input_file_is_fatal() {
     ucmd()
         .args(&["END { print \"after\" }", "absent-input.txt"])
         .fails_with_code(2)
-        .no_stdout();
+        .no_stdout()
+        .stderr_contains(
+            "fatal: cannot open file `absent-input.txt' for reading: No such file or directory",
+        );
 }
 
 #[test]
@@ -2308,6 +2694,52 @@ fn separator_mode_switch_applies_to_the_next_record() {
 }
 
 #[test]
+fn regex_separator_changes_between_records() {
+    // (program, expected stdout)
+    let cases = [
+        (
+            r#"{ print $2; FS = (NR % 2) ? "[;]+" : "[,]+" }"#,
+            "\n1\nb;;1\n1\n",
+        ),
+        (
+            r#"{ print $1; FPAT = (NR % 2) ? "[0-9]+" : "[a-z]+" }"#,
+            "a,,b;;1\n1\na\n1\n",
+        ),
+        (
+            r#"BEGIN { FS = "[,]+" } { print $2; if (NR == 1) FPAT = "[0-9]+"; if (NR == 2) FS = "[;]+" }"#,
+            "b;;1\n\n1\n1\n",
+        ),
+        // The same separator over several records, some of them not ASCII.
+        (
+            r#"BEGIN { FS = "[,;]+" } { if (NR == 3) $0 = "é,ñ;x"; print $2, NF }"#,
+            "b 3\nb 3\nñ 3\nb 3\n",
+        ),
+    ];
+    for (program, expected) in cases {
+        ucmd()
+            .arg(program)
+            .pipe_in("a,,b;;1\n".repeat(4))
+            .succeeds()
+            .stdout_is(expected);
+    }
+}
+
+#[test]
+fn regex_record_separator_changes_between_records() {
+    let programs = [
+        r#"BEGIN { RS = "[0-9]+" } { print $0 "|" RT; RS = (NR % 2) ? "[;]+" : "[0-9]+" }"#,
+        r#"BEGIN { RS = @/[0-9]+/ } { print $0 "|" RT; if (NR % 2) RS = @/[;]+/; else RS = @/[0-9]+/ }"#,
+    ];
+    for program in programs {
+        ucmd()
+            .arg(program)
+            .pipe_in("a1b22c333d;;e;f1g;;h")
+            .succeeds()
+            .stdout_is("a|1\nb22c333d|;;\ne;f|1\ng|;;\nh|\n");
+    }
+}
+
+#[test]
 fn regex_field_separator_skips_null_matches() {
     // A match of the empty string never separates fields, but the search
     // goes on after it.
@@ -2497,6 +2929,20 @@ fn for_in_over_an_array_parameter_and_a_subscripted_array() {
 }
 
 #[test]
+fn in_binds_looser_than_arithmetic_and_concatenation() {
+    for (program, expected) in [
+        (r#"BEGIN { $0 = "q"; n["q"]; print $1 in n }"#, "1\n"),
+        ("BEGIN { n[-1]; print -1 in n }", "1\n"),
+        ("BEGIN { n[12]; print 1 2 in n }", "1\n"),
+        ("BEGIN { n[7]; print 1 + 2 * 3 in n }", "1\n"),
+        ("BEGIN { n[0]; print 1 == 2 in n }", "1\n"),
+        ("BEGIN { n[1]; print 0 && 5 in n, 1 in n in n }", "0 1\n"),
+    ] {
+        ucmd().arg(program).succeeds().stdout_only(expected);
+    }
+}
+
+#[test]
 fn for_in_over_a_scalar_is_fatal() {
     ucmd()
         .arg("BEGIN { a = 1; for (k in a) print k }")
@@ -2622,6 +3068,505 @@ fn typed_regex_separators_are_regexes() {
         .pipe_in("a.bc")
         .succeeds()
         .stdout_only("4\n");
+}
+
+#[test]
+fn printf_invalid_utf8_counts_one_character_per_byte() {
+    ucmd()
+        .arg(r#"BEGIN { printf "[%.0s][%.1s][%3s]\n", "\200", "\2435", "\200" }"#)
+        .succeeds()
+        .stdout_is_bytes(b"[][\xa3][  \x80]\n");
+}
+
+#[test]
+fn printf_character_of_an_invalid_lead_is_one_byte() {
+    ucmd()
+        .arg(r#"BEGIN { printf "%c|%c|", "\xe9ab", "\xffabc" }"#)
+        .succeeds()
+        .stdout_is_bytes(b"\xe9|\xff|");
+}
+
+#[test]
+fn printf_infinity_and_nan_case_follows_the_conversion() {
+    // The sign of log(-1) depends on the C library, so the NaNs come from strings.
+    ucmd()
+        .arg(
+            r#"BEGIN { printf "%X|%x|%G|%d|%G|%d\n", -log(0), -log(0), "+nan", "+nan", "-nan", "-nan" }"#,
+        )
+        .succeeds()
+        .stdout_only("+INF|+inf|+NAN|+nan|-NAN|-nan\n");
+}
+
+#[test]
+fn printf_plain_star_cannot_mix_with_positional_conversions() {
+    ucmd()
+        .arg(r#"BEGIN { printf "%1$s %*d\n", "a", 3 }"#)
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains("mix");
+}
+
+#[test]
+fn printf_huge_position_is_a_missing_argument() {
+    ucmd()
+        .arg(r#"BEGIN { printf "%99999999999999999999$s|\n", "a" }"#)
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains("Not enough arguments");
+}
+
+#[test]
+fn printf_length_modifiers_are_ignored_once_each() {
+    ucmd()
+        .arg(r#"BEGIN { printf "%jd|%zu|%tx|%hd|%Lf|%jzthlLd|", 1, 2, 255, 3, 4, 5 }"#)
+        .succeeds()
+        .stdout_only("1|2|ff|3|4.000000|5|");
+    ucmd()
+        .arg(r#"BEGIN { printf "%jjd|%zzd|%d|", 42 }"#)
+        .succeeds()
+        .stdout_only("%jjd|%zzd|42|");
+}
+
+#[test]
+fn printf_hexadecimal_floats() {
+    ucmd()
+        .arg(
+            r#"BEGIN { printf "%a|%A|%.2a|%020a|%-10a|%+a|%#a\n", 1, 255.5, 3.14159, 1, 1, 1, 1 }"#,
+        )
+        .succeeds()
+        .stdout_only(
+            "0x1p+0|0X1.FFP+7|0x1.92p+1|0x000000000000001p+0|0x1p+0    |+0x1p+0|0x1.p+0\n",
+        );
+}
+
+#[test]
+fn printf_position_zero_is_fatal() {
+    for format in ["%0$s", "%00$s", "%1$s|%0$s", "%0$z", "%0$%", "%0$"] {
+        ucmd()
+            .arg(format!(r#"BEGIN {{ printf "{format}", "a" }}"#))
+            .fails_with_code(2)
+            .no_stdout()
+            .stderr_contains("positions start at 1");
+    }
+}
+
+#[test]
+fn printf_star_followed_by_digits_needs_a_dollar() {
+    for format in ["%*5d", "%.*5d", "%*05d", "%*5%", "%*5", "%1$*5d"] {
+        ucmd()
+            .arg(format!(r#"BEGIN {{ printf "{format}", 3, 42 }}"#))
+            .fails_with_code(2)
+            .no_stdout()
+            .stderr_contains("must be a position");
+    }
+}
+
+#[test]
+fn printf_positions_are_fatal_in_posix_mode() {
+    for mode in ["--posix", "--traditional"] {
+        for format in ["%1$s", "%0$s", "%*1$d", "%5$", "%1$%"] {
+            ucmd()
+                .args(&[mode, &format!(r#"BEGIN {{ printf "{format}", "a" }}"#)])
+                .fails_with_code(2)
+                .no_stdout()
+                .stderr_contains("not available with");
+        }
+    }
+}
+
+#[test]
+fn printf_digits_after_a_star_in_posix_mode() {
+    for mode in ["--posix", "--traditional"] {
+        ucmd()
+            .args(&[
+                mode,
+                r#"BEGIN { printf "%*5d|%*05d|%.*5d|", 3, 42, 3, 42, 3, 42 }"#,
+            ])
+            .succeeds()
+            .stdout_only("   42|00042|%.*5d|");
+    }
+}
+
+#[test]
+fn string_pattern_is_a_dynamic_regex() {
+    for (program, input, expected) in [
+        (r#"$0 ~ "a""#, "abc\n", "abc\n"),
+        (r#"{ if ($0 ~ "b+") print "y" }"#, "abc\n", "y\n"),
+        (r#"$0 ~ "a\\+b""#, "a+b\n", "a+b\n"),
+        (r#"$0 ~ "\\.""#, "a.b\naxb\n", "a.b\n"),
+        (r#"$0 ~ "a\\tb""#, "a\tb\natb\n", "a\tb\n"),
+        (r#"$0 !~ "z""#, "abc\n", "abc\n"),
+        (r#"$0 !~ "b""#, "abc\n", ""),
+        (r#"{ x = "^a"; if ($0 ~ x) print "m" }"#, "abc\n", "m\n"),
+        (
+            r#"$0 ~ "[0-9]$" { print "n:" $0 }"#,
+            "a1\nb2\nc\n",
+            "n:a1\nn:b2\n",
+        ),
+        (r"{ print ($0 ~ 1), ($0 !~ 1) }", "a1\n", "1 0\n"),
+    ] {
+        ucmd()
+            .arg(program)
+            .pipe_in(input)
+            .succeeds()
+            .stdout_is(expected);
+    }
+}
+
+#[test]
+fn dynamic_regex_cache_keeps_results_past_its_limit() {
+    ucmd()
+        .arg(r#"BEGIN { for (i = 0; i < 600; i++) if (("x" i) ~ ("^x" i "$")) n++; print n }"#)
+        .succeeds()
+        .stdout_is("600\n");
+}
+
+#[test]
+fn invalid_dynamic_regex_fails() {
+    ucmd()
+        .arg(r#"BEGIN { print ("a" ~ "(") }"#)
+        .fails_with_code(2)
+        .stdout_is("")
+        .stderr_contains("unbalanced (")
+        .stderr_does_not_contain("panicked");
+}
+
+#[test]
+fn concurrent_eof_drains_tasks_before_end() {
+    ucmd()
+        .arg(
+            r"
+            function agg(v) { yield(); yield(); sum += v }
+            { @concurrent agg($1) }
+            END { print sum }
+            ",
+        )
+        .pipe_in("10\n20\n30\n")
+        .succeeds()
+        .stdout_only("60\n");
+
+    ucmd()
+        .arg(
+            r#"
+            function bg() { yield(); print "done" }
+            BEGIN { @concurrent bg() }
+            "#,
+        )
+        .succeeds()
+        .stdout_only("done\n");
+}
+
+#[test]
+fn concurrent_records_across_read_blocks_are_intact() {
+    let short = "alpha beta\n".repeat(20_000);
+    let input = format!("{short}{} end\n{short}", "x".repeat(200_000));
+    ucmd()
+        .arg(
+            r"
+            function f(len, nf) { bytes += len; fields += nf }
+            { @concurrent f(length($0), NF) }
+            END { print NR, bytes, fields }
+            ",
+        )
+        .pipe_in(input)
+        .succeeds()
+        .stdout_only("40001 600004 80002\n");
+}
+
+#[test]
+fn concurrent_end_drains_spawned_tasks_before_exit() {
+    ucmd()
+        .arg(
+            r#"
+            function finish_up() { yield(); print "from_end_task" }
+            END { @concurrent finish_up(); print "end_main" }
+            "#,
+        )
+        .pipe_in("")
+        .succeeds()
+        .stdout_only("end_main\nfrom_end_task\n");
+}
+
+#[test]
+fn concurrent_bare_exit_aborts_tasks_before_end() {
+    ucmd()
+        .arg(
+            r#"
+            function bg() { x = "ran"; print "bg" }
+            BEGIN { @concurrent bg(); exit }
+            END { yield(); print "end:" x }
+            "#,
+        )
+        .succeeds()
+        .stdout_only("end:\n");
+}
+
+#[test]
+fn concurrent_exit_in_end_aborts_end_tasks() {
+    ucmd()
+        .arg(
+            r#"
+            function bg() { print "bg" }
+            END { @concurrent bg(); exit 3 }
+            "#,
+        )
+        .pipe_in("")
+        .fails_with_code(3)
+        .stdout_is("");
+
+    ucmd()
+        .arg(
+            r#"
+            function bg() { print "bg" }
+            BEGIN { exit 4 }
+            END { @concurrent bg(); exit }
+            "#,
+        )
+        .fails_with_code(4)
+        .stdout_is("");
+}
+
+#[test]
+fn concurrent_eof_join_cycle_deadlocks() {
+    ucmd()
+        .arg(
+            r"
+            function a() { return join(tb) }
+            function b() { return join(ta) }
+            BEGIN { ta = @concurrent a(); tb = @concurrent b() }
+            ",
+        )
+        .fails_with_code(2)
+        .stderr_contains("fatal: all tasks are blocked");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_tasks_progress_while_input_blocks() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        process::{Command, Stdio},
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
+
+    let prog = r#"
+        function worker(x) {
+            printf "w1:%s%8200s\n", x, ""
+            printf "w2:%s%8200s\n", x, ""
+        }
+        { @concurrent worker($0) }
+    "#;
+
+    let mut child = Command::new(crate::TESTS_BINARY)
+        .arg(prog)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut child_in = child.stdin.take().unwrap();
+    let child_out = child.stdout.take().unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut lines = BufReader::new(child_out).lines();
+        while let Some(Ok(line)) = lines.next() {
+            let tag = line.trim_end().to_string();
+            if tx.send(tag).is_err() {
+                break;
+            }
+        }
+    });
+
+    child_in.write_all(b"rec1\n").unwrap();
+    child_in.flush().unwrap();
+
+    let first = rx.recv_timeout(Duration::from_secs(2));
+    let second = rx.recv_timeout(Duration::from_secs(2));
+    if first.is_err() || second.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "background task stalled while stdin was blocked: first={first:?}, second={second:?}"
+        );
+    }
+    assert_eq!(first.unwrap(), "w1:rec1");
+    assert_eq!(second.unwrap(), "w2:rec1");
+
+    child_in.write_all(b"rec2\n").unwrap();
+    drop(child_in);
+
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "w1:rec2");
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "w2:rec2");
+    assert!(child.wait().unwrap().success());
+    reader.join().unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_exit_while_input_blocks_does_not_hang() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
+
+    let prog = r#"
+        function stopper() { yield(); print "stopping"; exit 0 }
+        { @concurrent stopper() }
+    "#;
+
+    let mut child = Command::new(crate::TESTS_BINARY)
+        .arg(prog)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut child_in = child.stdin.take().unwrap();
+    child_in.write_all(b"trigger\n").unwrap();
+    child_in.flush().unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let waiter = thread::spawn(move || {
+        let out = child.wait_with_output().unwrap();
+        let _ = tx.send(out);
+    });
+
+    let Ok(out) = rx.recv_timeout(Duration::from_secs(2)) else {
+        panic!("child hung waiting on open stdin after concurrent exit");
+    };
+    drop(child_in);
+    waiter.join().unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, b"stopping\n");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_end_deadlock_while_input_blocks_does_not_hang() {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+        sync::mpsc,
+        thread,
+        time::Duration,
+    };
+
+    let prog = r"
+        function stop() { yield(); exit 0 }
+        function a() { return join(tb) }
+        function b() { return join(ta) }
+        { @concurrent stop() }
+        END {
+            ta = @concurrent a()
+            tb = @concurrent b()
+        }
+    ";
+
+    let mut child = Command::new(crate::TESTS_BINARY)
+        .arg(prog)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut child_in = child.stdin.take().unwrap();
+    child_in.write_all(b"trigger\n").unwrap();
+    child_in.flush().unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let waiter = thread::spawn(move || {
+        let out = child.wait_with_output().unwrap();
+        let _ = tx.send(out);
+    });
+
+    let Ok(out) = rx.recv_timeout(Duration::from_secs(2)) else {
+        drop(child_in);
+        let _ = waiter.join();
+        panic!("child hung on END join cycle while abandoned stdin read was blocked");
+    };
+    drop(child_in);
+    waiter.join().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("fatal: all tasks are blocked"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn repeated_stdin_operand_is_eof_after_first() {
+    let ts = uutests::util::TestScenario::new("awk");
+    ts.fixtures.write("mid.txt", "1\n2\n");
+    let mut stdin_data = String::from("a\n");
+    stdin_data.push_str(&"x\n".repeat(5000));
+    ts.cmd(crate::TESTS_BINARY)
+        .args(&[
+            r#"NR == 1 { print "first:", $0; nextfile } { print FILENAME, NR, FNR, $0 }"#,
+            "-",
+            "mid.txt",
+            "-",
+        ])
+        .pipe_in(stdin_data)
+        .succeeds()
+        .stdout_only("first: a\nmid.txt 2 1 1\nmid.txt 3 2 2\n");
+}
+
+#[test]
+fn rs_empty_newline_only_input_keeps_nr_and_rt() {
+    ucmd()
+        .arg(r#"BEGIN { RS = "" } END { print NR, FNR, "[" $0 "]", length(RT) }"#)
+        .pipe_in("\n\n\n")
+        .succeeds()
+        .stdout_only("0 0 [] 0\n");
+
+    let ts = uutests::util::TestScenario::new("awk");
+    ts.fixtures.write("f1.txt", "a\n\n\n");
+    ts.fixtures.write("f2.txt", "");
+    ts.cmd(crate::TESTS_BINARY)
+        .args(&[
+            r#"BEGIN { RS = "" } END { print NR, FNR, "[" $0 "]", length(RT) }"#,
+            "f1.txt",
+            "f2.txt",
+        ])
+        .succeeds()
+        .stdout_only("1 0 [a] 3\n");
+}
+
+/// An empty `@//` is paragraph mode, like `RS = ""`.
+#[test]
+fn rs_empty_strong_regex_is_paragraph_mode() {
+    ucmd()
+        .arg(r#"BEGIN { RS = @// } { printf "%d[%s]", NR, $0 }"#)
+        .pipe_in("a\nb\n\nc\n")
+        .succeeds()
+        .stdout_only("1[a\nb]2[c]");
+}
+
+#[test]
+fn read_record_error_reports_without_synthetic_span() {
+    let ts = uutests::util::TestScenario::new("awk");
+    ts.fixtures.write("prog.awk", "{}");
+    ts.cmd(crate::TESTS_BINARY)
+        .args(&["-f", "prog.awk", "-v", "RS=[["])
+        .pipe_in("hello\n")
+        .fails_with_code(2)
+        .stderr_contains("unbalanced [")
+        .stderr_does_not_contain("Internal error while preparing diagnostics");
+
+    ucmd()
+        .args(&["-v", "RS=[[", "BEGIN { x = 1 } {}"])
+        .pipe_in("hello\n")
+        .fails_with_code(2)
+        .stderr_contains("unbalanced [")
+        .stderr_does_not_contain("BEGIN { x = 1 }");
 }
 
 #[test]

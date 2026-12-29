@@ -21,11 +21,16 @@
 # Get the GNU awk sources with:
 #   mkdir -p ../gnu.awk && (cd ../gnu.awk && bash ../awk/util/fetch-gnu.sh)
 #
-# Usage: ./util/run-gnu-testsuite.sh [options]
+# Usage: ./util/run-gnu-testsuite.sh [options] [TEST...]
+#
+# TEST is the name of a test from gawk's test/ directory, with or without the
+# "test/" prefix (e.g. "splitarr" or "test/splitarr"); each one is run as its
+# own target of gawk's test/Makefile. Without TEST, `make check` runs them all.
 #
 # Options:
 #   -h, --help                Show this help message
 #   -v, --verbose             Show diagnostics (diffs) for failing tests
+#                             (the whole output when TEST is given)
 #   -q, --quiet               Only print failures and the final summary
 #   --json-output FILE        Write results to FILE as JSON
 #
@@ -47,6 +52,7 @@ QUIET=false
 JSON_OUTPUT_FILE=""
 PER_RUN_TIMEOUT="${PER_RUN_TIMEOUT:-1800}"
 DETAILED_RESULTS=()
+SELECTED_TESTS=()
 
 # Statistics
 TOTAL_TESTS=0
@@ -55,11 +61,14 @@ FAILED_TESTS=0
 SKIPPED_TESTS=0
 
 usage() {
-    echo "Usage: $0 [options]"
+    echo "Usage: $0 [options] [TEST...]"
+    echo
+    echo "Run only the given tests (e.g. 'splitarr' or 'test/splitarr'); default: all of them."
     echo
     echo "Options:"
     echo "  -h, --help                Show this help message"
     echo "  -v, --verbose             Show diagnostics (diffs) for failing tests"
+    echo "                            (the whole output when TEST is given)"
     echo "  -q, --quiet               Only print failures and the final summary"
     echo "  --json-output FILE        Write results to FILE as JSON"
     echo
@@ -133,7 +142,9 @@ while [[ $# -gt 0 ]]; do
         -v|--verbose) VERBOSE=true; shift ;;
         -q|--quiet) QUIET=true; shift ;;
         --json-output) JSON_OUTPUT_FILE="$2"; shift 2 ;;
-        *) echo "Unknown argument: $1"; usage; exit 1 ;;
+        --) shift; for t; do SELECTED_TESTS+=("${t#test/}"); done; break ;;
+        -*) echo "Unknown argument: $1"; usage; exit 1 ;;
+        *) SELECTED_TESTS+=("${1#test/}"); shift ;;
     esac
 done
 
@@ -232,20 +243,38 @@ for ok in "$GNU_TESTS_DIR"/*.ok; do
 done
 log_info "Found ${#IS_TEST[@]} known tests"
 
+# Lines of a failing test's output shown by --verbose; everything when tests
+# are named, in which case only those are run and classified.
+FAIL_LINES=10
+MAKE_TARGETS=(check)
+if [[ ${#SELECTED_TESTS[@]} -gt 0 ]]; then
+    FAIL_LINES=1000000
+    MAKE_TARGETS=()
+    for t in "${SELECTED_TESTS[@]}"; do
+        [[ -n "${IS_TEST[$t]:-}" ]] && MAKE_TARGETS+=("$t")
+    done
+fi
+
 # Clean leftover failure markers from any previous run so our count is accurate.
 ( cd "$GNU_TESTS_DIR" && rm -f _* )
 
 # Drive gawk's own testsuite with our binary. -k keeps going past failures.
+# AWKPROG is given relative to test/, like gawk's default `../gawk`: some
+# recipes prefix it with a directory (beginfile2 runs
+# `$(abs_builddir)/$(AWKPROG)`), which an absolute path would break.
 RUN_LOG="$TEST_WORK_DIR/make.log"
 log_info "Running GNU awk testsuite (this can take a while)..."
 start_time=$(date +%s)
 
-timeout --kill-after=30 "$PER_RUN_TIMEOUT" \
-    make -k -C "$GNU_TESTS_DIR" check \
-        AWKPROG="$WRAPPER" \
-        LC_ALL=C \
-    </dev/null >"$RUN_LOG" 2>&1
-make_exit=$?
+make_exit=0
+if [[ ${#MAKE_TARGETS[@]} -gt 0 ]]; then
+    timeout --kill-after=30 "$PER_RUN_TIMEOUT" \
+        make -k -C "$GNU_TESTS_DIR" "${MAKE_TARGETS[@]}" \
+            AWKPROG="$(realpath --relative-to="$GNU_TESTS_DIR" "$WRAPPER")" \
+            LC_ALL=C \
+        </dev/null >"$RUN_LOG" 2>&1
+    make_exit=$?
+fi
 
 end_time=$(date +%s)
 duration=$((end_time - start_time))
@@ -289,14 +318,24 @@ while IFS= read -r name; do
     [[ -n "${IS_TEST[$name]:-}" ]] && FAILED["$name"]=1
 done < <(sed -n 's/^cmp: _\([^:]*\): No such file.*/\1/p' "$RUN_LOG")
 
-# Classify every known test.
-for name in $(printf '%s\n' "${!IS_TEST[@]}" | sort); do
+# Classify every known test, or only the named ones.
+if [[ ${#SELECTED_TESTS[@]} -gt 0 ]]; then
+    CLASSIFY=("${SELECTED_TESTS[@]}")
+else
+    mapfile -t CLASSIFY < <(printf '%s\n' "${!IS_TEST[@]}" | sort)
+fi
+for name in "${CLASSIFY[@]}"; do
     TOTAL_TESTS=$((TOTAL_TESTS + 1))
-    if [[ -n "${FAILED[$name]:-}" ]]; then
+    if [[ -z "${IS_TEST[$name]:-}" ]]; then
+        # A test named on the command line must exist: count a typo as a failure.
+        FAILED_TESTS=$((FAILED_TESTS + 1))
+        log_error "$name (test not found in $GNU_TESTS_DIR)"
+        record_result "$name" "FAIL" "Test not found"
+    elif [[ -n "${FAILED[$name]:-}" ]]; then
         FAILED_TESTS=$((FAILED_TESTS + 1))
         log_error "$name"
         if [[ "$VERBOSE" == "true" ]]; then
-            head -10 "$GNU_TESTS_DIR/_$name" 2>/dev/null | sed 's/^/  | /'
+            head -"$FAIL_LINES" "$GNU_TESTS_DIR/_$name" 2>/dev/null | sed 's/^/  | /'
         fi
         record_result "$name" "FAIL" "Output differs from $name.ok"
     elif [[ -n "${ATTEMPTED[$name]:-}" ]]; then

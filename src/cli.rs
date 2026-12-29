@@ -9,7 +9,7 @@ use std::{
     convert::Infallible,
     ffi::{OsStr, OsString},
     mem::replace,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 use clap::{
@@ -26,11 +26,18 @@ use parser::{Identifier, ProgramSource, Variable};
 #[clap(version, name = "uutils AWK")]
 #[clap(about = ::std::concat!("uutils awk ", ::std::env!("CARGO_PKG_VERSION")))]
 pub struct Args {
-    #[arg(required_unless_present_any = ["file", "source"])]
+    /// `ARGV[0]`: the name we were run as (without its path).
+    #[arg(skip)]
+    pub program_name: OsString,
+    /// The program text unless -f or --source gives it, then the inputs and assignments,
+    /// kept as typed for `ARGV`. Options end at the first of them, as in gawk.
+    #[arg(required_unless_present_any = ["file", "source"], trailing_var_arg = true)]
+    pub operands: Vec<OsString>,
+    #[arg(skip)]
     pub code: Option<OsString>,
     #[command(flatten)]
     pub program: ProgramSources,
-    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    #[arg(skip)]
     pub read_queue: Vec<ArgQueueItem>,
     #[arg(short = 'F', long)]
     pub field_separator: Option<OsString>,
@@ -105,7 +112,7 @@ pub struct Args {
 
 impl Args {
     /// Parses the command line like `try_parse_from`, then settles the operands:
-    /// with -f or --source the first operand is an input, and no inputs means stdin.
+    /// without -f or --source the first one is the program text, and no inputs means stdin.
     /// `-F sepstring` becomes the assignment `FS=sepstring` among the `-v` ones,
     /// in command-line order, so the later of `-F` and `-v FS=` wins.
     pub fn try_parse_args<I, T>(itr: I) -> Result<Self, Error>
@@ -113,13 +120,16 @@ impl Args {
         I: IntoIterator<Item = T>,
         T: Into<OsString> + Clone,
     {
+        let mut raw = itr.into_iter().map(Into::into).peekable();
+        let program_name = raw
+            .peek()
+            .and_then(|arg| Path::new(arg).file_name())
+            .map_or_else(|| "awk".into(), OsStr::to_os_string);
         let mut cmd = Self::command();
         cmd.build();
-        let matches = cmd.try_get_matches_from_mut(split_attached_equals(
-            &cmd,
-            itr.into_iter().map(Into::into),
-        ))?;
+        let matches = cmd.try_get_matches_from_mut(split_attached_equals(&cmd, raw))?;
         let mut args = Self::from_arg_matches(&matches)?;
+        args.program_name = program_name;
         if let Some(fs) = args.field_separator.take()
             && let Some(fs_index) = matches.index_of("field_separator")
         {
@@ -131,12 +141,14 @@ impl Args {
                 .count();
             args.assign.insert(earlier, KeyValue::field_separator(&fs));
         }
-        if !args.program.0.is_empty()
-            && let Some(operand) = args.code.take()
-        {
-            args.read_queue
-                .insert(0, ArgQueueItem::from_operand(&operand));
+        if args.program.0.is_empty() && !args.operands.is_empty() {
+            args.code = Some(args.operands.remove(0));
         }
+        args.read_queue = args
+            .operands
+            .iter()
+            .map(|operand| ArgQueueItem::from_operand(operand))
+            .collect();
         if args.read_queue.is_empty() {
             args.read_queue.push(ArgQueueItem::Stdio);
         }
@@ -415,30 +427,6 @@ impl TypedValueParser for KeyValueFactory {
     }
 }
 
-impl TypedValueParser for ArgQueueItemFactory {
-    type Value = ArgQueueItem;
-
-    fn parse_ref(
-        &self,
-        _cmd: &clap::Command,
-        _arg: Option<&clap::Arg>,
-        value: &OsStr,
-    ) -> Result<Self::Value, Error> {
-        Ok(ArgQueueItem::from_operand(value))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ArgQueueItemFactory;
-
-impl ValueParserFactory for ArgQueueItem {
-    type Parser = ArgQueueItemFactory;
-
-    fn value_parser() -> Self::Parser {
-        ArgQueueItemFactory
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KeyValueFactory;
 
@@ -452,8 +440,6 @@ impl ValueParserFactory for KeyValue {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::*;
 
     /// The raw `-F` value, which is the last `FS` assignment (`-F` is one).
@@ -577,6 +563,12 @@ mod tests {
             field_separator(&["awk", "-F", "", "{}"]).as_deref(),
             Some(OsStr::new("")),
         );
+    }
+
+    #[test]
+    fn program_name_is_the_first_argument_without_its_path() {
+        let args = Args::try_parse_args(["/usr/bin/gawk", "{}"]).unwrap();
+        assert_eq!(args.program_name, "gawk");
     }
 
     #[test]

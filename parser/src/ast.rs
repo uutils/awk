@@ -3,7 +3,7 @@
 // For the full copyright and license information, please view the LICENSE
 // files that was distributed with this source code.
 
-use std::{fmt::Debug, vec::Vec as StdVec};
+use std::{fmt::Debug, num::NonZeroUsize, vec::Vec as StdVec};
 
 use ahash::RandomState;
 use bumpalo::{Bump, boxed::Box, collections::Vec};
@@ -26,7 +26,6 @@ pub struct Ast<'a> {
     pub begin_file: Vec<'a, Body<'a>>,
     pub end_file: Vec<'a, Body<'a>>,
     pub rules: Vec<'a, Rule<'a>>,
-    pub concurrent: Vec<'a, Rule<'a>>,
     pub functions: FunctionTable<'a>,
     pub ns_metadata: MetadataStore<IdentId, usize>,
     pub loc_metadata: MetadataStore<AriadneSpan>,
@@ -124,9 +123,12 @@ pub type Pattern<'a> = Either<RulePattern<'a>, SpecialPattern>;
 pub enum ExprNode<'a> {
     Parenthesized(Expr<'a>),
     FunctionCall(Identifier, Vec<'a, Expr<'a>>),
+    SpawnUserFunction(Identifier, Vec<'a, Expr<'a>>),
     IndirectCall(Variable, Vec<'a, Expr<'a>>),
     BuiltinCall(BuiltinFunction, Vec<'a, Expr<'a>>),
     PlacingCall(PlacingFunction, Vec<'a, Expr<'a>>, Place<'a>),
+    JoinTask(Expr<'a>),
+    Yield,
     UnaryOperation(UnaryOperator, Expr<'a>),
     BinaryOperation(BinaryOperator, Expr<'a>, Expr<'a>),
     UnaryPlaceOperation(UnaryPlaceOperator, Place<'a>),
@@ -644,8 +646,14 @@ pub struct MetadataStore<T, E = ()> {
     epoch: E,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct MetaId(usize);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetaId(NonZeroUsize);
+
+impl Default for MetaId {
+    fn default() -> Self {
+        Self(NonZeroUsize::MIN)
+    }
+}
 
 impl<T, E: Copy + Default> MetadataStore<T, E> {
     pub fn new() -> Self {
@@ -653,13 +661,12 @@ impl<T, E: Copy + Default> MetadataStore<T, E> {
     }
 
     pub fn store(&mut self, value: T) -> MetaId {
-        let id = self.storage.len();
         self.storage.push((self.epoch, value));
-        MetaId(id)
+        MetaId(std::num::NonZero::new(self.storage.len()).unwrap())
     }
 
     pub fn get(&self, index: MetaId) -> Option<&(E, T)> {
-        self.storage.get(index.0)
+        self.storage.get(index.0.get() - 1)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &(E, T)> {
@@ -678,7 +685,7 @@ impl<T, E> std::ops::Index<MetaId> for MetadataStore<T, E> {
     type Output = T;
 
     fn index(&self, index: MetaId) -> &Self::Output {
-        &self.storage[index.0].1
+        &self.storage[index.0.get() - 1].1
     }
 }
 

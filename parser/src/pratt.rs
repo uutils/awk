@@ -176,6 +176,9 @@ impl<'a, 'b> Pratt<'a, 'b> {
                         }
                     },
                     ArrayOperator::In => {
+                        if op.binding_power().0 < min_bp {
+                            break;
+                        }
                         lex.next();
                         let array = match self.parse_place(lex)? {
                             Place::Variable(var) => ArrayPlace(var, Vec::new_in(self.parser.arena)),
@@ -360,6 +363,15 @@ impl<'a, 'b> Pratt<'a, 'b> {
                 self.parser,
                 lex.span().since(anchor),
             ))
+        } else if next == Token::Join {
+            // TODO: error on multiple join arguments. We should also add checks
+            //       for built-in functions.
+            self.parser
+                .parse_function_call::<false>(lex, |mut args| ExprNode::JoinTask(args.remove(0)))
+        } else if next == Token::Yield {
+            // TODO: error if there is an argument.
+            self.parser
+                .parse_function_call::<false>(lex, |_| ExprNode::Yield)
         } else if let Some(placing) = next.maps_to_placing_call() {
             // attempt to parse the last argument as a place, elsewhere fall
             // back to regular built-in functions.
@@ -393,6 +405,12 @@ impl<'a, 'b> Pratt<'a, 'b> {
                 lex.span().since(anchor),
                 name,
             ))
+        } else if next == Token::Concurrent {
+            let name = lex
+                .expect_identifier()?
+                .qualify(lex, self.parser.namespace)?;
+            self.parser
+                .parse_function_call::<false>(lex, |args| ExprNode::SpawnUserFunction(name, args))
         } else {
             match self.parser.parse_atom(lex, next, self.typed_regex) {
                 Ok(atom) => {
