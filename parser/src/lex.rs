@@ -22,10 +22,12 @@ pub struct Lexer<'a> {
 type LexItem<'a> = <Lexer<'a> as Iterator>::Item;
 
 impl<'a> Lexer<'a> {
-    pub fn new(source: &'a [u8]) -> Self {
+    pub fn new(source: &'a [u8], posix_strict: bool, traditional: bool) -> Self {
         Self {
-            // TODO: wire in POSIX & GNU strict conformance.
-            inner: Token::lex(source, false, false).spanned().peekable(),
+            // `--traditional` leaves out the extensions of uutils awk too.
+            inner: Token::lex(source, posix_strict, traditional, traditional)
+                .spanned()
+                .peekable(),
             span: Span::default(),
             source,
         }
@@ -95,7 +97,7 @@ impl<'a> Lexer<'a> {
     }
 
     pub fn lex_ident(&mut self, source: &[u8]) -> Result<IdentId> {
-        let Some(Ok(Token::Identifier(ident))) = Token::lex(source, true, true).next() else {
+        let Some(Ok(Token::Identifier(ident))) = Token::lex(source, true, true, true).next() else {
             return Err(ParsingError::UnexpectedToken(
                 (self.span().start + 1..self.span().end - 1).into(),
                 "expected a valid, non-qualified identifier.".into(),

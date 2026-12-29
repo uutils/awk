@@ -17,7 +17,7 @@ fn lex_with_encoding(
     gnu_strict: bool,
     encoding: LocaleEncoding,
 ) -> Vec<Token> {
-    Token::lex_with_encoding(src, posix_strict, gnu_strict, encoding)
+    Token::lex_with_encoding(src, posix_strict, gnu_strict, false, encoding)
         .collect::<Result<Vec<_>, _>>()
         .unwrap()
 }
@@ -102,13 +102,13 @@ fn lexer_test_posix_ternary_parts_end_the_line() {
         b"a ? b : \t\n c",
     ] {
         assert!(
-            Token::lex(src, true, false).any(|t| t.is_err()),
+            Token::lex(src, true, false, false).any(|t| t.is_err()),
             "{}",
             String::from_utf8_lossy(src)
         );
     }
-    assert!(Token::lex(b"a ? \\\n b : c", true, false).all(|t| t.is_ok()));
-    assert!(Token::lex(b"a ? b : c\n", true, false).all(|t| t.is_ok()));
+    assert!(Token::lex(b"a ? \\\n b : c", true, false, false).all(|t| t.is_ok()));
+    assert!(Token::lex(b"a ? b : c\n", true, false, false).all(|t| t.is_ok()));
 }
 
 #[test]

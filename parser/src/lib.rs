@@ -53,6 +53,8 @@ pub struct Parser<'a> {
     namespace: IdentId,
     // Disables file include materialization and enables metadata recording.
     dry: bool,
+    posix_strict: bool,
+    traditional: bool,
     /// Whether `break` is allowed (inside a loop or `switch`).
     break_allowed: bool,
     /// Whether `continue` is allowed (inside a loop only).
@@ -74,12 +76,22 @@ impl<'a> Parser<'a> {
             file: FileCache::Cli(0),
             namespace: StaticInterner::awk_ident(),
             dry,
+            posix_strict: false,
+            traditional: false,
             break_allowed: false,
             continue_allowed: false,
             return_allowed: false,
             next_allowed: true,
             nextfile_allowed: true,
         }
+    }
+
+    /// Sets which language extensions the lexer accepts.
+    #[must_use]
+    pub const fn with_strictness(mut self, posix_strict: bool, traditional: bool) -> Self {
+        self.posix_strict = posix_strict;
+        self.traditional = traditional;
+        self
     }
 
     pub fn parse(
@@ -89,7 +101,7 @@ impl<'a> Parser<'a> {
     ) -> Result<&mut Ast<'a>, DiagnosticStore> {
         self.file.clone_from(&file);
         self.ast.diagnostics.cache(self.file.clone(), source);
-        let mut lex = Lexer::new(source);
+        let mut lex = Lexer::new(source, self.posix_strict, self.traditional);
         match self.parse_top(&mut lex, true) {
             Ok(_) => Ok(&mut self.ast),
             Err(error) => {
@@ -939,7 +951,7 @@ impl<'a> Parser<'a> {
     ) -> (T, FileCache) {
         let old = replace(&mut self.file, file);
         self.ast.diagnostics.cache(self.file.clone(), source);
-        let mut lex = Lexer::new(source);
+        let mut lex = Lexer::new(source, self.posix_strict, self.traditional);
 
         let ret = f(self, &mut lex);
         (ret, replace(&mut self.file, old))

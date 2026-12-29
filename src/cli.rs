@@ -8,15 +8,13 @@
 use std::{
     convert::Infallible,
     ffi::{OsStr, OsString},
-    mem::replace,
+    mem::{replace, take},
     path::{Path, PathBuf},
 };
 
 use clap::{
     ArgAction, ArgMatches, CommandFactory, Error, FromArgMatches, Parser, ValueEnum,
-    builder::{TypedValueParser, ValueParserFactory},
-    error::ErrorKind,
-    value_parser,
+    error::ErrorKind, value_parser,
 };
 use lexer::{BlobId, StaticInterner, Token};
 use memchr::memchr;
@@ -41,7 +39,10 @@ pub struct Args {
     pub read_queue: Vec<ArgQueueItem>,
     #[arg(short = 'F', long)]
     pub field_separator: Option<OsString>,
-    #[arg(short = 'v', long)]
+    #[arg(short = 'v', long = "assign", value_name = "ASSIGN")]
+    raw_assign: Vec<OsString>,
+    /// Parsed after the options, since `--posix` changes which names are variables.
+    #[arg(skip)]
     pub assign: Vec<KeyValue>,
     #[arg(short = 'b', long)]
     pub characters_as_bytes: bool,
@@ -127,11 +128,16 @@ impl Args {
         let matches = cmd.try_get_matches_from_mut(split_attached_equals(&cmd, raw))?;
         let mut args = Self::from_arg_matches(&matches)?;
         args.program_name = program_name;
+        let (posix, traditional) = (args.posix, args.traditional);
+        args.assign = take(&mut args.raw_assign)
+            .iter()
+            .map(|value| KeyValue::parse_from(value, posix, traditional))
+            .collect::<Result<_, _>>()?;
         if let Some(fs) = args.field_separator.take()
             && let Some(fs_index) = matches.index_of("field_separator")
         {
             let earlier = matches
-                .indices_of("assign")
+                .indices_of("raw_assign")
                 .into_iter()
                 .flatten()
                 .take_while(|&index| index < fs_index)
@@ -144,7 +150,7 @@ impl Args {
         args.read_queue = args
             .operands
             .iter()
-            .map(|operand| ArgQueueItem::from_operand(operand))
+            .map(|operand| ArgQueueItem::from_operand(operand, posix, traditional))
             .collect();
         if args.read_queue.is_empty() {
             args.read_queue.push(ArgQueueItem::Stdio);
@@ -305,10 +311,10 @@ pub enum ArgQueueItem {
 }
 
 impl ArgQueueItem {
-    pub fn from_operand(value: &OsStr) -> Self {
+    pub fn from_operand(value: &OsStr, posix: bool, traditional: bool) -> Self {
         if value == OsStr::new("-") {
             Self::Stdio
-        } else if let Ok(key_val) = KeyValue::parse_from(value) {
+        } else if let Ok(key_val) = KeyValue::parse_from(value, posix, traditional) {
             Self::Assignment(key_val)
         } else {
             Self::File(PathBuf::from(value))
@@ -349,7 +355,7 @@ pub struct KeyValue {
 }
 
 impl KeyValue {
-    fn parse_from(value: &OsStr) -> Result<Self, Error> {
+    fn parse_from(value: &OsStr, posix: bool, traditional: bool) -> Result<Self, Error> {
         // TODO: move to ariadne.
         let err = |msg| Err(Error::raw(ErrorKind::InvalidValue, msg));
         let bytes = value.as_encoded_bytes();
@@ -360,7 +366,7 @@ impl KeyValue {
 
         // SAFETY: `=` is a valid char boundary; encoded bytes are also valid.
         let value = StaticInterner::intern(&value[1..]);
-        let mut lex = Token::lex(key, false, false);
+        let mut lex = Token::lex(key, posix, traditional, traditional);
         let var = match lex.next() {
             Some(Ok(Token::Identifier(literal))) => match lex.next() {
                 None => {
@@ -390,30 +396,6 @@ impl KeyValue {
             var: Variable::Fs,
             value: StaticInterner::intern(value.as_encoded_bytes()),
         }
-    }
-}
-
-impl TypedValueParser for KeyValueFactory {
-    type Value = KeyValue;
-
-    fn parse_ref(
-        &self,
-        _cmd: &clap::Command,
-        _arg: Option<&clap::Arg>,
-        value: &OsStr,
-    ) -> Result<Self::Value, Error> {
-        KeyValue::parse_from(value)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct KeyValueFactory;
-
-impl ValueParserFactory for KeyValue {
-    type Parser = KeyValueFactory;
-
-    fn value_parser() -> Self::Parser {
-        KeyValueFactory
     }
 }
 
