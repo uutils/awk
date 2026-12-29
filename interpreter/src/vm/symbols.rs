@@ -20,7 +20,7 @@ use crate::{
     ExecMode, exactly_one_char,
     ir::{BuiltInVar, UserNonLocal},
     vm::{
-        Function,
+        Function, VmSettings,
         regex::RegexCache,
         types::{ArrayMap, AwkRegex, Value},
     },
@@ -306,6 +306,7 @@ impl<'a> SymbolTable<'a> {
             BuiltInVar::Ofmt => &self.ofmt,
             BuiltInVar::Rstart => &self.rstart,
             BuiltInVar::Rlength => &self.rlength,
+            BuiltInVar::Ignorecase => &self.ignorecase,
             _ => todo!(),
         }
     }
@@ -329,6 +330,7 @@ impl<'a> SymbolTable<'a> {
             BuiltInVar::Ofmt => &mut self.ofmt,
             BuiltInVar::Rstart => &mut self.rstart,
             BuiltInVar::Rlength => &mut self.rlength,
+            BuiltInVar::Ignorecase => &mut self.ignorecase,
             _ => todo!(),
         }
     }
@@ -339,8 +341,8 @@ impl Record {
         Self::default()
     }
 
-    pub fn nf<'a>(&mut self, mode: ExecMode) -> Result<Value<'a>, RegexError> {
-        let fields = self.split_fields_raw(mode)?;
+    pub fn nf<'a>(&mut self, settings: VmSettings) -> Result<Value<'a>, RegexError> {
+        let fields = self.split_fields_raw(settings)?;
         Ok(Value::new_int(fields.len() as i32 - 1))
     }
 
@@ -376,13 +378,13 @@ impl Record {
 
     /// Splits the fields if unsplit and grants access to the inner buffer of
     /// spans of the record.
-    fn split_fields_raw(&mut self, mode: ExecMode) -> Result<&mut Vec<Span>, RegexError> {
+    fn split_fields_raw(&mut self, settings: VmSettings) -> Result<&mut Vec<Span>, RegexError> {
         let Self { raw, fields, split_mode } = self;
         if fields.is_empty() {
             fields.push(Span::from(0..raw.len())); // $0
             // An empty record has no fields, whatever FS is
             if !raw.is_empty() {
-                split_mode.split(raw, fields, mode)?;
+                split_mode.split(raw, fields, settings)?;
             }
         }
         Ok(fields)
@@ -499,13 +501,13 @@ impl Record {
         raw: &[u8],
         buf: &mut Vec<Span>,
         fs: &AwkRegex,
-        mode: ExecMode,
+        settings: VmSettings,
     ) -> Result<(), RegexError> {
         // BUG(gawk): after a separator, `\<` also matches in the middle of a word.
         // BUG(gawk): `^x*` loses the first character of a text that it doesn't split.
         // Report for both:
         // <https://lists.gnu.org/archive/html/bug-gawk/2026-12/msg00071.html>
-        fs.automaton(mode)?
+        fs.automaton(settings)?
             .find_iter(raw)
             .map(|m| m.map(|m| Span::new(m.start as u32, m.end as u32)))
             .process_results(|matches| {
@@ -545,9 +547,9 @@ impl Record {
         raw: &[u8],
         buf: &mut Vec<Span>,
         fpat: &AwkRegex,
-        mode: ExecMode,
+        settings: VmSettings,
     ) -> Result<(), RegexError> {
-        fpat.automaton(mode)?
+        fpat.automaton(settings)?
             .find_iter(raw)
             .map(|m| m.map(|m| Span::new(m.start as u32, m.end as u32)))
             .process_results(|matches| buf.extend(matches))?;
@@ -555,14 +557,14 @@ impl Record {
     }
 
     /// Gets access to the byte span of the `n`th field. Splits if unsplit.
-    fn get_raw(&mut self, n: usize, mode: ExecMode) -> Result<Option<&[u8]>, RegexError> {
-        let span = self.split_fields_raw(mode)?.get(n).copied();
+    fn get_raw(&mut self, n: usize, settings: VmSettings) -> Result<Option<&[u8]>, RegexError> {
+        let span = self.split_fields_raw(settings)?.get(n).copied();
         Ok(span.and_then(|span| self.raw.get(span.ix())))
     }
 
     /// Materializes the value of the `n`th field. Splits the fields if unsplit.
-    pub fn get_val<'a>(&mut self, n: usize, mode: ExecMode) -> Result<Value<'a>, RegexError> {
-        self.get_raw(n, mode).map(|val| match val {
+    pub fn get_val<'a>(&mut self, n: usize, settings: VmSettings) -> Result<Value<'a>, RegexError> {
+        self.get_raw(n, settings).map(|val| match val {
             Some(val) => Value::new_string(val.into()),
             None => Value::new_unassigned(),
         })
@@ -576,13 +578,13 @@ impl Record {
         val: Value,
         n: usize,
         symbols: &mut SymbolTable,
-        mode: ExecMode,
+        settings: VmSettings,
     ) -> Result<(), RegexError> {
         if n == 0 {
             self.write_record_raw(val);
             Ok(())
         } else {
-            self.write_field_raw(&val, n, symbols, mode)
+            self.write_field_raw(&val, n, symbols, settings)
         }
     }
 
@@ -600,9 +602,9 @@ impl Record {
         val: &Value,
         n: usize,
         symbols: &mut SymbolTable,
-        mode: ExecMode,
+        settings: VmSettings,
     ) -> Result<(), RegexError> {
-        let fields = take(self.split_fields_raw(mode)?);
+        let fields = take(self.split_fields_raw(settings)?);
         self.reconstruct(n, Some(val), false, symbols, fields);
 
         Ok(())
@@ -613,9 +615,9 @@ impl Record {
         &mut self,
         n: usize,
         symbols: &mut SymbolTable,
-        mode: ExecMode,
+        settings: VmSettings,
     ) -> Result<(), RegexError> {
-        let fields = take(self.split_fields_raw(mode)?);
+        let fields = take(self.split_fields_raw(settings)?);
         self.reconstruct(n, None, true, symbols, fields);
 
         Ok(())
@@ -682,15 +684,20 @@ impl Record {
 }
 
 impl SplitMode {
-    fn split(&self, raw: &[u8], buf: &mut Vec<Span>, mode: ExecMode) -> Result<(), RegexError> {
+    fn split(
+        &self,
+        raw: &[u8],
+        buf: &mut Vec<Span>,
+        settings: VmSettings,
+    ) -> Result<(), RegexError> {
         match self {
             Self::FsWhitespace => Record::fs_whitespace_split(raw, buf),
-            Self::FsRegex(fs) => Record::fs_regex_split(raw, buf, fs, mode)?,
+            Self::FsRegex(fs) => Record::fs_regex_split(raw, buf, fs, settings)?,
             &Self::FsSingleChar(c) => Record::fs_char_split(raw, buf, c),
             &Self::FsCharOrNewline(c) => Record::fs_char_or_newline_split_utf8(raw, buf, c),
             Self::FsFieldPerChar => Record::fs_all_split(raw, buf),
             Self::FsPosixEmpty => Record::fs_empty_posix_split(raw, buf),
-            Self::Fpat(fpat) => Record::fpat_regex_split(raw, buf, fpat, mode)?,
+            Self::Fpat(fpat) => Record::fpat_regex_split(raw, buf, fpat, settings)?,
             Self::Fieldwidths(specs) => Record::fieldwidths_split(raw, buf, specs),
         }
         Ok(())
@@ -710,6 +717,8 @@ impl SplitMode {
     }
 
     fn single_char(c: char, rs: &Value) -> Self {
+        // BUG(gawk): in UTF-8 locales, `IGNORECASE` applies to a multibyte `c`,
+        // but not to an ASCII one.
         // BUG(gawk): in paragraph mode, gawk only adds newline as a field
         // separator for a single-byte FS, even if in the current locale it is
         // a single codepoint. Instead, we use the "proper" behavior since this

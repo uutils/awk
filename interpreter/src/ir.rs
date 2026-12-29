@@ -224,6 +224,7 @@ pub enum BuiltInVar {
     Ofmt = var_n(Variable::Ofmt),
     Rstart = var_n(Variable::Rstart),
     Rlength = var_n(Variable::Rlength),
+    Ignorecase = var_n(Variable::Ignorecase),
     Environ = var_n(Variable::Environ),
     Symtab = var_n(Variable::Symtab),
     Functab = var_n(Variable::Functab),
@@ -319,6 +320,14 @@ impl BuiltInVar {
             Self::Environ | Self::Symtab | Self::Procinfo | Self::Argv
         )
     }
+
+    /// Whether the current record must be split before this variable changes.
+    pub const fn forces_record_split(self) -> bool {
+        matches!(
+            self,
+            Self::Fs | Self::Rs | Self::Fpat | Self::Fieldwidths | Self::Ignorecase
+        )
+    }
 }
 impl TryFrom<&Variable> for BuiltInVar {
     type Error = Identifier;
@@ -344,6 +353,7 @@ impl TryFrom<&Variable> for BuiltInVar {
             Variable::Ofmt => Ok(Self::Ofmt),
             Variable::Rstart => Ok(Self::Rstart),
             Variable::Rlength => Ok(Self::Rlength),
+            Variable::Ignorecase => Ok(Self::Ignorecase),
             Variable::Environ => Ok(Self::Environ),
             Variable::Symtab => Ok(Self::Symtab),
             Variable::Functab => Ok(Self::Functab),

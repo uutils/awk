@@ -589,9 +589,23 @@ fn lexer_test_control_flow_keywords() {
 }
 
 #[test]
+fn lexer_test_ignorecase_is_an_identifier_in_posix_and_traditional_modes() {
+    let src = b"IGNORECASE awk::IGNORECASE";
+    let lex = |posix_strict, gnu_strict, traditional| {
+        Token::lex(src, posix_strict, gnu_strict, traditional)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(lex(false, false, false), [Token::IgnorecaseVariable; 2]);
+    assert_eq!(lex(false, true, false), [Token::IgnorecaseVariable; 2]);
+    assert_eq!(lex(true, false, false), [ident("IGNORECASE"); 2]);
+    assert_eq!(lex(false, false, true), [ident("IGNORECASE"); 2]);
+}
+
+#[test]
 fn lexer_test_builtin_variables() {
     let str = b"NR FNR NF FS FPAT FIELDWIDTHS RS RT OFS ORS FILENAME ARGC ARGV SUBSEP ARGIND OFMT \
-                RSTART RLENGTH ENVIRON PROCINFO SYMTAB FUNCTAB";
+                RSTART RLENGTH IGNORECASE ENVIRON PROCINFO SYMTAB FUNCTAB";
     assert_eq!(
         &lex(str, false, false),
         &[
@@ -613,6 +627,7 @@ fn lexer_test_builtin_variables() {
             Token::OfmtVariable,
             Token::RstartVariable,
             Token::RlengthVariable,
+            Token::IgnorecaseVariable,
             Token::EnvironVariable,
             Token::ProcinfoVariable,
             Token::SymtabVariable,

@@ -12,7 +12,10 @@ use minrx::{BuildError, Regex, RegexBuilder};
 
 use crate::{
     ExecMode,
-    vm::types::{AwkRegex, Value},
+    vm::{
+        VmSettings,
+        types::{AwkRegex, Value},
+    },
 };
 
 const DYNAMIC_REGEX_LIMIT: usize = 256;
@@ -41,7 +44,10 @@ impl RegexCache {
     }
 }
 
-pub fn automaton(pattern: &[u8], mode: ExecMode, icase: bool) -> Result<Regex, BuildError> {
+pub fn automaton(
+    pattern: &[u8],
+    VmSettings { mode, icase }: VmSettings,
+) -> Result<Regex, BuildError> {
     match mode {
         // On POSIX mode, gawk does not enable brace compat or other extensions.
         // TODO: C-locale-dependant native encoding? Must test.
