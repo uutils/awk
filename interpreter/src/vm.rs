@@ -31,8 +31,8 @@ use parser::{
 pub use printf::FormatError;
 use rc_vec::RcVec;
 use smallvec::SmallVec;
-pub(crate) use symbols::Record;
 pub use symbols::SymbolTable;
+pub(crate) use symbols::{Record, SplitMode};
 use thunderdome::Arena as Thunderdome;
 
 use crate::{

@@ -13,7 +13,7 @@
 //! Behavior follows the [gawk built-in function](https://www.gnu.org/software/gawk/manual/html_node/Built_002din.html)
 //! documentation. Non-trivial builtins are stubbed with `todo!` until implemented.
 
-use std::{mem::take, num::NonZeroUsize};
+use std::{mem::take, num::NonZeroUsize, vec::Vec as StdVec};
 
 use minrx::{Match, MatchError, RegexError};
 use parser::{AriadneSpan, BuiltinFunction, PlacingFunction};
@@ -25,7 +25,7 @@ use crate::vm::Interpreter;
 use crate::{
     ExecMode, InterpreterError,
     vm::{
-        Record, VmState,
+        Record, SplitMode, VmState,
         subst::{self, Escapes, Replacement, Which},
         types::{ArrayMap, Value, VecAdaptor, str_to_num},
     },
@@ -110,6 +110,7 @@ pub(crate) fn call_builtin<'a>(
         BuiltinFunction::Index => index(args),
         BuiltinFunction::Substr => substr(args),
         BuiltinFunction::Match => builtin_match(vm, args),
+        BuiltinFunction::Split => builtin_split(vm, args),
         BuiltinFunction::Sub => builtin_sub(vm, PlacingFunction::Sub.into(), args),
         BuiltinFunction::Gsub => builtin_sub(vm, PlacingFunction::Gsub.into(), args),
         BuiltinFunction::Toupper => Ok(map_string(require_args(args, 1, 1)?, |b| {
@@ -134,8 +135,7 @@ pub(crate) fn call_builtin<'a>(
             Ok(Value::new_int(v.is_array() as i32))
         }
         // Placeholders — call glue and dispatch exist; bodies come later.
-        BuiltinFunction::Split
-        | BuiltinFunction::Sprintf
+        BuiltinFunction::Sprintf
         | BuiltinFunction::Gensub
         | BuiltinFunction::Patsplit
         | BuiltinFunction::Close
@@ -216,6 +216,34 @@ fn store_groups(array: &mut ArrayMap, subsep: &Value, subject: &[u8], groups: &[
             array.insert(key.to_vec(), Value::new_num(n as f64));
         }
     }
+}
+
+fn builtin_split<'a>(vm: &mut VmState<'a>, args: &[Value<'a>]) -> Result<Value<'a>, BuiltinError> {
+    let args = require_args(args, 2, 3)?;
+    let (text, separator) = (&args[0], args.get(2));
+    if text.is_array() || separator.is_some_and(Value::is_array) {
+        return Err(BuiltinError::ArrayAsScalar);
+    }
+    let mut array = args[1].array_mut().ok_or(BuiltinError::ScalarAsArray)?;
+
+    let text = text.to_bytes();
+    let mut pieces = StdVec::new();
+    if !text.is_empty() {
+        let split_mode = match separator {
+            Some(separator) => {
+                SplitMode::from_separator(separator, &mut vm.regexes, vm.settings.mode)
+            }
+            None => SplitMode::from_fs(&vm.symbols.fs, &mut vm.regexes, vm.settings.mode),
+        };
+        split_mode.split(&text, &mut pieces, vm.settings)?;
+    }
+
+    array.reset(pieces.len());
+    for (i, piece) in (1..).zip(&pieces) {
+        let key = itoa::Buffer::new().format(i).into();
+        array.insert(key, Value::new_input_string(text[piece.ix()].into()));
+    }
+    Ok(Value::new_num(pieces.len() as f64))
 }
 
 fn builtin_sub<'a>(
