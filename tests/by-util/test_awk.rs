@@ -2358,6 +2358,23 @@ fn smaller_nf_still_truncates() {
 }
 
 #[test]
+fn builtin_argument_counts_are_checked_before_running() {
+    for (call, stderr) in [
+        ("sub(/a/)", "1 is invalid as number of arguments for sub"),
+        (
+            "substr(1, 2, 3, 4)",
+            "4 is invalid as number of arguments for substr",
+        ),
+    ] {
+        ucmd()
+            .arg(format!("BEGIN {{ print \"ran\"; if (0) {call} }}"))
+            .fails_with_code(1)
+            .no_stdout()
+            .stderr_contains(stderr);
+    }
+}
+
+#[test]
 fn runtime_errors_exit_with_two() {
     // Fatal errors raised while running the program exit with 2, like gawk.
     // (program, stderr)

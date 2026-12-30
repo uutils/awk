@@ -851,26 +851,25 @@ impl<'a> Parser<'a> {
     fn parse_function_call<const SPACE_SENSITIVE: bool>(
         &mut self,
         lex: &mut Lexer<'a>,
-        generate: impl FnOnce(Vec<'a, Expr<'a>>) -> ExprNode<'a>,
+        generate: impl FnOnce(Vec<'a, Expr<'a>>, Span) -> Result<ExprNode<'a>>,
     ) -> Result<Expr<'a>> {
         let ident_span = lex.span();
         let is_juxtaposed = !SPACE_SENSITIVE || lex.is_juxtaposed();
 
         lex.expect(&Token::OpenParent, ParsingError::ExpectedOpeningParenthesis)?;
-        let expr = generate(self.parse_function_args(lex)?);
-        debug_assert!(!matches!(expr, ExprNode::FunctionCall(_, _)),);
-
+        let args = self.parse_function_args(lex)?;
         lex.expect(
             &Token::ClosedParent,
             ParsingError::FunctionCallMissingParenthesis,
         )?;
 
         let c_span = lex.span().since(ident_span.start);
-        if is_juxtaposed {
-            Ok(Expr::node(expr, self, c_span))
-        } else {
-            Err(ParsingError::FunctionCallSeparatedIdent(c_span))
+        if !is_juxtaposed {
+            return Err(ParsingError::FunctionCallSeparatedIdent(c_span));
         }
+        let expr = generate(args, c_span)?;
+        debug_assert!(!matches!(expr, ExprNode::FunctionCall(_, _)));
+        Ok(Expr::node(expr, self, c_span))
     }
 
     fn parse_user_call(&mut self, fun: Identifier, lex: &mut Lexer<'a>) -> Result<Expr<'a>> {

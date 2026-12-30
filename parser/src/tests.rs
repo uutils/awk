@@ -802,6 +802,71 @@ fn test_parser_sub_targets() {
 }
 
 #[test]
+fn test_parser_builtin_argument_counts() {
+    for (name, accepted) in [
+        ("length", 0..=1),
+        ("substr", 2..=3),
+        ("split", 2..=4),
+        ("sub", 2..=3),
+        ("gsub", 2..=3),
+        ("match", 2..=3),
+        ("index", 2..=2),
+        ("toupper", 1..=1),
+        ("tolower", 1..=1),
+        ("gensub", 3..=4),
+        ("patsplit", 2..=4),
+        ("strtonum", 1..=1),
+        ("close", 1..=2),
+        ("fflush", 0..=1),
+        ("system", 1..=1),
+        ("int", 1..=1),
+        ("sqrt", 1..=1),
+        ("exp", 1..=1),
+        ("log", 1..=1),
+        ("sin", 1..=1),
+        ("cos", 1..=1),
+        ("atan2", 2..=2),
+        ("rand", 0..=0),
+        ("srand", 0..=1),
+        ("systime", 0..=0),
+        ("mktime", 1..=2),
+        ("strftime", 0..=3),
+        ("typeof", 1..=2),
+        ("isarray", 1..=1),
+        ("asort", 1..=3),
+        ("asorti", 1..=3),
+        ("compl", 1..=1),
+        ("lshift", 2..=2),
+        ("rshift", 2..=2),
+        // gawk only checks these at runtime.
+        ("sprintf", 0..=6),
+        ("and", 0..=6),
+        ("or", 0..=6),
+        ("xor", 0..=6),
+        // Not in gawk.
+        ("join", 1..=1),
+        ("yield", 0..=0),
+    ] {
+        for given in 0..=6 {
+            let call = format!("{name}({})", vec!["x"; given].join(", "));
+            let source = format!("{{ {call} }}");
+            let arena = Bump::new();
+            let result = parse(&source, &arena);
+            if accepted.contains(&given) {
+                assert!(result.is_ok(), "{call}");
+            } else {
+                assert!(
+                    matches!(result, Err(ParsingError::InvalidArgumentCount(_, n, _)) if n == given),
+                    "{call}"
+                );
+                drop(result);
+                assert_eq!(spanned_snippet(&source, parse_error_span(&source)), call);
+            }
+        }
+    }
+}
+
+#[test]
 fn test_parser_function_calls() {
     let source = r#"
         { foo(1, 2) }

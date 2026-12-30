@@ -160,6 +160,8 @@ pub enum ParsingError {
     FunctionCallSeparatedIdent(Span),
     #[error("Missing closing parenthesis `(` in function call to `{}`.", .1)]
     FunctionCallUnclosed(Span, String),
+    #[error("{} is invalid as number of arguments for {}", .1, .2)]
+    InvalidArgumentCount(Span, usize, String),
     #[error("Expected to be a valid identifier.")]
     ExpectedIdentifier(Span, Option<Either<Span, Span>>),
     #[error("Expected an unary operation.")]
@@ -232,6 +234,7 @@ impl ParsingError {
             | &Self::FunctionCallMissingParenthesis(span)
             | &Self::FunctionCallSeparatedIdent(span)
             | &Self::FunctionCallUnclosed(span, _)
+            | &Self::InvalidArgumentCount(span, _, _)
             | &Self::ExpectedIdentifier(span, _)
             | &Self::ExpectedUnaryOperator(span)
             | &Self::ExpectedBinaryOperator(span)
