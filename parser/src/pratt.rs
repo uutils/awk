@@ -102,7 +102,10 @@ impl<'a, 'b> Pratt<'a, 'b> {
             // Reset typed regex acceptance.
             self.typed_regex = false;
             lhs = if let Ok(op) = UnaryPlaceOperator::parse_suffix(next, span) {
-                if op.binding_power() < min_bp {
+                let field_under_record = min_bp == UnaryOperator::Record.binding_power()
+                    && matches!(&lhs, Expr::Node(node, _)
+                        if matches!(**node, ExprNode::UnaryOperation(UnaryOperator::Record, _)));
+                if op.binding_power() < min_bp && !field_under_record {
                     break;
                 }
                 match Place::try_lower_from(lhs.take()) {

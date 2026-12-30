@@ -263,6 +263,66 @@ fn test_parser_inc_dec() {
 }
 
 #[test]
+fn test_parser_nested_field_increments() {
+    let source = r"
+        { $$1++ }
+        { $$1-- }
+        { $$$1++ }
+        { $$x++ }
+        { $$a[1]++ }
+        { $$(1)++ }
+        { $$1++++ }
+        { $$$1++++ }
+        { $$0++-- }
+        { ++$$1++ }
+        { $$1++ = 2 }
+    ";
+    test_parser!(source => {
+        rules: [
+            s![(body (Record (IncrementR (Record 1))))],
+            s![(body (Record (DecrementR (Record 1))))],
+            s![(body (Record (Record (IncrementR (Record 1)))))],
+            s![(body (Record (IncrementR (Record awk::x))))],
+            s![(body (Record (IncrementR (Record (Index awk::a 1)))))],
+            s![(body (Record (IncrementR (Record 1))))],
+            s![(body (IncrementR (Record (IncrementR (Record 1)))))],
+            s![(body (Record (IncrementR (Record (IncrementR (Record 1))))))],
+            s![(body (DecrementR (Record (IncrementR (Record 0)))))],
+            s![(body (IncrementL (Record (IncrementR (Record 1)))))],
+            s![(body (Assignment (Record (IncrementR (Record 1))) 2))],
+        ],
+    });
+}
+
+#[test]
+fn test_parser_single_field_increments() {
+    let source = r"
+        { $1++ }
+        { $x++ }
+        { $(1)++ }
+        { $i++ + 1 }
+        { $x++ * 2 ^ $y-- }
+        { $NF-- }
+        { ++$$1 }
+        { $($1)++ }
+        { $(($1))-- }
+    ";
+    test_parser!(source => {
+        rules: [
+            s![(body (IncrementR (Record 1)))],
+            s![(body (IncrementR (Record awk::x)))],
+            s![(body (IncrementR (Record 1)))],
+            s![(body (Add (IncrementR (Record awk::i)) 1))],
+            s![(body (Multiply (IncrementR (Record awk::x)) (Raise 2 (DecrementR (Record awk::y)))))],
+            s![(body (DecrementR (Record NF)))],
+            s![(body (IncrementL (Record (Record 1))))],
+            s![(body (IncrementR (Record (Record 1))))],
+            s![(body (DecrementR (Record (Record 1))))],
+        ],
+    });
+}
+
+#[test]
 fn test_parser_arrays() {
     let source = "
         { a[1]; a[1] = x = b[2] = 2 + 2 }
@@ -616,6 +676,9 @@ fn test_parser_getline_field_increments() {
         { (getline $1) ++x }
         { getline x ++y }
         { getline a[1] ++y }
+        { getline $$1++ }
+        { "cmd" | getline $$1-- }
+        { getline $$1++++ }
     "#;
     test_parser!(source => {
         rules: [
@@ -629,6 +692,9 @@ fn test_parser_getline_field_increments() {
             s![(body (Concat (getline (Record 1)) (IncrementL awk::x)))],
             s![(body (Concat (getline awk::x) (IncrementL awk::y)))],
             s![(body (Concat (getline (Index awk::a 1)) (IncrementL awk::y)))],
+            s![(body (getline (Record (IncrementR (Record 1)))))],
+            s![(body (getline| "cmd" (Record (DecrementR (Record 1)))))],
+            s![(body (getline (IncrementR (Record (IncrementR (Record 1))))))],
         ],
     });
 
