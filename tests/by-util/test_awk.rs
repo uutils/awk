@@ -1670,6 +1670,34 @@ fn inc_dec_slow_path() {
 }
 
 #[test]
+fn inc_dec_binds_to_innermost_field() {
+    for (program, output) in [
+        (
+            r#"BEGIN { $0 = "2 5 b"; r = $$1++; print r; print }"#,
+            "5\n3 5 b\n",
+        ),
+        (
+            r#"BEGIN { $0 = "2 5 b"; r = $$1--; print r; print }"#,
+            "5\n1 5 b\n",
+        ),
+        (
+            r#"BEGIN { $0 = "2 3 4 b"; r = $$$1++; print r; print }"#,
+            "4\n3 3 4 b\n",
+        ),
+        (
+            r#"BEGIN { $0 = "2 5 b"; r = $$0++--; print r; print }"#,
+            "0\n3 -1\n",
+        ),
+        (
+            r#"BEGIN { $0 = "2 5 b"; F = 1; r = $F++; print r, F; print }"#,
+            "2 1\n3 5 b\n",
+        ),
+    ] {
+        ucmd().arg(program).succeeds().stdout_only(output);
+    }
+}
+
+#[test]
 fn place_opts_side_effects() {
     ucmd()
         .arg(
