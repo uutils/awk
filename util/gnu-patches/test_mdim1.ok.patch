@@ -2,10 +2,10 @@ Index: gnu.awk/test/mdim1.ok
 ===================================================================
 --- a/test/mdim1.ok
 +++ b/test/mdim1.ok
-@@ -5,5 +5,5 @@ typeof(x[0][1]) is string
- typeof(y) is untyped
- typeof(y) is unassigned
- typeof(z) is unassigned
--gawk: mdim1.awk:13: fatal: attempt to use scalar `x["1"]' as an array
-+awk: mdim1.awk:13: fatal: Attempted to use a scalar as an array value!
+@@ -6,5 +6,5 @@ typeof(x[0]) is unassigned
+ typeof(x[1]) is unassigned
+ typeof(x[2]) is array
+ typeof(x[2][1]) is string
+-gawk: mdim1.awk:15: fatal: attempt to use scalar `x["1"]' as an array
++awk: mdim1.awk:15: fatal: Attempted to use a scalar as an array value!
  EXIT CODE: 2

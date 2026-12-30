@@ -271,7 +271,10 @@ start_time=$(date +%s)
 
 make_exit=0
 if [[ ${#MAKE_TARGETS[@]} -gt 0 ]]; then
-    timeout --kill-after=30 "$PER_RUN_TIMEOUT" \
+    # CMP=cmp in the environment: gawk's checkmany.sh (used by the tests that
+    # accept several .ok files) otherwise falls back to `cmp -s`, which hides
+    # the "No such file" error that the log mining below relies on.
+    CMP=cmp timeout --kill-after=30 "$PER_RUN_TIMEOUT" \
         make -k -C "$GNU_TESTS_DIR" "${MAKE_TARGETS[@]}" \
             AWKPROG="$(realpath --relative-to="$GNU_TESTS_DIR" "$WRAPPER")" \
             LC_ALL=C \

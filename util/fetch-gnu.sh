@@ -14,5 +14,5 @@
 # plus the .awk programs, .in inputs and .ok expected outputs). We never copy
 # that tree into our repo; util/run-gnu-testsuite.sh drives gawk's own
 # `make check` against the Rust awk binary, fetched fresh at test time.
-ver="5.3.2"
+ver="5.4.2"
 curl -L "https://ftp.gnu.org/gnu/gawk/gawk-${ver}.tar.xz" | tar --strip-components=1 -xJf -
