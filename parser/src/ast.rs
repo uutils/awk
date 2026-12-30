@@ -3,7 +3,7 @@
 // For the full copyright and license information, please view the LICENSE
 // files that was distributed with this source code.
 
-use std::{fmt::Debug, num::NonZeroUsize, vec::Vec as StdVec};
+use std::{fmt::Debug, num::NonZeroUsize, ops::RangeInclusive, vec::Vec as StdVec};
 
 use ahash::RandomState;
 use bumpalo::{Bump, boxed::Box, collections::Vec};
@@ -632,6 +632,37 @@ impl TryFrom<BuiltinFunction> for PlacingFunction {
             BuiltinFunction::Sub => Ok(Self::Sub),
             BuiltinFunction::Gsub => Ok(Self::Gsub),
             _ => Err(()),
+        }
+    }
+}
+
+impl BuiltinFunction {
+    /// How many arguments the parser accepts.
+    pub const fn arity(self) -> RangeInclusive<usize> {
+        match self {
+            Self::Rand | Self::Systime => 0..=0,
+            Self::Length | Self::Fflush | Self::Srand => 0..=1,
+            Self::Strftime => 0..=3,
+            // gawk checks these at runtime.
+            Self::Sprintf | Self::And | Self::Or | Self::Xor => 0..=usize::MAX,
+            Self::Toupper
+            | Self::Tolower
+            | Self::Strtonum
+            | Self::System
+            | Self::Int
+            | Self::Sqrt
+            | Self::Exp
+            | Self::Log
+            | Self::Sin
+            | Self::Cos
+            | Self::Isarray
+            | Self::Compl => 1..=1,
+            Self::Close | Self::Mktime | Self::Typeof => 1..=2,
+            Self::Asort | Self::Asorti => 1..=3,
+            Self::Index | Self::Atan2 | Self::Lshift | Self::Rshift => 2..=2,
+            Self::Substr | Self::Match | Self::Sub | Self::Gsub => 2..=3,
+            Self::Split | Self::Patsplit => 2..=4,
+            Self::Gensub => 3..=4,
         }
     }
 }

@@ -3,6 +3,8 @@
 // For the full copyright and license information, please view the LICENSE
 // files that was distributed with this source code.
 
+use std::{fmt::Display, ops::RangeInclusive};
+
 use bumpalo::{collections::Vec, vec};
 use lexer::{Span, Token};
 
@@ -362,39 +364,46 @@ impl<'a, 'b> Pratt<'a, 'b> {
                 lex.span().since(anchor),
             ))
         } else if next == Token::Join {
-            // TODO: error on multiple join arguments. We should also add checks
-            //       for built-in functions.
             self.parser
-                .parse_function_call::<false>(lex, |mut args| ExprNode::JoinTask(args.remove(0)))
+                .parse_function_call::<false>(lex, |mut args, span| {
+                    check_arity(&"join", 1..=1, &args, span)?;
+                    Ok(ExprNode::JoinTask(args.remove(0)))
+                })
         } else if next == Token::Yield {
-            // TODO: error if there is an argument.
-            self.parser
-                .parse_function_call::<false>(lex, |_| ExprNode::Yield)
+            self.parser.parse_function_call::<false>(lex, |args, span| {
+                check_arity(&"yield", 0..=0, &args, span)?;
+                Ok(ExprNode::Yield)
+            })
         } else if let Some(placing) = next.maps_to_placing_call() {
             // attempt to parse the target argument as a place, elsewhere fall
             // back to regular built-in functions.
-            self.parser.parse_function_call::<false>(lex, |mut args| {
-                let has_target = args.len() == usize::from(placing.reg_arity()) + 1;
-                let Some(target) = has_target.then(|| args.pop()).flatten() else {
-                    return ExprNode::BuiltinCall(placing.into(), args);
-                };
-                match Place::try_lower_from(target) {
-                    Ok(place) => ExprNode::PlacingCall(placing, args, place),
-                    Err(arg) => {
-                        args.push(arg);
-                        ExprNode::BuiltinCall(placing.into(), args)
-                    }
-                }
-            })
-        } else if let Some(builtin) = next.maps_to_builtin() {
             self.parser
-                .parse_function_call::<false>(lex, |args| ExprNode::BuiltinCall(builtin, args))
+                .parse_function_call::<false>(lex, |mut args, span| {
+                    let fun = BuiltinFunction::from(placing);
+                    check_arity(&fun, fun.arity(), &args, span)?;
+                    let has_target = args.len() == usize::from(placing.reg_arity()) + 1;
+                    let Some(target) = has_target.then(|| args.pop()).flatten() else {
+                        return Ok(ExprNode::BuiltinCall(fun, args));
+                    };
+                    Ok(match Place::try_lower_from(target) {
+                        Ok(place) => ExprNode::PlacingCall(placing, args, place),
+                        Err(arg) => {
+                            args.push(arg);
+                            ExprNode::BuiltinCall(fun, args)
+                        }
+                    })
+                })
+        } else if let Some(builtin) = next.maps_to_builtin() {
+            self.parser.parse_function_call::<false>(lex, |args, span| {
+                check_arity(&builtin, builtin.arity(), &args, span)?;
+                Ok(ExprNode::BuiltinCall(builtin, args))
+            })
         } else if let Token::IndirectCall(name) = next {
             // BUG(gawk): it accepts special variables iff qualified,
             // even if it is with the `awk` namespace.
             let name = Variable::User(name.qualify(lex, self.parser.namespace)?);
             self.parser
-                .parse_function_call::<true>(lex, |args| ExprNode::IndirectCall(name, args))
+                .parse_function_call::<true>(lex, |args, _| Ok(ExprNode::IndirectCall(name, args)))
         } else if next.is_place() && lex.peek_is(&Token::OpenParent) && lex.is_juxtaposed() {
             let name = match self.parser.get_place(lex, next) {
                 Ok(var) => format!("{var:?}"),
@@ -408,8 +417,9 @@ impl<'a, 'b> Pratt<'a, 'b> {
             let name = lex
                 .expect_identifier()?
                 .qualify(lex, self.parser.namespace)?;
-            self.parser
-                .parse_function_call::<false>(lex, |args| ExprNode::SpawnUserFunction(name, args))
+            self.parser.parse_function_call::<false>(lex, |args, _| {
+                Ok(ExprNode::SpawnUserFunction(name, args))
+            })
         } else {
             match self.parser.parse_atom(lex, next, self.typed_regex) {
                 Ok(atom) => {
@@ -662,6 +672,20 @@ impl<'a, 'b> Pratt<'a, 'b> {
         } else {
             Ok(())
         }
+    }
+}
+
+fn check_arity(
+    name: &impl Display,
+    accepted: RangeInclusive<usize>,
+    args: &[Expr],
+    span: Span,
+) -> Result<()> {
+    if accepted.contains(&args.len()) {
+        Ok(())
+    } else {
+        let name = name.to_string();
+        Err(ParsingError::InvalidArgumentCount(span, args.len(), name))
     }
 }
 
