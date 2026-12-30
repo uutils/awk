@@ -16,9 +16,9 @@ use std::{
 use bumpalo::{Bump, collections::Vec};
 use parser::{
     AriadneSpan, ArrayPlace, Ast, Atom, BinaryOperator, BinaryPlaceOperator, Body, Command, Expr,
-    ExprNode, Function as AstFunction, FunctionTable, Getline, Identifier, MetaId, Place,
-    PlacingFunction, Rule, RulePattern, SimpleStatement, Statement, StaticInterner, UnaryOperator,
-    UnaryPlaceOperator, Variable,
+    ExprNode, Function as AstFunction, FunctionTable, Getline, GetlineTarget, Identifier, MetaId,
+    Place, PlacingFunction, Rule, RulePattern, SimpleStatement, Statement, StaticInterner,
+    UnaryOperator, UnaryPlaceOperator, Variable,
 };
 use smallvec::SmallVec;
 
@@ -1209,11 +1209,11 @@ impl<'a> CodeGen<'a> {
     fn emit_getline(
         &mut self,
         dest: Reg,
-        place: Option<&Place>,
+        target: Option<&GetlineTarget>,
         f: impl FnOnce(Arg, PlaceTy) -> Instruction,
     ) {
         // fast path; the VM never writes on EOF
-        if let Some(Place::Variable(var)) = place {
+        if let Some(GetlineTarget { place: Place::Variable(var), .. }) = target {
             let (arg, ty) = TypedPlace::new_var(self, var).into_place();
             self.emit(f(arg, ty));
             return;
@@ -1223,7 +1223,7 @@ impl<'a> CodeGen<'a> {
             Atom::Integer(0),
             self.current_metadata.unwrap_or_default(),
         ));
-        let place = place.unwrap_or(&record);
+        let place = target.map_or(&record, |target| &target.place);
 
         // gawk evaluates the place eagerly, so even if getline hits EOF, side
         // effects still trigger. We do this by using `ResolvedPlace` and
@@ -1231,6 +1231,23 @@ impl<'a> CodeGen<'a> {
         self.with_resolved_place(place, |this, resolved| {
             let (mut this, read) = this.alloc_reg();
             let (arg, ty) = TypedPlace::new_reg(read).into_place();
+
+            // BUG(gawk): `getline $1++` stores the old value plus one instead of
+            // the record, and aborts if the old value was a number.
+            if let Some(op) = target.and_then(|target| target.step) {
+                let (mut this, old) = this.alloc_reg();
+                let lhs = this.load_resolved(resolved, place, old).into();
+                this.emit(f(arg, ty));
+                let one = TypedArg::new_imm(1);
+                this.emit(Instruction::from_binary(
+                    unary_place_to_binop(op),
+                    old,
+                    lhs,
+                    one,
+                ));
+                this.store_resolved(resolved, place, old, TypedArg::new_reg(old));
+                return;
+            }
             this.emit(f(arg, ty));
 
             let (mut this, did_read) = this.alloc_reg();

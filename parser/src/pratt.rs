@@ -10,8 +10,8 @@ use crate::{
     ArrayPlace, IdentifierExt, Lexer, Parser, Result,
     ast::{
         ArrayOperator, Atom, BinaryOperator, BinaryPlaceOperator, BindingPower, BuiltinFunction,
-        Expr, ExprNode, Getline, Place, Redirection, Ternary, UnaryOperator, UnaryPlaceOperator,
-        Variable, WriteKind,
+        Expr, ExprNode, Getline, GetlineTarget, Place, Redirection, Ternary, UnaryOperator,
+        UnaryPlaceOperator, Variable, WriteKind,
     },
     diagnostics::ParsingError,
     lex::{SpanExt, TokenExt},
@@ -626,14 +626,24 @@ impl<'a, 'b> Pratt<'a, 'b> {
     fn parse_getline_target(
         &mut self,
         lex: &mut Lexer<'a>,
-    ) -> Result<std::result::Result<Option<Place<'a>>, Expr<'a>>> {
+    ) -> Result<std::result::Result<Option<GetlineTarget<'a>>, Expr<'a>>> {
         if !lex.peek_with(Token::is_place) {
             return Ok(Ok(None));
         }
         let anchor = lex.peeked_span()?.start;
         let expr = self.parse_expression(lex, ArrayOperator::Index.binding_power().0)?;
         match Place::try_lower_from(expr) {
-            Ok(place) => Ok(Ok(Some(place))),
+            Ok(place) => {
+                let mut step = None;
+                if matches!(place, Place::Record(_)) {
+                    let span = lex.span();
+                    lex.consume_with(|next| {
+                        step = UnaryPlaceOperator::parse_suffix(&next, span).ok();
+                        step.is_some()
+                    });
+                }
+                Ok(Ok(Some(GetlineTarget { place, step })))
+            }
             Err(expr) => {
                 let min_bp = BinaryOperator::Concat.binding_power().1;
                 self.fold_rhs(lex, expr, anchor, min_bp, |_| false).map(Err)

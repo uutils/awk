@@ -8,8 +8,8 @@ use std::fmt::{Debug, Formatter, Result};
 use crate::{
     ArrayPlace,
     ast::{
-        Atom, Body, Expr, ExprNode, Getline, Identifier, Place, Redirection, RulePattern,
-        SimpleStatement, Statement, Variable,
+        Atom, Body, Expr, ExprNode, Getline, GetlineTarget, Identifier, Place, Redirection,
+        RulePattern, SimpleStatement, Statement, Variable,
     },
 };
 
@@ -307,6 +307,15 @@ impl Debug for Atom {
             Self::Regex(rgx) => write!(f, "/{rgx}/"),
             Self::TypedRegex(rgx) => write!(f, "@/{rgx}/"),
             Self::BigInt() | Self::BigFloat() => unimplemented!(),
+        }
+    }
+}
+
+impl Debug for GetlineTarget<'_> {
+    fn fmt(&self, f: &mut Formatter) -> Result {
+        match self {
+            Self { place, step: None } => write!(f, "{place:?}"),
+            Self { place, step: Some(op) } => write!(f, "({op:?} {place:?})"),
         }
     }
 }

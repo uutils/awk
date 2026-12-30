@@ -223,13 +223,20 @@ pub enum WriteKind {
 #[derive(Debug)]
 pub enum Getline<'a> {
     // getline (var)?
-    FromInput(Option<Place<'a>>),
+    FromInput(Option<GetlineTarget<'a>>),
     // getline (var)? < (file)
-    FromFile(Option<Place<'a>>, Expr<'a>),
+    FromFile(Option<GetlineTarget<'a>>, Expr<'a>),
     // (expr) | getline (var)?
-    PipeOut(Option<Place<'a>>, Expr<'a>),
+    PipeOut(Option<GetlineTarget<'a>>, Expr<'a>),
     // (expr) |& getline (var)?
-    CoprocessOut(Option<Place<'a>>, Expr<'a>),
+    CoprocessOut(Option<GetlineTarget<'a>>, Expr<'a>),
+}
+
+/// The place that `getline` stores a record in.
+pub struct GetlineTarget<'a> {
+    pub place: Place<'a>,
+    /// A `++` or `--` after a field, as in `getline $1++`.
+    pub step: Option<UnaryPlaceOperator>,
 }
 
 pub enum Statement<'a> {
@@ -605,10 +612,14 @@ impl WriteKind {
         }
     }
 
-    pub const fn expr_getline<'a>(self, var: Option<Place<'a>>, expr: Expr<'a>) -> Getline<'a> {
+    pub const fn expr_getline<'a>(
+        self,
+        target: Option<GetlineTarget<'a>>,
+        expr: Expr<'a>,
+    ) -> Getline<'a> {
         match self {
-            Self::Pipe => Getline::PipeOut(var, expr),
-            Self::Coprocess => Getline::CoprocessOut(var, expr),
+            Self::Pipe => Getline::PipeOut(target, expr),
+            Self::Coprocess => Getline::CoprocessOut(target, expr),
         }
     }
 }
