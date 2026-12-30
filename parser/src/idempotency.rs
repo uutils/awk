@@ -11,8 +11,8 @@ use crate::{
     ArrayPlace, Ast, Function, Identifier,
     ast::{
         ArrayOperator, Atom, BinaryOperator, BinaryPlaceOperator, BindingPower, Body, Expr,
-        ExprNode, Getline, Place, Redirection, Rule, RulePattern, SimpleStatement, Statement,
-        Ternary, UnaryOperator, UnaryPlaceOperator, Variable,
+        ExprNode, Getline, GetlineTarget, Place, Redirection, Rule, RulePattern, SimpleStatement,
+        Statement, Ternary, UnaryOperator, UnaryPlaceOperator, Variable,
     },
 };
 
@@ -321,6 +321,21 @@ impl Place<'_> {
     }
 }
 
+impl GetlineTarget<'_> {
+    fn fmt(&self, f: &mut Formatter, namespace: IdentId) -> Result {
+        self.place.fmt(f, namespace)?;
+        match self.step {
+            None => Ok(()),
+            Some(UnaryPlaceOperator::IncrementL | UnaryPlaceOperator::IncrementR) => {
+                write!(f, "++")
+            }
+            Some(UnaryPlaceOperator::DecrementL | UnaryPlaceOperator::DecrementR) => {
+                write!(f, "--")
+            }
+        }
+    }
+}
+
 impl ArrayPlace<'_> {
     fn fmt(&self, f: &mut Formatter, namespace: IdentId) -> Result {
         let ArrayPlace(var, indices) = self;
@@ -476,11 +491,11 @@ impl ExprNode<'_> {
             Self::Getline(getline) => {
                 let concat_bp = BinaryOperator::Concat.binding_power();
                 let is_operand = parent_bp > BinaryPlaceOperator::Assignment.binding_power().0;
-                let (command, pipe, place, file) = match getline {
-                    Getline::FromInput(place) => (None, "", place, None),
-                    Getline::FromFile(place, file) => (None, "", place, Some(file)),
-                    Getline::PipeOut(place, command) => (Some(command), " | ", place, None),
-                    Getline::CoprocessOut(place, command) => (Some(command), " |& ", place, None),
+                let (command, pipe, target, file) = match getline {
+                    Getline::FromInput(target) => (None, "", target, None),
+                    Getline::FromFile(target, file) => (None, "", target, Some(file)),
+                    Getline::PipeOut(target, command) => (Some(command), " | ", target, None),
+                    Getline::CoprocessOut(target, command) => (Some(command), " |& ", target, None),
                 };
                 fmt_seq!(
                     f,
@@ -489,7 +504,11 @@ impl ExprNode<'_> {
                         p(
                             opt(command, |f, e| e.fmt(f, indent, concat_bp.0, namespace)),
                             "{pipe}getline",
-                            opt(place, |f, place| fmt_seq!(f, " ", place.fmt(f, namespace))),
+                            opt(target, |f, target| fmt_seq!(
+                                f,
+                                " ",
+                                target.fmt(f, namespace)
+                            )),
                             opt(file, |f, e| fmt_seq!(
                                 f,
                                 " < ",

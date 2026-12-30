@@ -604,6 +604,45 @@ fn test_parser_getline_operand_precedence() {
 }
 
 #[test]
+fn test_parser_getline_field_increments() {
+    let source = r#"
+        { getline $x++ }
+        { getline $1-- < "f" }
+        { "cmd" | getline $(x)++ }
+        { "cmd" |& getline $a[1]-- }
+        { getline $1 ++x }
+        { getline $1 --x }
+        { getline $1++ ++x }
+        { (getline $1) ++x }
+        { getline x ++y }
+        { getline a[1] ++y }
+    "#;
+    test_parser!(source => {
+        rules: [
+            s![(body (getline (IncrementR (Record awk::x))))],
+            s![(body (getline< "f" (DecrementR (Record 1))))],
+            s![(body (getline| "cmd" (IncrementR (Record awk::x))))],
+            s![(body (getline|& "cmd" (DecrementR (Record (Index awk::a 1)))))],
+            s![(body (Concat (getline (IncrementR (Record 1))) awk::x))],
+            s![(body (Concat (getline (DecrementR (Record 1))) awk::x))],
+            s![(body (Concat (getline (IncrementR (Record 1))) (IncrementL awk::x)))],
+            s![(body (Concat (getline (Record 1)) (IncrementL awk::x)))],
+            s![(body (Concat (getline awk::x) (IncrementL awk::y)))],
+            s![(body (Concat (getline (Index awk::a 1)) (IncrementL awk::y)))],
+        ],
+    });
+
+    for source in [
+        "{ getline x++ }",
+        "{ getline a[1]-- }",
+        "{ getline $x++++ }",
+        r#"{ "cmd" | getline x++ }"#,
+    ] {
+        assert!(parse(source, &Bump::new()).is_err(), "{source}");
+    }
+}
+
+#[test]
 fn test_parser_printf() {
     let source = r#"
         { printf "%d", 1, 2 }

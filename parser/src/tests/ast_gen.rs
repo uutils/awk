@@ -12,8 +12,9 @@ use proptest::prelude::*;
 use crate::{
     ArrayPlace, Ast, Body, ExprNode, MetaId, Place, Rule,
     ast::{
-        Atom, BinaryOperator, BinaryPlaceOperator, Command, Expr, Getline, Identifier, RulePattern,
-        SimpleStatement, Statement, UnaryOperator, Variable,
+        Atom, BinaryOperator, BinaryPlaceOperator, Command, Expr, Getline, GetlineTarget,
+        Identifier, RulePattern, SimpleStatement, Statement, UnaryOperator, UnaryPlaceOperator,
+        Variable,
     },
 };
 
@@ -56,7 +57,13 @@ pub enum GenExpr {
     Binary(BinaryOperator, Box<Self>, Box<Self>),
     Assign(GenPlace, Box<Self>),
     Index(u8, Box<Self>),
-    Getline(GenGetline, Option<GenPlace>, Box<Self>),
+    Getline(GenGetline, Option<GenTarget>, Box<Self>),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum GenTarget {
+    Var(u8),
+    Field(u8, Option<UnaryPlaceOperator>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -189,7 +196,7 @@ fn gen_arithmetic_expr() -> impl Strategy<Value = GenExpr> {
                 .prop_map(|(place, rhs)| GenExpr::Assign(place, Box::new(rhs))),
             1 => (0u8..4, inner.clone())
                 .prop_map(|(var, idx)| GenExpr::Index(var, Box::new(idx))),
-            1 => (gen_getline(), prop::option::of(gen_place()), inner)
+            1 => (gen_getline(), prop::option::of(gen_target()), inner)
                 .prop_map(|(kind, place, e)| GenExpr::Getline(kind, place, Box::new(e))),
         ]
     })
@@ -213,6 +220,17 @@ fn gen_getline() -> impl Strategy<Value = GenGetline> {
         Just(GenGetline::File),
         Just(GenGetline::Pipe),
         Just(GenGetline::Coprocess),
+    ]
+}
+
+fn gen_target() -> impl Strategy<Value = GenTarget> {
+    let step = prop_oneof![
+        Just(UnaryPlaceOperator::IncrementR),
+        Just(UnaryPlaceOperator::DecrementR),
+    ];
+    prop_oneof![
+        (0u8..4).prop_map(GenTarget::Var),
+        (0u8..4, prop::option::of(step)).prop_map(|(n, step)| GenTarget::Field(n, step)),
     ]
 }
 
@@ -309,7 +327,7 @@ fn materialize_expr<'a>(expr: &GenExpr, arena: &'a Bump) -> Expr<'a> {
             arena,
         ),
         GenExpr::Getline(kind, place, operand) => {
-            let place = place.as_ref().map(materialize_place);
+            let place = place.map(materialize_target);
             let operand = materialize_expr(operand, arena);
             let getline = match kind {
                 GenGetline::Input => Getline::FromInput(place),
@@ -325,6 +343,19 @@ fn materialize_expr<'a>(expr: &GenExpr, arena: &'a Bump) -> Expr<'a> {
 fn materialize_place<'a>(place: &GenPlace) -> Place<'a> {
     match place {
         GenPlace::Var(v) => Place::Variable(materialize_var(*v)),
+    }
+}
+
+fn materialize_target<'a>(target: GenTarget) -> GetlineTarget<'a> {
+    match target {
+        GenTarget::Var(v) => GetlineTarget {
+            place: Place::Variable(materialize_var(v)),
+            step: None,
+        },
+        GenTarget::Field(n, step) => GetlineTarget {
+            place: Place::Record(Expr::leaf_nm(Atom::Integer(i32::from(n)))),
+            step,
+        },
     }
 }
 
