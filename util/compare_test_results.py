@@ -78,8 +78,17 @@ def compare_results(current_file, reference_file, ignore_file=None, output_file=
     current_failed_set = set(current_failed)
     reference_failed_set = set(reference_failed)
 
-    new_failures = current_failed_set - reference_failed_set
-    improvements = reference_failed_set - current_failed_set
+    # A failing test that the reference run doesn't have at all (e.g. after
+    # moving to a newer gawk test suite) is not a regression: report it
+    # separately, without failing the job.
+    reference_names = {t.get("name") for t in reference_data.get("tests", [])}
+    new_tests_failing = {t for t in current_failed_set if t not in reference_names}
+    new_failures = current_failed_set - reference_failed_set - new_tests_failing
+    # Only a test that passes now is an improvement, not one that is skipped.
+    current_passed_set = {
+        t.get("name") for t in current_data.get("tests", []) if t.get("status") == "PASS"
+    }
+    improvements = (reference_failed_set - current_failed_set) & current_passed_set
 
     # Filter out intermittent failures
     non_intermittent_new_failures = new_failures - ignore_set
@@ -90,6 +99,7 @@ def compare_results(current_file, reference_file, ignore_file=None, output_file=
         and fail_diff == 0
         and total_diff == 0
         and not new_failures
+        and not new_tests_failing
         and not improvements
     )
 
@@ -128,6 +138,15 @@ def compare_results(current_file, reference_file, ignore_file=None, output_file=
                 output_lines.append(f"  - {test} (intermittent)")
             else:
                 output_lines.append(f"  - {test}")
+        output_lines.append("")
+
+    # Failing tests that are not in the reference run
+    if new_tests_failing:
+        output_lines.append(
+            f"Failing tests not in the reference run ({len(new_tests_failing)}):"
+        )
+        for test in sorted(new_tests_failing):
+            output_lines.append(f"  * {test}")
         output_lines.append("")
 
     # Improvements
