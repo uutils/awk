@@ -4016,3 +4016,22 @@ fn match_honors_ignorecase() {
         ],
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn process_locale_is_initialized_from_environment() {
+    // A UTF-8 locale makes regex matching code-point aware.
+    ucmd()
+        .env("LC_ALL", "C.UTF-8")
+        .arg(r#"BEGIN { exit !("é" ~ /^.$/) }"#)
+        .succeeds();
+    // The C locale keeps byte-level matching, where "é" is two bytes.
+    ucmd()
+        .env("LC_ALL", "C")
+        .arg(r#"BEGIN { exit !("é" ~ /^..$/) }"#)
+        .succeeds();
+    ucmd()
+        .env("LC_ALL", "C")
+        .arg(r#"BEGIN { exit !("é" !~ /^.$/) }"#)
+        .succeeds();
+}
