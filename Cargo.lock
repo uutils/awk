@@ -1838,6 +1838,7 @@ dependencies = [
  "either",
  "interpreter",
  "lexer",
+ "libc",
  "memchr",
  "parking_lot",
  "parser",

@@ -41,12 +41,44 @@ fn fatal(err: impl Display) -> Box<dyn UError> {
     USimpleError::new(AWK_FATAL_CODE, format!("fatal: {err}"))
 }
 
+/// Initializes the C library locale from the process environment so the regex
+/// engine sees the user's character encoding.
+#[cfg(unix)]
+fn init_locale() {
+    // SAFETY: called once at startup before any threads are spawned; the empty
+    // string asks the C library to use the locale from the environment.
+    unsafe {
+        libc::setlocale(libc::LC_ALL, c"".as_ptr());
+    }
+}
+
+/// Initializes the C library locale; Windows defaults to UTF-8 unless the
+/// environment asks for the C or POSIX locale.
+#[cfg(windows)]
+fn init_locale() {
+    let env = std::env::var_os("LC_ALL")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("LANG").filter(|v| !v.is_empty()));
+    let name = match env.as_deref().and_then(|v| v.to_str()) {
+        Some(v) if v.eq_ignore_ascii_case("C") || v.eq_ignore_ascii_case("POSIX") => c"C",
+        _ => c".UTF-8",
+    };
+    // SAFETY: `name` is a valid NUL-terminated string; called once at startup.
+    unsafe {
+        libc::setlocale(libc::LC_CTYPE, name.as_ptr());
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+const fn init_locale() {}
+
 pub fn uu_app() -> clap::Command {
     Args::command()
 }
 
 #[uucore::main]
 pub fn uumain(args: impl uucore::Args) -> UResult<()> {
+    init_locale();
     let args = Args::try_parse_args(args)?;
     let rt_arena = Bump::with_capacity(4000); // 4KB minus metadata-ish
     let (mut cg, metadata, diagnostics) = {
