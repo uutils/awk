@@ -249,3 +249,39 @@ fn first_char(slice: &[u8]) -> Option<char> {
         _ => None,
     }
 }
+
+/// Something suspicious that does not stop the program.
+#[derive(Debug, thiserror::Error)]
+pub enum InterpreterWarning {
+    #[error("bad `OFMT' specification `{}'", .1)]
+    BadOfmt(AriadneSpan, String),
+}
+
+impl InterpreterWarning {
+    pub fn emit_diagnostic(&self, store: &mut DiagnosticStore) {
+        let Self::BadOfmt(span, _) = self;
+        self.add_diagnostic_cached(store, span.clone());
+    }
+}
+
+impl Diagnostic for InterpreterWarning {
+    fn span(&self) -> Option<Span> {
+        let &Self::BadOfmt(AriadneSpan(_, span), _) = self;
+        Some(span)
+    }
+
+    fn help(&self) -> Option<Cow<'static, str>> {
+        Some(Cow::Borrowed(
+            "`OFMT` is how `print` writes numbers that are not integers. It must be a single \
+            `%e`, `%f` or `%g`\nconversion, like the default `%.6g`, with no text around it.",
+        ))
+    }
+
+    fn is_unrecoverable(&self) -> bool {
+        false
+    }
+
+    fn plain_form(&self) -> PlainForm {
+        PlainForm::Warning
+    }
+}

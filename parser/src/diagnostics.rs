@@ -26,6 +26,8 @@ pub enum PlainForm {
     Caret,
     /// A single `fatal:` line.
     Fatal,
+    /// A single `warning:` line.
+    Warning,
 }
 
 #[derive(Debug, Clone)]
@@ -108,6 +110,7 @@ impl DiagnosticStore {
         let location = file.to_string();
         let message = match form {
             PlainForm::Fatal => Cow::Owned(format!("fatal: {message}")),
+            PlainForm::Warning => Cow::Owned(format!("warning: {message}")),
             PlainForm::Caret => Cow::Borrowed(message),
         };
         let Some(source) = self.source_text(file) else {
@@ -146,7 +149,7 @@ impl DiagnosticStore {
         }
 
         match form {
-            PlainForm::Fatal => format!("{prefix} {message}\n"),
+            PlainForm::Fatal | PlainForm::Warning => format!("{prefix} {message}\n"),
             PlainForm::Caret => {
                 let line = String::from_utf8_lossy(&source[line_start..line_end]);
                 // Keep tabs so the caret lines up with what the terminal shows.

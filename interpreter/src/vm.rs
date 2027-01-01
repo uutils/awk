@@ -20,7 +20,10 @@ mod symbols;
 mod tests;
 pub mod types;
 
-use std::{io::Result as IoResult, mem::MaybeUninit, ops::Range, rc::Rc, vec::Vec as StdVec};
+use std::{
+    collections::HashSet, io::Result as IoResult, mem::MaybeUninit, ops::Range, rc::Rc,
+    vec::Vec as StdVec,
+};
 
 use bumpalo::{Bump, collections::Vec};
 use minrx::RegexError;
@@ -36,7 +39,7 @@ pub use symbols::SymbolTable;
 use thunderdome::Arena as Thunderdome;
 
 use crate::{
-    AssignError, InterpreterError,
+    AssignError, InterpreterError, InterpreterWarning,
     builtins::{call_builtin, substitute_value},
     io::IoTable,
     ir::{
@@ -113,6 +116,8 @@ pub(crate) struct VmState<'a> {
     pub(crate) subst_buf: StdVec<u8>,
     /// Regex for the current `RS`, if it was needed; reset when `RS` is assigned.
     rs_regex: Option<Rc<AwkRegex>>,
+    /// Invalid `OFMT` values already warned about.
+    bad_ofmts: HashSet<Box<[u8]>>,
     consts: Consts<'a>,
     pub(crate) io: IoTable,
     pub(crate) settings: VmSettings,
@@ -249,6 +254,9 @@ pub enum Signal {
     /// The task has forfeited its execution turn. The driver may park another
     /// one, or keep polling this if there are no other ready tasks.
     Yield,
+    /// The task did something suspicious. The driver should report it, and keep
+    /// polling the task.
+    Warn(Box<InterpreterWarning>),
 }
 
 /// These are the different signals emitted by the VM that cause a control flow
@@ -310,6 +318,7 @@ impl<'a> Interpreter<'a> {
                 regexes: RegexCache::default(),
                 subst_buf: StdVec::new(),
                 rs_regex: None,
+                bad_ofmts: HashSet::new(),
                 consts: code.consts,
                 io: IoTable::new(),
                 settings: VmSettings { mode, icase: false },
@@ -339,7 +348,12 @@ impl<'a> Interpreter<'a> {
     /// Assigns `value` to `var` as `-v var=value` does, before any rule runs.
     /// The value is a numeric string if it looks like a number, and a built-in
     /// variable gets the same side effects as when the program assigns it.
-    pub fn assign_variable(&mut self, var: Variable, value: &[u8]) -> Result<(), AssignError> {
+    /// Gives back a warning to report, if any.
+    pub fn assign_variable(
+        &mut self,
+        var: Variable,
+        value: &[u8],
+    ) -> Result<Option<Box<InterpreterWarning>>, AssignError> {
         let val = Value::new_input_string(value.into());
         match BuiltInVar::try_from(&var) {
             Ok(sys) if !sys.is_always_scalar() => Err(AssignError::Array(sys.to_string())),
@@ -357,7 +371,7 @@ impl<'a> Interpreter<'a> {
             Err(ident) => {
                 let var = self.vm.symbols.register_user_var(ident);
                 *self.vm.symbols.user_mut(var) = val;
-                Ok(())
+                Ok(None)
             }
         }
     }
@@ -598,8 +612,11 @@ impl<'a> Interpreter<'a> {
                         let new = step + old;
                         (Value::new_num(new), if is_post { 0. + old } else { new })
                     })?;
-                    Place::new(arg, ty).write(&mut ctx, new_val, metadata)?;
+                    let warning = Place::new(arg, ty).write(&mut ctx, new_val, metadata)?;
                     ctx.write_reg(dest, observed);
+                    if let Some(warning) = warning {
+                        return Ok(ctx.warn(warning));
+                    }
                 }
                 Instruction::CopyS { dest, arg, ty } => {
                     let val = ctx.get_val(arg, ty, metadata, Value::clone)?;
@@ -718,8 +735,12 @@ impl<'a> Interpreter<'a> {
                     debug_assert!(matches!(ty_place, PlaceTy::UserVal | PlaceTy::BtInVal));
                     let val = ctx.get_val(arg, ty, metadata, Value::clone)?;
 
-                    Place::new(var, ty_place).write(&mut ctx, val.clone(), metadata)?;
+                    let warning =
+                        Place::new(var, ty_place).write(&mut ctx, val.clone(), metadata)?;
                     ctx.write_reg(dest, val);
+                    if let Some(warning) = warning {
+                        return Ok(ctx.warn(warning));
+                    }
                 }
                 Instruction::StoreF { dest, src, arg, ty, tys } => {
                     let place = ctx.get_val(src, tys, metadata, Value::to_int)?;
@@ -810,12 +831,17 @@ impl<'a> Interpreter<'a> {
                             return Err(err.into_interpreter_error(ctx.get_span(metadata)));
                         }
                     };
-                    let mut count = 0;
-                    if let Some((matches, new)) = new {
-                        count = matches.get();
-                        Place::new(place, ty).write(&mut ctx, new, metadata)?;
-                    }
+                    let (count, warning) = match new {
+                        Some((matches, new)) => {
+                            let warning = Place::new(place, ty).write(&mut ctx, new, metadata)?;
+                            (matches.get(), warning)
+                        }
+                        None => (0, None),
+                    };
                     ctx.write_reg(dest, count as f64);
+                    if let Some(warning) = warning {
+                        return Ok(ctx.warn(warning));
+                    }
                 }
                 Instruction::OutputCall { start, end, cmd, redir } => {
                     if let Some(req) = ctx.print_req(start, end, cmd, redir, metadata)? {
@@ -1051,6 +1077,13 @@ impl<'a> Ctx<'_, 'a> {
         }
     }
 
+    /// Ends the current instruction to have `warning` reported right away.
+    #[cold]
+    const fn warn(&mut self, warning: Box<InterpreterWarning>) -> Signal {
+        self.ctx.program_counter += 1;
+        Signal::Warn(warning)
+    }
+
     fn read_error(&self, err: ReadError, metadata: &[Option<MetaId>]) -> InterpreterError {
         match err {
             ReadError::NotScalar => InterpreterError::ScalarUseOfArrary(self.get_span(metadata)),
@@ -1263,13 +1296,15 @@ impl<'a> VmState<'a> {
         self.record.nf(self.settings)
     }
 
-    /// Writes and triggers side-effects of built-in variables on write.
+    /// Writes and triggers side-effects of built-in variables on write. Gives
+    /// back a warning to report, if any.
     fn sync_btin_write(
         &mut self,
         sys: BuiltInVar,
         val: Value<'a>,
         span: AriadneSpan,
-    ) -> Result<()> {
+    ) -> Result<Option<Box<InterpreterWarning>>> {
+        let mut warning = None;
         // A new FS, RS, FPAT, FIELDWIDTHS or IGNORECASE only applies from the next record on:
         // split the current record with the old settings before they change.
         if sys.forces_record_split() {
@@ -1289,7 +1324,7 @@ impl<'a> VmState<'a> {
                 self.record
                     .resize(n, &mut self.symbols, self.settings)
                     .map_err(|e| InterpreterError::Regex(Some(span), e))?;
-                return Ok(()); // auto-updated
+                return Ok(None); // auto-updated
             }
             BuiltInVar::Fs => {
                 self.record.enable_fs_splitting(
@@ -1312,11 +1347,36 @@ impl<'a> VmState<'a> {
                 .map_err(|()| InterpreterError::InvalidFieldwidths(span))?,
             // BUG(gawk): `FPAT` keeps the `IGNORECASE` it was set with, unlike `FS`.
             BuiltInVar::Ignorecase => self.settings.icase = val.to_bool(),
+            // TODO: `print` does not apply `OFMT` yet.
+            BuiltInVar::Ofmt => {
+                let format = val.to_bytes();
+                if !is_float_format(&format) && self.bad_ofmts.insert(Box::from(&*format)) {
+                    let format = String::from_utf8_lossy(&format).into_owned();
+                    warning = Some(Box::new(InterpreterWarning::BadOfmt(span, format)));
+                }
+            }
             _ => {}
         }
         *self.symbols.get_btin_mut(sys) = val;
-        Ok(())
+        Ok(warning)
     }
+}
+
+/// Whether `format` is a lone floating-point conversion, e.g. `%.6g`.
+fn is_float_format(format: &[u8]) -> bool {
+    fn skip(s: &[u8], f: impl Fn(&u8) -> bool) -> &[u8] {
+        &s[s.iter().take_while(|&c| f(c)).count()..]
+    }
+    let Some(rest) = format.strip_prefix(b"%") else {
+        return false;
+    };
+    let rest = skip(rest, |c| b"-+ #0'".contains(c));
+    let rest = skip(rest, u8::is_ascii_digit);
+    let rest = match rest.strip_prefix(b".") {
+        Some(precision) => skip(precision, u8::is_ascii_digit),
+        None => rest,
+    };
+    matches!(rest, [b'e' | b'E' | b'f' | b'F' | b'g' | b'G'])
 }
 
 impl<'a> Registers<'a> {
@@ -1530,13 +1590,13 @@ impl Place {
         intrp: &mut Ctx<'_, 'a>,
         val: Value<'a>,
         metadata: &[Option<MetaId>],
-    ) -> Result<()> {
+    ) -> Result<Option<Box<InterpreterWarning>>> {
         // Same (arg, `PlaceTy`) invariant as in `Place::array`.
         match self.ty {
             PlaceTy::Reg => {
                 // SAFETY: tag is `Reg`, so `arg.reg` is the initialized field.
                 intrp.read_reg_mut(unsafe { self.arg.reg }).set(val);
-                Ok(())
+                Ok(None)
             }
             PlaceTy::UserVal => {
                 // SAFETY: tag is `UserVal`, so `arg.usr` is the initialized field.
@@ -1547,7 +1607,7 @@ impl Place {
                     ));
                 }
                 var.set(val);
-                Ok(())
+                Ok(None)
             }
             PlaceTy::BtInVal => {
                 let span = intrp.get_span(metadata);

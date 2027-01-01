@@ -21,7 +21,10 @@ use bumpalo::Bump;
 use clap::CommandFactory;
 use interpreter::{AssignError, CodeGen, ExecMode, Interpreter};
 use parser::{Diagnostic, FileCache, IncludeError, Parser, StaticInterner};
-use uucore::error::{UError, UIoError, UResult, USimpleError};
+use uucore::{
+    error::{UError, UIoError, UResult, USimpleError},
+    show_warning,
+};
 
 use crate::{
     cli::{Args, KeyValue},
@@ -174,14 +177,17 @@ pub fn uumain(args: impl uucore::Args) -> UResult<()> {
     // literal.
     for KeyValue { var, value } in &args.assign {
         let value = StaticInterner::resolve(*value, |s| lexer::unescape(s, args.posix));
-        if let Err(err) = intrp.assign_variable(*var, &value) {
+        let warning = intrp.assign_variable(*var, &value).map_err(|err| {
             // A function name is an error (exit 1); an array name or an
             // invalid built-in value is fatal (exit 2).
             let (kind, code) = match err {
                 AssignError::Function(_) => ("error", EXIT_FAILURE),
                 AssignError::Array(_) | AssignError::Invalid(_) => ("fatal", AWK_FATAL_CODE),
             };
-            return Err(USimpleError::new(code, format!("{kind}: {err}")));
+            USimpleError::new(code, format!("{kind}: {err}"))
+        })?;
+        if let Some(warning) = warning {
+            show_warning!("{warning}");
         }
     }
     intrp.set_argv(

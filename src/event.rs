@@ -19,7 +19,8 @@ use std::{
 };
 
 use interpreter::{
-    Bytecode, CodeRange, CtrlSig, Interpreter, InterpreterError, Signal, TaskId,
+    Bytecode, CodeRange, CtrlSig, Interpreter, InterpreterError, InterpreterWarning, Signal,
+    TaskId,
     io::{DEFAULT_BLOCK_SIZE, IoRequest, LARGE_BLOCK_SIZE, StreamId},
 };
 use parser::DiagnosticStore;
@@ -226,6 +227,15 @@ where
             return Err(RtStop::Error(fatal(err)));
         }
         Ok(CtrlSig::End)
+    }
+
+    /// Reports a warning. The task that raised it carries on.
+    fn warn(&mut self, warning: &InterpreterWarning) -> Result<()> {
+        // Keep stdout and stderr in program order.
+        self.flush_streams()?;
+        warning.emit_diagnostic(&mut self.diagnostics);
+        self.diagnostics.flush()?;
+        Ok(())
     }
 
     pub fn begin_event_loop(&mut self) -> Result<()> {
@@ -438,6 +448,7 @@ impl TaskDriver for AwkRt<'_, '_, SyncDriver> {
                 },
                 Ok(Signal::Terminal(t, None)) => return Ok(t),
                 Ok(Signal::Yield) => {} // no-op
+                Ok(Signal::Warn(warning)) => self.warn(&warning)?,
                 Err(err) => return self.report(&err),
                 Ok(Signal::Spawn(_) | Signal::Wait | Signal::Terminal(_, Some(_))) => {
                     unreachable!()
@@ -580,6 +591,10 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
                 Signal::Suspend(req) => self.driver.submit_task(req, task),
                 Signal::Spawn(child) => {
                     self.driver.ready.push_back(child);
+                    continue;
+                }
+                Signal::Warn(warning) => {
+                    self.warn(&warning)?;
                     continue;
                 }
                 // Parked inside the VM until its target finishes or its stream read completes.
