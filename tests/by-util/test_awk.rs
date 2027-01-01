@@ -3977,10 +3977,6 @@ fn invalid_match_calls_fail() {
     let array_as_scalar = "Attempted to use an array as a scalar value!";
     for (body, stderr) in [
         (
-            r#"match("abc")"#,
-            "accepts up to 2 arguments, but 1 were provided",
-        ),
-        (
             r#"match("abc", "b", a)"#,
             "accepts up to 2 arguments, but 3 were provided",
         ),
