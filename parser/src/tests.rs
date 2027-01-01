@@ -435,6 +435,8 @@ fn test_parser_one_dim_in_followers() {
         "{ x = (1, 2) in place \"concat\" }",
         "{ x = (1, 2) in place | getline }",
         "{ print e in place | \"cat\" }",
+        "{ print (e in place) + 1 }",
+        "{ print (e in place) \"z\" }",
     ] {
         assert!(parse(source, &Bump::new()).is_ok(), "{source}");
     }
