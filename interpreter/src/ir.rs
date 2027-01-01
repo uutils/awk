@@ -101,6 +101,7 @@ pub enum Instruction {
     StoreF { dest: Reg, src: Arg, arg: Arg, ty: ArgTy, tys: ArgTy },
     Insert { dest: Reg, lhs: Arg, rhs: Arg, start: Reg, end: Reg, tyl: PlaceTy, tyr: ArgTy },
     IndexS { dest: Reg, arg: Arg, start: Reg, end: Reg, ty: PlaceTy },
+    IndexP { dest: Reg, arg: Arg, start: Reg, end: Reg, ty: PlaceTy },
     InA { dest: Reg, arg: Arg, start: Reg, end: Reg, ty: PlaceTy },
     IndexA { dest: Reg, arg: Arg, start: Reg, end: Reg, ty: PlaceTy },
     DeleteP { arg: Arg, start: Reg, end: Reg, ty: PlaceTy },
@@ -475,6 +476,7 @@ impl Display for Instruction {
                 fmt_arg(f, rhs, tyr, ", ")
             }
             Self::IndexS { dest, arg, start, end, ty }
+            | Self::IndexP { dest, arg, start, end, ty }
             | Self::IndexA { dest, arg, start, end, ty }
             | Self::InA { dest, arg, start, end, ty } => {
                 write!(f, "{op} {dest}")?;
@@ -592,6 +594,7 @@ impl Instruction {
             Self::StoreF { .. } => "fstore",
             Self::Insert { .. } => "insert",
             Self::IndexS { .. } => "sindex",
+            Self::IndexP { .. } => "pindex",
             Self::IndexA { .. } => "aindex",
             Self::In { .. } => "in",
             Self::InA { .. } => "ain",

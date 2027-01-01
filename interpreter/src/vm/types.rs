@@ -392,6 +392,10 @@ impl<'a> Value<'a> {
         self.0.get_array_elem(key)
     }
 
+    pub fn get_array_elem_pure(&mut self, key: &[u8]) -> Option<Self> {
+        self.0.get_array_elem_pure(key)
+    }
+
     pub fn has_array_elem(&mut self, key: &[u8]) -> Option<bool> {
         self.0.has_array_elem(key)
     }
@@ -548,8 +552,20 @@ impl<'a> AwkValue<'a> {
     }
 
     /// Read an element. As in POSIX awk, referencing an element that does not
-    /// exist creates it, uninitialized.
+    /// exist creates it, uninitialized. Its value is used, so it is a scalar
+    /// from then on.
     fn get_array_elem(&mut self, key: &[u8]) -> Option<Value<'a>> {
+        self.as_array().map(|arr| {
+            let mut arr = arr.borrow_mut();
+            let elem = arr.entry_ref(key).or_insert_with(Value::new_unassigned);
+            // An array is left for the consumer of the value to reject.
+            let _ = elem.scalar_context();
+            elem.clone()
+        })
+    }
+
+    /// Like [`Self::get_array_elem`], without scalar side-effects.
+    fn get_array_elem_pure(&mut self, key: &[u8]) -> Option<Value<'a>> {
         self.as_array().map(|arr| {
             arr.borrow_mut()
                 .entry_ref(key)

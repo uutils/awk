@@ -1187,6 +1187,15 @@ impl<'a> CodeGen<'a> {
                 } else if let (RtType::Regex, Expr::Leaf(Atom::Regex(r), _)) = (rt_ty, arg) {
                     let (arg, ty) = TypedArg::new_cnt(this, Value::new_regex_ref(*r)).into_arg();
                     this.emit(Instruction::CopyS { dest, arg, ty });
+                } else if let (RtType::Any | RtType::Array, Expr::Node(node, metadata)) =
+                    (rt_ty, arg)
+                    && let ExprNode::ArrayIndex(place) = node.as_ref()
+                {
+                    // Likewise, passing an element is not a use of its value.
+                    let mut this = this.with_metadata(*metadata);
+                    this.resolve_array_place(dest, place, |this, arg, ty, (start, end)| {
+                        this.emit(Instruction::IndexP { dest, arg, start, end, ty });
+                    });
                 } else {
                     this.lower_expr_into(arg, dest);
                 }
