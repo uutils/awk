@@ -102,6 +102,8 @@ impl<'a, 'b> Pratt<'a, 'b> {
             // Reset typed regex acceptance.
             self.typed_regex = false;
             lhs = if let Ok(op) = UnaryPlaceOperator::parse_suffix(next, span) {
+                // `$$1++` is `$($1++)`: the innermost field takes the operator,
+                // even though `$` binds tighter.
                 let field_under_record = min_bp == UnaryOperator::Record.binding_power()
                     && matches!(&lhs, Expr::Node(node, _)
                         if matches!(**node, ExprNode::UnaryOperation(UnaryOperator::Record, _)));

@@ -139,3 +139,11 @@ fn test_parser_roundtrip_getline_operands() {
             .unwrap_or_else(|e| panic!("round-trip failed for {source:?}: {e}"));
     }
 }
+
+#[test]
+fn test_parser_roundtrip_field_increments() {
+    for source in ["{ $$1++ }", "{ $($1)++ }", "{ $$0++-- }"] {
+        roundtrip_source(source)
+            .unwrap_or_else(|e| panic!("round-trip failed for {source:?}: {e}"));
+    }
+}
