@@ -409,6 +409,38 @@ fn test_parser_nested_arrays() {
 }
 
 #[test]
+fn test_parser_one_dim_in_followers() {
+    for source in [
+        "{ x = e in place + 1 }",
+        "{ x = e in place - 1 }",
+        "{ x = e in place * 2 }",
+        "{ x = e in place \"concat\" }",
+        "{ x = e in place y }",
+        "{ x = e in place $1 }",
+        "{ x = e in place (1) }",
+        "{ x = e in place | getline }",
+        "{ x = e in place |& getline }",
+    ] {
+        assert!(parse(source, &Bump::new()).is_err(), "{source}");
+    }
+
+    for source in [
+        "{ x = e in place == 1 }",
+        "{ x = e in place ~ 1 }",
+        "{ x = e in place && 1 }",
+        "{ x = e in place || 1 }",
+        "{ x = e in place ? 1 : 2 }",
+        "{ x = e in place in place }",
+        "{ x = (1, 2) in place + 1 }",
+        "{ x = (1, 2) in place \"concat\" }",
+        "{ x = (1, 2) in place | getline }",
+        "{ print e in place | \"cat\" }",
+    ] {
+        assert!(parse(source, &Bump::new()).is_ok(), "{source}");
+    }
+}
+
+#[test]
 fn test_parser_for_loop() {
     let source = "
         { for (i = 0; i < n; i++) print }
