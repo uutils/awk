@@ -101,6 +101,9 @@ impl<'a, 'b> Pratt<'a, 'b> {
             }
             // Reset typed regex acceptance.
             self.typed_regex = false;
+            if lhs.is_one_dim_in() && continues_operand(*next, span) {
+                return Err(ParsingError::NonAssociativeOperator(span));
+            }
             lhs = if let Ok(op) = UnaryPlaceOperator::parse_suffix(next, span) {
                 if op.binding_power() < min_bp {
                     break;
@@ -702,6 +705,31 @@ fn check_arity(
 
 trait NonAssociativity {
     fn is_non_associative(&self) -> bool;
+}
+
+impl Expr<'_> {
+    fn is_one_dim_in(&self) -> bool {
+        matches!(
+            self,
+            Expr::Node(x, _) if matches!(x.as_ref(), ExprNode::InArray(_, test) if test.len() == 1)
+        )
+    }
+}
+
+fn continues_operand(next: Token, span: Span) -> bool {
+    matches!(next, Token::Pipe | Token::DoublePipe)
+        || BinaryOperator::parse(&next, span).is_ok_and(|op| {
+            matches!(
+                op,
+                BinaryOperator::Add
+                    | BinaryOperator::Subtract
+                    | BinaryOperator::Multiply
+                    | BinaryOperator::Divide
+                    | BinaryOperator::Modulo
+                    | BinaryOperator::Raise
+                    | BinaryOperator::Concat
+            )
+        })
 }
 
 impl NonAssociativity for Expr<'_> {
