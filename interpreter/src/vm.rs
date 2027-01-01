@@ -724,6 +724,14 @@ impl<'a> Interpreter<'a> {
 
                     ctx.write_reg(dest, val);
                 }
+                Instruction::IndexP { dest, arg, start, end, ty } => {
+                    let key = ctx.make_array_key(start, end);
+                    let place = Place::new(arg, ty);
+                    let val =
+                        ctx.get_array(place, metadata, |arr| arr.get_array_elem_pure(&key))?;
+
+                    ctx.write_reg(dest, val);
+                }
                 Instruction::IndexA { dest, arg, start, end, ty } => {
                     let key = ctx.make_array_key(start, end);
                     let place = Place::new(arg, ty);

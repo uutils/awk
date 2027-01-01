@@ -4752,3 +4752,40 @@ fn bad_ofmt_warning_keeps_the_order_of_the_output() {
             .stdout_is("before\nawk: cmd. line:1: warning: bad `OFMT' specification `%s'\nafter\n");
     }
 }
+
+// Using the value of an element makes it a scalar, as it does for a variable.
+#[test]
+fn reading_an_array_element_makes_it_a_scalar() {
+    for read in [
+        "a[1]",
+        "k = a[1]",
+        "k = a[1] \"\"",
+        "k = a[1] + 2",
+        "if (a[1]) k = 1",
+        "b[a[1]]",
+        "a[2] = a[1]",
+        "k = substr(a[1], 1)",
+    ] {
+        ucmd()
+            .arg(format!("BEGIN {{ {read}; print typeof(a[1]) }}"))
+            .succeeds()
+            .stdout_only("unassigned\n");
+    }
+    ucmd()
+        .arg("BEGIN { k = a[1]; a[1][2] = 3 }")
+        .fails_with_code(2)
+        .no_stdout()
+        .stderr_contains("fatal: ");
+}
+
+#[test]
+fn passing_an_array_element_leaves_it_untyped() {
+    for call in ["typeof(a[1])", "isarray(a[1])", "length(a[1])", "f(a[1])"] {
+        ucmd()
+            .arg(format!(
+                "function f(x) {{ }} BEGIN {{ k = {call}; print typeof(a[1]); a[1][2] = 3; print typeof(a[1]) }}"
+            ))
+            .succeeds()
+            .stdout_only("untyped\narray\n");
+    }
+}
