@@ -708,7 +708,7 @@ trait NonAssociativity {
 }
 
 impl Expr<'_> {
-    fn is_one_dim_in(&self) -> bool {
+    pub(crate) fn is_one_dim_in(&self) -> bool {
         matches!(
             self,
             Expr::Node(x, _) if matches!(x.as_ref(), ExprNode::InArray(_, test) if test.len() == 1)

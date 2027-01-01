@@ -663,8 +663,11 @@ impl<'a> Parser<'a> {
                 }
             // Handles ambiguities like `print (1 + 1) / 2`
             } else if args.len() == 1 && !lex.peek_with(Token::is_stmnt_or_block_end) {
+                let mut lhs = args.pop().unwrap();
+                if lhs.is_one_dim_in() {
+                    lhs = Expr::node(ExprNode::Parenthesized(lhs), self, lex.span().since(start));
+                }
                 let mut parser = Pratt::new(self, false);
-                let lhs = args.pop().unwrap();
                 args.push(
                     parser.fold_rhs(lex, lhs, start, 0, |t| Redirection::parse(t).is_some())?,
                 );
