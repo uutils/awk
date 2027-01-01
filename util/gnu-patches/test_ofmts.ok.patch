@@ -1,0 +1,8 @@
+Index: gnu.awk/test/ofmts.ok
+===================================================================
+--- a/test/ofmts.ok
++++ b/test/ofmts.ok
+@@ -1,2 +1,2 @@
+-gawk: ofmts.awk:1: warning: bad `OFMT' specification `%s'
++awk: ofmts.awk:1: warning: bad `OFMT' specification `%s'
+ 1.2 2.2

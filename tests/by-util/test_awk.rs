@@ -4660,3 +4660,95 @@ fn gensub_groups_in_a_utf8_locale() {
         );
     }
 }
+
+#[rstest]
+#[case::string("%s")]
+#[case::integer("%d")]
+#[case::hexadecimal_float("%a")]
+#[case::length_modifier("%lg")]
+#[case::dynamic_width("%*g")]
+#[case::two_precisions("%.2.3f")]
+#[case::text_before("n=%g")]
+#[case::text_after("%.2f ")]
+#[case::two_conversions("%g%g")]
+#[case::lone_percent("%")]
+#[case::no_conversion("7")]
+#[case::empty("")]
+fn bad_ofmt_is_warned_about(#[case] format: &str) {
+    ucmd()
+        .arg(format!("BEGIN {{\n OFMT = \"{format}\" }}"))
+        .succeeds()
+        .no_stdout()
+        .stderr_is(format!(
+            "awk: cmd. line:2: warning: bad `OFMT' specification `{format}'\n"
+        ));
+}
+
+#[test]
+fn valid_ofmt_is_not_warned_about() {
+    for format in ["%g", "%.3f", "%.e", "%F", "%+-# 012.4G", "%'8.1E"] {
+        ucmd()
+            .arg(format!("BEGIN {{ OFMT = \"{format}\" }}"))
+            .succeeds()
+            .no_output();
+    }
+}
+
+// The same value is only warned about once, even if another one was set since.
+#[test]
+fn bad_ofmt_is_warned_about_once_per_value() {
+    ucmd()
+        .arg(
+            "BEGIN { while (k++ < 3) {\n\
+             OFMT = \"%s\"\n\
+             OFMT = \"%.2f\"\n\
+             OFMT = \"%x\" } }",
+        )
+        .succeeds()
+        .no_stdout()
+        .stderr_is(
+            "awk: cmd. line:2: warning: bad `OFMT' specification `%s'\n\
+             awk: cmd. line:4: warning: bad `OFMT' specification `%x'\n",
+        );
+}
+
+#[test]
+fn bad_ofmt_from_any_kind_of_assignment_is_warned_about() {
+    for (program, value) in [
+        ("BEGIN { OFMT++ }", "1"),
+        ("BEGIN { sub(/g/, \"s\", OFMT) }", "%.6s"),
+        ("function f() { OFMT = \"%i\" } BEGIN { f() }", "%i"),
+    ] {
+        ucmd()
+            .arg(program)
+            .succeeds()
+            .no_stdout()
+            .stderr_is(format!(
+                "awk: cmd. line:1: warning: bad `OFMT' specification `{value}'\n"
+            ));
+    }
+}
+
+// There is no place in the program to point at.
+#[test]
+fn bad_ofmt_from_the_command_line_is_warned_about_without_a_location() {
+    ucmd()
+        .args(&["-v", "OFMT=%s", "BEGIN { OFMT = \"%s\"; print \"k\" }"])
+        .succeeds()
+        .stdout_is("k\n")
+        .stderr_is("awk: warning: bad `OFMT' specification `%s'\n");
+}
+
+#[test]
+fn bad_ofmt_warning_keeps_the_order_of_the_output() {
+    for prefix in ["", "@concurrent "] {
+        ucmd()
+            .arg(format!(
+                "function f() {{ print \"before\"; OFMT = \"%s\"; print \"after\" }}\n\
+                 BEGIN {{ {prefix}f() }}"
+            ))
+            .stderr_to_stdout()
+            .succeeds()
+            .stdout_is("before\nawk: cmd. line:1: warning: bad `OFMT' specification `%s'\nafter\n");
+    }
+}
