@@ -38,7 +38,10 @@ pub use crate::{
     },
     lex::{Lexer, SpanExt},
 };
-use crate::{lex::TokenExt, pratt::Pratt};
+use crate::{
+    lex::TokenExt,
+    pratt::{Pratt, continues_operand},
+};
 
 type Result<T, E = ParsingError> = std::result::Result<T, E>;
 
@@ -641,6 +644,13 @@ impl<'a> Parser<'a> {
                     self,
                     lex.span().since(start),
                 ));
+                if args.last().is_some_and(Expr::is_one_dim_in)
+                    && let Some((Ok(next), span)) = lex.peek_with_span()
+                    && Redirection::parse(next).is_none()
+                    && continues_operand(*next, span)
+                {
+                    return Err(ParsingError::NonAssociativeOperator(span));
+                }
 
                 if lex.consume(&Token::Comma) && !lex.peek_with(Token::is_expr_start) {
                     return Err(ParsingError::InvalidExpression(
