@@ -1,0 +1,64 @@
+# onetrue-awk checks that both mawk 1.3.4-20261228 and gawk 5.4.2 fail: a test
+# name to skip it, or a test name, a tab and a message to only ignore that
+# failure. It holds the lines that these two commands have in common:
+#   ./util/run-onetrue-testsuite.py --awk /path/to/mawk --print-ignore
+#   ./util/run-onetrue-testsuite.py --awk /path/to/gawk --print-ignore
+T.-f-f	BAD: T.-f-f source file name
+T.argv	BAD: T.argv (argc *)
+T.argv	BAD: T.argv delete ARGV[2]
+T.builtin	T.bad: too many args not caught
+T.clv	BAD: T.clv (7B: illegal varname)
+T.clv	BAD: T.clv (x=20)
+T.clv	BAD: T.clv (x=20a)
+T.expr	test 8.1 failed
+T.expr	test 8.2 failed
+T.expr	test 8.3 failed
+T.expr	test 8.4 failed
+T.expr	test 16.1 failed
+T.expr	test 16.2 failed
+T.expr	test 16.3 failed
+T.expr	test 17.1 failed
+T.expr	test 17.2 failed
+T.expr	test 17.3 failed
+T.expr	test 24.1 failed
+T.flags	T.flags: bad no program
+T.flags	T.flags: bad can.t open program
+T.flags	T.flags: bad can.t open program 2
+T.flags	T.flags: bad unknown option
+T.flags	T.flags: bad missing field separator
+T.main	bad: awk -F (tab)
+T.misc	BAD: T.misc fcn args
+T.misc	BAD: T.misc undefined function
+T.misc	BAD: T.misc foo bug
+T.misc	BAD: T.misc nonterminated fails
+T.misc	BAD: T.misc split error
+T.misc	BAD: T.misc hello error
+T.misc	BAD: T.misc pile error
+T.misc	BAD: T.misc atan2 error
+T.misc	BAD: T.misc can't open
+T.misc	BAD: T.misc continuation line number
+T.misc	BAD: T.misc syntax error line number
+T.misc	BAD: T.misc $f[1]++
+T.misc	BAD: T.misc bare quote fails
+T.misc	BAD: T.misc non-terminated RE
+T.misc	BAD: T.misc looping syntax error 1
+T.misc	BAD: T.misc looping syntax error 2
+T.misc	BAD: T.misc looping syntax error 3
+T.misc	BAD: T.misc '$' not permitted in formats
+T.misc	�BAD: T.misc escape sequences in strings mishandled
+T.overflow	BAD: T.overflow $400000
+fmt-overflow.awk
+missing-precision.awk
+negative-nf.awk
+p.43
+p.48b
+pfile-overflow.awk
+repetition-no-atom.awk
+repetition-overflow.awk
+subsep-overflow.awk
+t.gsub4
+t.in2
+t.intest2
+t.printf2
+t.randk
+t.split3
