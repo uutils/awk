@@ -4498,3 +4498,41 @@ fn whole_numbers_keep_every_digit_as_strings() {
             .stdout_only(format!("{expected}\n{expected}\n{expected}\n"));
     }
 }
+
+#[test]
+fn reading_the_record_reports_an_invalid_split_regex() {
+    for var in ["FS", "FPAT"] {
+        ucmd()
+            .args(&["-v", &format!("{var}=[["), "{ x = $0 }"])
+            .pipe_in("a b\n")
+            .fails_with_code(2)
+            .no_stdout()
+            .stderr_contains("unbalanced [");
+    }
+}
+
+#[test]
+fn reading_the_record_first_keeps_its_field_separator() {
+    for (script, expected) in [
+        ("{ x = $0; FS = \":\"; print $1 }", "a\ne \n"),
+        ("{ x = $0; FPAT = \"[a-z]\"; print NF }", "3\n2\n"),
+        ("{ x = $0; FIELDWIDTHS = \"1 2\"; print $2 }", "b:c\n :\n"),
+        (
+            "{ x = $0; $2 = \"Z\"; print; print NF }",
+            "a Z d\n3\ne Z\n2\n",
+        ),
+        ("{ x = $0; NF = 1; print }", "a\ne\n"),
+        ("END { x = $0; print x, $1, NF }", "e :f e 2\n"),
+        (
+            "{ $0 = \"p q\"; x = $0; $0 = \"r s t\"; print x, $3 }",
+            "p q t\np q t\n",
+        ),
+        ("{ i = 0; print $i, $(i + 1) }", "a b:c d a\ne :f e\n"),
+    ] {
+        ucmd()
+            .arg(script)
+            .pipe_in("a b:c d\ne :f\n")
+            .succeeds()
+            .stdout_only(expected);
+    }
+}

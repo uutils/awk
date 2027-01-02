@@ -54,6 +54,17 @@ mod benches {
         bench_awk(bencher, get_bench_args(&[&"{ print $1, $5 }", &file]));
     }
 
+    #[divan::bench(args = [200_000])]
+    fn record_without_fields(bencher: Bencher, num_lines: usize) {
+        let mut line = b"field ".repeat(20);
+        line.push(b'\n');
+        let file = setup_test_file(&line.repeat(num_lines));
+        bench_awk(
+            bencher,
+            get_bench_args(&[&"{ n += length($0) } END { print n }", &file]),
+        );
+    }
+
     #[divan::bench(args = [300_000])]
     fn paragraph_mode(bencher: Bencher, num_paragraphs: usize) {
         let file = setup_test_file(&b"line one\nline two\nline three\n\n".repeat(num_paragraphs));
