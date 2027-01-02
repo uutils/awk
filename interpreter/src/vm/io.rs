@@ -6,6 +6,7 @@
 #[cfg(unix)]
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 use std::{
+    ffi::OsString,
     io, mem,
     num::NonZero,
     path::{Path, PathBuf},
@@ -17,11 +18,13 @@ use memchr::memmem;
 use parser::MetaId;
 use smallvec::SmallVec;
 use thunderdome::Arena as Thunderdome;
+use uucore::error::strip_errno;
 
-use super::{ExecMode, Pending};
+use super::{ExecMode, Pending, Place};
 use crate::{
     CtrlSig, Interpreter, InterpreterError, Signal, TaskId, exactly_one_char, first_char,
-    vm::types::Value,
+    ir::{Arg, ArgTy, Reg},
+    vm::{symbols::Record, types::Value},
 };
 
 #[derive(Debug)]
@@ -33,9 +36,28 @@ pub enum FilePath {
     Path(PathBuf),
 }
 
+#[derive(Debug)]
+pub enum StreamSource {
+    File(FilePath),
+    Command(OsString),
+    Coprocess(OsString),
+}
+
+impl StreamSource {
+    fn new(name: &[u8], kind: StreamKind) -> Self {
+        match kind {
+            StreamKind::File if name == b"-" => Self::File(FilePath::Stdin),
+            StreamKind::File => Self::File(name.into()),
+            StreamKind::Command => Self::Command(os_string(name)),
+            StreamKind::Coprocess => Self::Coprocess(os_string(name)),
+        }
+    }
+}
+
 /// An I/O operation the VM hands to the driver.
 #[derive(Debug)]
 pub enum IoRequest {
+    Open { id: StreamId, source: StreamSource },
     Read { id: StreamId, buf: Vec<u8> },
     Write { id: StreamId, buf: Vec<u8> },
     Dependent(Box<[Self]>),
@@ -83,7 +105,7 @@ enum Splitter {
 }
 
 impl Splitter {
-    #[inline]
+    #[inline(always)]
     fn new(rs: &Value, mode: ExecMode) -> Self {
         if let Some(&[byte @ ..=0x7F]) = rs.as_str()
             && !rs.is_regex()
@@ -126,7 +148,8 @@ pub(crate) struct InputBuf {
     scan_mode: Splitter,
     /// Length of `buf` when lent to the driver; `Some` while a read is in flight.
     inflight_len: Option<usize>,
-    pub(crate) waiter: Option<TaskId>,
+    opening: bool,
+    waiters: Waiters,
     err: Option<io::Error>,
     eof: bool,
 }
@@ -140,7 +163,8 @@ impl InputBuf {
             scanned: 0,
             scan_mode: Splitter::Regex,
             inflight_len: None,
-            waiter: None,
+            opening: false,
+            waiters: SmallVec::new_const(),
             err: None,
             eof: false,
         }
@@ -157,8 +181,8 @@ impl InputBuf {
     }
 
     #[inline]
-    const fn read_in_flight(&self) -> bool {
-        self.inflight_len.is_some()
+    const fn is_busy(&self) -> bool {
+        self.opening || self.inflight_len.is_some()
     }
 
     #[inline]
@@ -228,19 +252,29 @@ impl InputBuf {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamKind {
+    File,
+    Command,
+    Coprocess,
+}
+
+pub type Waiters = SmallVec<[TaskId; 1]>;
+
 pub(crate) struct IoTable {
     // bikeshed: there might be a read and write stream.
-    _by_name: HashMap<Box<[u8]>, SmallVec<[StreamId; 2]>>,
+    by_name: HashMap<Box<[u8]>, SmallVec<[StreamId; 2]>>,
     slots: Thunderdome<Stream>,
     stdin: Option<StreamId>,
     stdout: StreamId,
     stderr: StreamId,
     current_input: Option<StreamId>,
+    input_ended: bool,
     read_size: usize,
 }
 
 pub(crate) struct Stream {
-    // kind: StreamKind,
+    kind: StreamKind,
     // state: StreamState,      // bikeshed: Opening | Open { flush } | Closed
     /// Bytes printed but not yet handed to the driver.
     out: Vec<u8>,
@@ -250,8 +284,13 @@ pub(crate) struct Stream {
 
 impl Stream {
     #[inline]
-    pub(crate) const fn new(flush: FlushBehavior) -> Self {
-        Self { out: Vec::new(), input: InputBuf::new(), flush }
+    pub(crate) const fn new(kind: StreamKind, flush: FlushBehavior) -> Self {
+        Self {
+            kind,
+            out: Vec::new(),
+            input: InputBuf::new(),
+            flush,
+        }
     }
 
     #[inline]
@@ -315,16 +354,18 @@ impl Stream {
 impl IoTable {
     pub fn new() -> Self {
         let mut slots = Thunderdome::new();
-        let stdin = StreamId(slots.insert(Stream::new(FlushBehavior::Unbuffered)));
-        let stdout = StreamId(slots.insert(Stream::new(FlushBehavior::Line)));
-        let stderr = StreamId(slots.insert(Stream::new(FlushBehavior::Unbuffered)));
+        let mut insert = |flush| StreamId(slots.insert(Stream::new(StreamKind::File, flush)));
+        let stdin = insert(FlushBehavior::Unbuffered);
+        let stdout = insert(FlushBehavior::Line);
+        let stderr = insert(FlushBehavior::Unbuffered);
         Self {
-            _by_name: HashMap::new(),
+            by_name: HashMap::new(),
             slots,
             stdin: Some(stdin),
             stdout,
             stderr,
             current_input: None,
+            input_ended: false,
             read_size: DEFAULT_BLOCK_SIZE,
         }
     }
@@ -362,10 +403,37 @@ impl IoTable {
         self.get_mut(id).flush = flush;
     }
 
+    fn insert(&mut self, kind: StreamKind) -> StreamId {
+        let stream = Stream::new(kind, FlushBehavior::Unbuffered);
+        StreamId(self.slots.insert(stream))
+    }
+
     pub(crate) fn open_input(&mut self) -> StreamId {
-        let id = StreamId(self.slots.insert(Stream::new(FlushBehavior::Unbuffered)));
+        let id = self.insert(StreamKind::File);
         self.current_input = Some(id);
         id
+    }
+
+    fn find(&self, name: &[u8], kind: StreamKind) -> Option<StreamId> {
+        let ids = self.by_name.get(name)?;
+        ids.iter().copied().find(|id| self.slots[id.0].kind == kind)
+    }
+
+    fn open_named(&mut self, name: &[u8], kind: StreamKind) -> StreamId {
+        let id = self.insert(kind);
+        self.get_mut(id).input.opening = true;
+        self.by_name.entry(name.into()).or_default().push(id);
+        id
+    }
+
+    fn remove_named(&mut self, name: &[u8], id: StreamId) {
+        if let Some(ids) = self.by_name.get_mut(name) {
+            ids.retain(|other| *other != id);
+            if ids.is_empty() {
+                self.by_name.remove(name);
+            }
+        }
+        self.slots.remove(id.0);
     }
 
     pub(crate) fn close_input(&mut self, id: StreamId) {
@@ -379,10 +447,8 @@ impl IoTable {
     }
 
     pub(crate) fn clear_read_waiter(&mut self, id: StreamId, waiter: TaskId) {
-        if let Some(s) = self.get_mut_opt(id)
-            && s.input.waiter == Some(waiter)
-        {
-            s.input.waiter = None;
+        if let Some(s) = self.get_mut_opt(id) {
+            s.input.waiters.retain(|other| *other != waiter);
         }
     }
 
@@ -433,15 +499,19 @@ impl From<&[u8]> for FilePath {
                 // the `is_positive` check.
                 Self::Fd(unsafe { NonZero::new_unchecked(n) })
             }
-            s => cfg_select! {
-                unix => Self::Path(OsStr::from_bytes(s).into()),
-                _ => Self::Path(String::from_utf8_lossy(s).into_owned().into()),
-            },
+            s => Self::Path(os_string(s).into()),
         }
     }
 }
 
-impl Interpreter<'_> {
+fn os_string(bytes: &[u8]) -> OsString {
+    cfg_select! {
+        unix => OsStr::from_bytes(bytes).into(),
+        _ => String::from_utf8_lossy(bytes).into_owned().into(),
+    }
+}
+
+impl<'a> Interpreter<'a> {
     /// A bit dirty, but does the trick.
     pub fn set_stdout_tty(&mut self, is_a_tty: bool) {
         let flush = if is_a_tty {
@@ -474,6 +544,12 @@ impl Interpreter<'_> {
         self.vm.io.current_input()
     }
 
+    pub fn has_unflushed_prompt(&mut self) -> bool {
+        let stdout = self.vm.io.stdout();
+        let stdout = self.vm.io.get_mut(stdout);
+        stdout.flush == FlushBehavior::Line && !stdout.out.is_empty()
+    }
+
     pub fn flush_one(&mut self) -> Option<IoRequest> {
         self.vm.io.flush_one()
     }
@@ -494,23 +570,57 @@ impl Interpreter<'_> {
         self.vm.io.open_input()
     }
 
-    pub fn close_input_stream(&mut self, id: StreamId) {
+    pub fn close_input_stream(&mut self, id: StreamId) -> Waiters {
+        let waiters = self.wake_readers(id);
         self.vm.io.close_input(id);
+        waiters
+    }
+
+    pub const fn end_input(&mut self) {
+        self.vm.io.input_ended = true;
     }
 
     /// Pushes a completion result for a read operation of the given stream to
     /// the I/O table, and marks the stream as available. Afterwards, the parked
-    /// task is returned and may be resumed at any time. This also reclaims the
+    /// tasks are returned and may be resumed at any time. This also reclaims the
     /// stream's buffer. Ignores closed streams and ingests abandoned stream's
-    /// data, returning [`None`] in either case.
-    pub fn complete_read(&mut self, id: StreamId, res: io::Result<Vec<u8>>) -> Option<TaskId> {
-        let stream = self.vm.io.get_mut_opt(id)?;
+    /// data, returning no tasks in either case.
+    pub fn complete_read(&mut self, id: StreamId, res: io::Result<Vec<u8>>) -> Waiters {
+        let Some(stream) = self.vm.io.get_mut_opt(id) else {
+            return Waiters::new();
+        };
         stream.input.ingest(res);
-        let waiter = stream.input.waiter.take()?;
-        let task = self.tasks.get_mut(waiter.0)?;
-        debug_assert!(matches!(task.pending, Some(Pending::Read(s)) if s == id));
-        task.pending = None;
-        Some(waiter)
+        self.wake_readers(id)
+    }
+
+    pub fn has_reached_eof(&mut self, id: StreamId) -> bool {
+        let stream = self.vm.io.get_mut_opt(id);
+        stream.is_some_and(|stream| stream.input.eof())
+    }
+
+    pub fn complete_open(&mut self, id: StreamId, res: io::Result<()>) -> Waiters {
+        let input = &mut self.vm.io.get_mut(id).input;
+        debug_assert!(input.opening);
+        match res {
+            Ok(()) => input.opening = false,
+            Err(err) => input.err = Some(err),
+        }
+        self.wake_readers(id)
+    }
+
+    fn wake_readers(&mut self, id: StreamId) -> Waiters {
+        let waiters = mem::take(&mut self.vm.io.get_mut(id).input.waiters);
+        for waiter in &waiters {
+            let task = &mut self.tasks[waiter.0];
+            debug_assert!(matches!(task.pending, Some(Pending::Read(s)) if s == id));
+            task.pending = None;
+        }
+        waiters
+    }
+
+    fn park_reader(&mut self, current: TaskId, id: StreamId) {
+        self.vm.io.get_mut(id).input.waiters.push(current);
+        self.tasks[current.0].pending = Some(Pending::Read(id));
     }
 
     /// Pushes a completion result for a write operation of the given stream to
@@ -561,13 +671,10 @@ impl Interpreter<'_> {
     ) -> io::Result<()> {
         // If path is none, this is stdin (filename `-`).
         let name = f.map_or(b"-".as_slice(), |p| p.as_os_str().as_encoded_bytes());
-        let errno = match res {
-            Some(ref e) => e.raw_os_error().unwrap_or(-1) as _,
-            None => 0,
-        };
+        let errno = res.as_ref().map(strip_errno).unwrap_or_default();
 
         self.vm.symbols.filename = Value::new_string(name.into());
-        self.vm.symbols.errno = Value::new_int(errno);
+        self.vm.symbols.errno = Value::new_string(errno.as_bytes().into());
         self.vm.symbols.fnr = Value::new_int(0);
         // Like gawk, BEGINFILE never sees the previous file's last record.
         // Without BEGINFILE, $0 survives an empty last file for END.
@@ -579,31 +686,141 @@ impl Interpreter<'_> {
         res.map_or(Ok(()), Err)
     }
 
-    // TODO: on Windows, we must strip `\r` depending on BINMODE.
     pub(crate) fn step_read_record(
         &mut self,
         current: TaskId,
         metadata: &[Option<MetaId>],
     ) -> crate::vm::Result<Option<Signal>> {
-        let Some(id) = self.vm.io.current_input() else {
-            return Ok(Some(self.finish(
+        let step = match self.vm.io.current_input() {
+            Some(id) => self.step_input(current, id, metadata, Record::replace)?,
+            None => InputStep::Eof,
+        };
+        match step {
+            InputStep::Record(()) => {
+                self.vm.symbols.nr.increment();
+                self.vm.symbols.fnr.increment();
+                Ok(None)
+            }
+            InputStep::Eof => Ok(Some(self.finish(
                 current,
                 CtrlSig::NextFile,
                 Value::new_unassigned(),
-            )));
+            ))),
+            InputStep::Failed(err) => {
+                let pc = self.tasks[current.0].program_counter;
+                Err(InterpreterError::Io(self.vm.span_opt_at(pc, metadata), err))
+            }
+            InputStep::Park(sig) => Ok(Some(sig)),
+        }
+    }
+
+    #[inline(never)]
+    pub(super) fn step_getline(
+        &mut self,
+        current: TaskId,
+        dest: Reg,
+        place: Option<Place>,
+        named: Option<(Arg, ArgTy, StreamKind)>,
+        metadata: &[Option<MetaId>],
+    ) -> crate::vm::Result<Option<Signal>> {
+        let store = |record: &mut Record, data: &[u8]| {
+            if place.is_none() {
+                record.replace(data);
+            }
+            place.map(|place| (place, Value::new_input_string(data.into())))
+        };
+        let Some((name, ty, kind)) = named else {
+            let step = match self.vm.io.current_input() {
+                Some(id) => self.step_input(current, id, metadata, store)?,
+                None => InputStep::Eof,
+            };
+            if matches!(step, InputStep::Eof) && !self.vm.io.input_ended {
+                return Ok(Some(Signal::NextInput));
+            }
+            match step {
+                InputStep::Record(_) => {
+                    self.vm.symbols.nr.increment();
+                    self.vm.symbols.fnr.increment();
+                }
+                // Go on with the next file, or a loop over a directory never ends.
+                InputStep::Failed(_) => {
+                    if let Some(id) = self.vm.io.current_input() {
+                        self.vm.io.get_mut(id).input.eof = true;
+                    }
+                }
+                InputStep::Eof | InputStep::Park(_) => {}
+            }
+            return self.finish_getline(current, dest, step, metadata);
         };
 
+        let mut ctx = self.ctx(current);
+        let name = ctx.get_val(name, ty, metadata, Value::clone)?;
+        let name = &*name.to_bytes();
+        let Some(id) = ctx.vm.io.find(name, kind) else {
+            let refused = if name.is_empty() {
+                Some(io::ErrorKind::InvalidInput)
+            } else {
+                ctx.vm.sandbox.then_some(io::ErrorKind::PermissionDenied)
+            };
+            if let Some(err) = refused {
+                return Err(InterpreterError::Io(ctx.get_span_opt(metadata), err.into()));
+            }
+            let id = ctx.vm.io.open_named(name, kind);
+            self.park_reader(current, id);
+            let source = StreamSource::new(name, kind);
+            return Ok(Some(Signal::Suspend(IoRequest::Open { id, source })));
+        };
+
+        let step = self.step_input(current, id, metadata, store)?;
+        if matches!(step, InputStep::Failed(_)) && self.vm.io.get_mut(id).input.opening {
+            self.vm.io.remove_named(name, id);
+        }
+        self.finish_getline(current, dest, step, metadata)
+    }
+
+    fn finish_getline(
+        &mut self,
+        current: TaskId,
+        dest: Reg,
+        step: InputStep<Option<(Place, Value<'a>)>>,
+        metadata: &[Option<MetaId>],
+    ) -> crate::vm::Result<Option<Signal>> {
+        let ret = match step {
+            InputStep::Record(var) => {
+                if let Some((place, val)) = var {
+                    place.write(&mut self.ctx(current), val, metadata)?;
+                }
+                1
+            }
+            // BUG(gawk): a field target raises NF here, even though nothing is stored.
+            InputStep::Eof => 0,
+            InputStep::Failed(err) => {
+                self.vm.symbols.errno = Value::new_string(strip_errno(&err).as_bytes().into());
+                -1
+            }
+            InputStep::Park(sig) => return Ok(Some(sig)),
+        };
+        self.ctx(current).write_reg(dest, Value::new_int(ret));
+        Ok(None)
+    }
+
+    // TODO: on Windows, we must strip `\r` depending on BINMODE.
+    #[inline(always)]
+    fn step_input<T>(
+        &mut self,
+        current: TaskId,
+        id: StreamId,
+        metadata: &[Option<MetaId>],
+        f: impl FnOnce(&mut Record, &[u8]) -> T,
+    ) -> crate::vm::Result<InputStep<T>> {
         let read_size = self.vm.io.read_size;
         let input = &mut self.vm.io.get_mut(id).input;
-        if input.read_in_flight() {
-            debug_assert!(input.waiter.is_none());
-            input.waiter = Some(current);
-            self.tasks[current.0].pending = Some(Pending::Read(id));
-            return Ok(Some(Signal::Wait));
-        }
         if let Some(err) = input.err.take() {
-            let pc = self.tasks[current.0].program_counter;
-            return Err(InterpreterError::Io(self.vm.span_opt_at(pc, metadata), err));
+            return Ok(InputStep::Failed(err));
+        }
+        if input.is_busy() {
+            self.park_reader(current, id);
+            return Ok(InputStep::Park(Signal::Wait));
         }
 
         let mode = Splitter::new(&self.vm.symbols.rs, self.vm.settings.mode);
@@ -663,25 +880,28 @@ impl Interpreter<'_> {
 
         let Some((len, end)) = found else {
             if eof {
-                return Ok(Some(self.finish(
-                    current,
-                    CtrlSig::NextFile,
-                    Value::new_unassigned(),
-                )));
+                return Ok(InputStep::Eof);
             }
             input.set_scanned(mode, resume);
             let buf = input.take_read_buf(read_size);
-            input.waiter = Some(current);
-            self.tasks[current.0].pending = Some(Pending::Read(id));
-            return Ok(Some(Signal::Suspend(IoRequest::Read { id, buf })));
+            self.park_reader(current, id);
+            return Ok(InputStep::Park(Signal::Suspend(IoRequest::Read {
+                id,
+                buf,
+            })));
         };
-        self.vm.record.write_new().extend_from_slice(&data[..len]);
+        let record = f(&mut self.vm.record, &data[..len]);
         set_rt(&mut self.vm.symbols.rt, &data[len..end]);
         input.consume(end);
-        self.vm.symbols.nr.increment();
-        self.vm.symbols.fnr.increment();
-        Ok(None)
+        Ok(InputStep::Record(record))
     }
+}
+
+enum InputStep<T> {
+    Record(T),
+    Eof,
+    Failed(io::Error),
+    Park(Signal),
 }
 
 /// Drops the newlines ahead of a paragraph. One is kept while nothing else has
@@ -701,7 +921,7 @@ fn skip_newlines(input: &mut InputBuf) -> bool {
     false
 }
 
-#[inline]
+#[inline(always)]
 fn set_rt(var: &mut Value<'_>, rt: &[u8]) {
     var.set(match rt {
         b"" => Value::new_str(b""),

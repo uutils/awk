@@ -220,6 +220,8 @@ pub enum Token {
         parse_extension_variable(lex, "IGNORECASE", Token::IgnorecaseVariable)
     })]
     IgnorecaseVariable,
+    #[regex("(awk::)?ERRNO", |lex| parse_extension_variable(lex, "ERRNO", Token::ErrnoVariable))]
+    ErrnoVariable,
     #[regex("(awk::)?ENVIRON", accept_operator)]
     EnvironVariable,
     #[regex("(awk::)?PROCINFO", accept_operator)]

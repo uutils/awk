@@ -13,7 +13,7 @@ use parser::{FileCache, Parser};
 
 use crate::{
     Bytecode, CodeGen, CtrlSig, ExecMode, Interpreter, InterpreterError, Signal, TaskId,
-    io::{FlushBehavior, Stream},
+    io::{FlushBehavior, Stream, StreamId, StreamKind},
     vm::{io::IoRequest, types::numeric_string_value},
 };
 
@@ -167,7 +167,7 @@ fn push(s: &mut Stream, bytes: &[u8]) -> Option<String> {
 
 #[test]
 fn line_flushes_through_the_last_newline_and_keeps_the_tail() {
-    let mut s = Stream::new(FlushBehavior::Line);
+    let mut s = Stream::new(StreamKind::File, FlushBehavior::Line);
     assert_eq!(push(&mut s, b"a"), None);
     assert_eq!(push(&mut s, b"b\nc"), Some("ab\n".into()));
     assert_eq!(push(&mut s, b"d\n"), Some("cd\n".into()));
@@ -176,7 +176,7 @@ fn line_flushes_through_the_last_newline_and_keeps_the_tail() {
 
 #[test]
 fn block_flushes_at_exactly_the_block_size() {
-    let mut s = Stream::new(FlushBehavior::Block(4));
+    let mut s = Stream::new(StreamKind::File, FlushBehavior::Block(4));
     assert_eq!(push(&mut s, b"abc"), None);
     assert_eq!(push(&mut s, b"d"), Some("abcd".into()));
     assert_eq!(s.take(), None);
@@ -184,13 +184,13 @@ fn block_flushes_at_exactly_the_block_size() {
 
 #[test]
 fn unbuffered_flushes_every_print() {
-    let mut s = Stream::new(FlushBehavior::Unbuffered);
+    let mut s = Stream::new(StreamKind::File, FlushBehavior::Unbuffered);
     assert_eq!(push(&mut s, b"x"), Some("x".into()));
 }
 
 #[test]
 fn failed_write_leaves_the_buffered_output() {
-    let mut s = Stream::new(FlushBehavior::Block(4));
+    let mut s = Stream::new(StreamKind::File, FlushBehavior::Block(4));
     assert_eq!(push(&mut s, b"ab"), None);
     let failed = s.fill_with(|buf| {
         buf.extend_from_slice(b"cdef");
@@ -255,7 +255,7 @@ fn flushed_writes_reuse_returned_buffer() {
 
 #[test]
 fn stream_reuses_block_buffer_after_overshoot() {
-    let mut s = Stream::new(FlushBehavior::Block(8 * 1024));
+    let mut s = Stream::new(StreamKind::File, FlushBehavior::Block(8 * 1024));
     let chunk = vec![b'x'; 8 * 1024 + 64];
 
     let buf1 = push_raw(&mut s, &chunk).unwrap();
@@ -269,7 +269,7 @@ fn stream_reuses_block_buffer_after_overshoot() {
 
 #[test]
 fn stream_drops_oversized_recycled_buffer() {
-    let mut s = Stream::new(FlushBehavior::Line);
+    let mut s = Stream::new(StreamKind::File, FlushBehavior::Line);
     let mut huge = Vec::with_capacity(128 * 1024);
     huge.extend_from_slice(b"huge\n");
     s.recycle(huge);
@@ -1335,7 +1335,7 @@ fn collect_sans_io_records(
                     if let Some(chunk) = chunks.next() {
                         buf.extend_from_slice(chunk);
                     }
-                    assert_eq!(intrp.complete_read(id, Ok(buf)), Some(t));
+                    assert_eq!(intrp.complete_read(id, Ok(buf))[..], [t]);
                 }
                 other => panic!("unexpected poll signal: {other:?}"),
             }
@@ -1393,7 +1393,7 @@ fn read_record_reuses_and_lends_input_buffer() {
         assert_eq!(id, stdin);
         let id1 = (buf.as_ptr(), buf.capacity());
         buf.extend_from_slice(b"only\npart");
-        assert_eq!(intrp.complete_read(id, Ok(buf)), Some(t));
+        assert_eq!(intrp.complete_read(id, Ok(buf))[..], [t]);
 
         assert!(matches!(
             intrp.poll(t, bc).unwrap(),
@@ -1422,7 +1422,7 @@ fn read_record_resets_scan_cursor_when_rs_changes_mid_read() {
         };
         assert_eq!(id, stdin);
         buf.extend_from_slice(b"first:second");
-        assert_eq!(intrp.complete_read(id, Ok(buf)), Some(t));
+        assert_eq!(intrp.complete_read(id, Ok(buf))[..], [t]);
 
         // No `\n` yet, so the scan cursor advances past `first:second`.
         let Signal::Suspend(IoRequest::Read { id, buf: buf2 }) = intrp.poll(t, bc).unwrap() else {
@@ -1432,7 +1432,7 @@ fn read_record_resets_scan_cursor_when_rs_changes_mid_read() {
         // Changing `RS` mid-read must reset the scan cursor and find `:` in the
         // already-buffered chunk.
         intrp.vm.symbols.rs = crate::vm::types::Value::new_str(b":");
-        assert_eq!(intrp.complete_read(id, Ok(buf2)), Some(t));
+        assert_eq!(intrp.complete_read(id, Ok(buf2))[..], [t]);
         assert!(matches!(
             intrp.poll(t, bc).unwrap(),
             Signal::Terminal(CtrlSig::End, None),
@@ -1470,10 +1470,10 @@ fn stale_read_completion_does_not_land_in_reused_stream_slot() {
 
         // Late completion for s1 must be ignored and must not wake t or corrupt s2.
         buf1.extend_from_slice(b"stale\n");
-        assert_eq!(intrp.complete_read(s1, Ok(buf1)), None);
+        assert!(intrp.complete_read(s1, Ok(buf1)).is_empty());
 
         buf2.extend_from_slice(b"fresh\n");
-        assert_eq!(intrp.complete_read(s2, Ok(buf2)), Some(t));
+        assert_eq!(intrp.complete_read(s2, Ok(buf2))[..], [t]);
         assert!(matches!(
             intrp.poll(t, bc).unwrap(),
             Signal::Terminal(CtrlSig::End, None),
@@ -1500,7 +1500,7 @@ fn abort_live_tasks_clears_read_waiter() {
         assert!(matches!(intrp.poll(root, bc).unwrap(), Signal::Wait));
 
         buf.extend_from_slice(b"ok\n");
-        assert_eq!(intrp.complete_read(stdin, Ok(buf)), Some(root));
+        assert_eq!(intrp.complete_read(stdin, Ok(buf))[..], [root]);
         assert!(matches!(
             intrp.poll(root, bc).unwrap(),
             Signal::Terminal(CtrlSig::End, None),
@@ -1527,4 +1527,110 @@ fn finished_task_is_kept_only_if_its_handle_is_used() {
             assert_eq!(intrp.tasks.len(), 1 + kept, "{src}");
         });
     }
+}
+
+fn expect_request(res: crate::vm::Result<Signal>) -> IoRequest {
+    match res {
+        Ok(Signal::Suspend(req)) => req,
+        other => panic!("expected the task to suspend, got {other:?}"),
+    }
+}
+
+fn expect_open(res: crate::vm::Result<Signal>) -> StreamId {
+    match expect_request(res) {
+        IoRequest::Open { id, .. } => id,
+        other => panic!("expected an open, got {other:?}"),
+    }
+}
+
+fn expect_read(res: crate::vm::Result<Signal>) -> (StreamId, Vec<u8>) {
+    match expect_request(res) {
+        IoRequest::Read { id, buf } => (id, buf),
+        other => panic!("expected a read, got {other:?}"),
+    }
+}
+
+#[test]
+fn getline_reads_only_when_no_record_is_buffered() {
+    let source = r#"BEGIN { while ((r = getline l < "f") > 0) print l; print r }"#;
+    with_vm(source, |intrp, bc| {
+        let t = intrp.spawn(bc.begin_code());
+        let print = |intrp: &mut Interpreter, expected: &str| {
+            let (req, text) = expect_write(intrp.poll(t, bc));
+            assert_eq!(text, expected);
+            finish_write(intrp, t, req);
+        };
+        let answer = |intrp: &mut Interpreter, input: &[u8]| {
+            let (id, mut buf) = expect_read(intrp.poll(t, bc));
+            buf.extend_from_slice(input);
+            assert_eq!(intrp.complete_read(id, Ok(buf))[..], [t]);
+        };
+
+        let id = expect_open(intrp.poll(t, bc));
+        assert_eq!(intrp.complete_open(id, Ok(()))[..], [t]);
+        answer(intrp, b"one\ntwo\nthr");
+        print(intrp, "one\n");
+        print(intrp, "two\n");
+        answer(intrp, b"ee");
+        answer(intrp, b"");
+        print(intrp, "three\n");
+        print(intrp, "0\n");
+        expect_terminal(intrp.poll(t, bc));
+    });
+}
+
+#[test]
+fn getline_returns_minus_one_when_its_requests_fail() {
+    let source = r#"BEGIN { l = "old"; print getline l < "f", l; print getline l < "f", l }"#;
+    with_vm(source, |intrp, bc| {
+        let failed = || io::Error::from(io::ErrorKind::PermissionDenied);
+        let t = intrp.spawn(bc.begin_code());
+        let first = expect_open(intrp.poll(t, bc));
+        assert_eq!(intrp.complete_open(first, Err(failed()))[..], [t]);
+        let (req, text) = expect_write(intrp.poll(t, bc));
+        assert_eq!(text, "-1 old\n");
+        finish_write(intrp, t, req);
+
+        let second = expect_open(intrp.poll(t, bc));
+        assert_ne!(first, second);
+        assert_eq!(intrp.complete_open(second, Ok(()))[..], [t]);
+        let (id, _) = expect_read(intrp.poll(t, bc));
+        assert_eq!(intrp.complete_read(id, Err(failed()))[..], [t]);
+        let (req, text) = expect_write(intrp.poll(t, bc));
+        assert_eq!(text, "-1 old\n");
+        finish_write(intrp, t, req);
+        expect_terminal(intrp.poll(t, bc));
+    });
+}
+
+#[test]
+fn tasks_can_wait_for_the_same_stream() {
+    let source = r#"BEGIN { getline x < "f"; print x }"#;
+    with_vm(source, |intrp, bc| {
+        let [a, b] = [(); 2].map(|()| intrp.spawn(bc.begin_code()));
+        let id = expect_open(intrp.poll(a, bc));
+        assert!(matches!(intrp.poll(b, bc), Ok(Signal::Wait)));
+        assert_eq!(intrp.complete_open(id, Ok(()))[..], [a, b]);
+
+        let (id, mut buf) = expect_read(intrp.poll(a, bc));
+        assert!(matches!(intrp.poll(b, bc), Ok(Signal::Wait)));
+        buf.extend_from_slice(b"one\ntwo\n");
+        assert_eq!(intrp.complete_read(id, Ok(buf))[..], [a, b]);
+        assert_eq!(expect_write(intrp.poll(a, bc)).1, "one\n");
+        assert_eq!(expect_write(intrp.poll(b, bc)).1, "two\n");
+    });
+}
+
+#[test]
+fn task_waiting_for_a_failed_open_tries_again() {
+    let source = r#"BEGIN { print getline x < "f" }"#;
+    with_vm(source, |intrp, bc| {
+        let [a, b] = [(); 2].map(|()| intrp.spawn(bc.begin_code()));
+        let id = expect_open(intrp.poll(a, bc));
+        assert!(matches!(intrp.poll(b, bc), Ok(Signal::Wait)));
+        let failed = io::ErrorKind::NotFound.into();
+        assert_eq!(intrp.complete_open(id, Err(failed))[..], [a, b]);
+        assert_eq!(expect_write(intrp.poll(a, bc)).1, "-1\n");
+        assert_ne!(expect_open(intrp.poll(b, bc)), id);
+    });
 }

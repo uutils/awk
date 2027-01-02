@@ -311,6 +311,7 @@ impl<'a> SymbolTable<'a> {
             BuiltInVar::Rstart => &self.rstart,
             BuiltInVar::Rlength => &self.rlength,
             BuiltInVar::Ignorecase => &self.ignorecase,
+            BuiltInVar::Errno => &self.errno,
             _ => todo!(),
         }
     }
@@ -335,6 +336,7 @@ impl<'a> SymbolTable<'a> {
             BuiltInVar::Rstart => &mut self.rstart,
             BuiltInVar::Rlength => &mut self.rlength,
             BuiltInVar::Ignorecase => &mut self.ignorecase,
+            BuiltInVar::Errno => &mut self.errno,
             _ => todo!(),
         }
     }
@@ -700,9 +702,10 @@ impl Record {
         self.fields.clear();
     }
 
-    pub fn write_new(&mut self) -> &mut Vec<u8> {
+    #[inline(always)]
+    pub fn replace(&mut self, data: &[u8]) {
         self.clear();
-        &mut self.raw
+        self.raw.extend_from_slice(data);
     }
 }
 
