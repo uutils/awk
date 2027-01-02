@@ -15,9 +15,10 @@
 
 use std::{mem::take, num::NonZeroUsize};
 
-use minrx::{MatchError, RegexError};
+use minrx::{Match, MatchError, RegexError};
 use parser::{AriadneSpan, BuiltinFunction, PlacingFunction};
 use rc_vec::RcVec as Vec;
+use smallvec::SmallVec;
 
 #[cfg(test)]
 use crate::vm::Interpreter;
@@ -26,7 +27,7 @@ use crate::{
     vm::{
         Record, VmState,
         subst::{self, Escapes, Replacement, Which},
-        types::{Value, VecAdaptor, str_to_num},
+        types::{ArrayMap, Value, VecAdaptor, str_to_num},
     },
 };
 
@@ -43,6 +44,7 @@ pub(crate) enum BuiltinError {
     /// A negative number was passed to a bitwise function.
     NegativeOperand(f64),
     ArrayAsScalar,
+    ScalarAsArray,
     Regex(RegexError),
 }
 
@@ -68,6 +70,7 @@ impl BuiltinError {
                 InterpreterError::NegativeBitwiseOperand(span, n.to_string())
             }
             Self::ArrayAsScalar => InterpreterError::ScalarUseOfArrary(span),
+            Self::ScalarAsArray => InterpreterError::ArrayUseOfScalar(span),
             Self::Regex(err) => InterpreterError::Regex(Some(span), err),
         }
     }
@@ -162,22 +165,57 @@ fn builtin_length<'a>(record: &Record, args: &[Value<'a>]) -> Result<Value<'a>, 
 }
 
 fn builtin_match<'a>(vm: &mut VmState<'a>, args: &[Value<'a>]) -> Result<Value<'a>, BuiltinError> {
-    let [subject, pattern] = require_args(args, 2, 2)? else {
-        unreachable!("`require_args` checked the number of arguments")
+    let max_args = if let ExecMode::Posix = vm.settings.mode {
+        2
+    } else {
+        3
     };
+    let args = require_args(args, 2, max_args)?;
+    let (subject, pattern) = (&args[0], &args[1]);
     if subject.is_array() || pattern.is_array() {
         return Err(BuiltinError::ArrayAsScalar);
     }
 
     let pattern = vm.regexes.resolve(pattern, vm.settings.mode);
     let regex = pattern.automaton(vm.settings)?;
-    let (start, length) = regex.find(subject.to_bytes())?.map_or((0., -1.), |m| {
+    let subject = subject.to_bytes();
+    let found = if let Some(array) = args.get(2) {
+        let mut array = array.array_mut().ok_or(BuiltinError::ScalarAsArray)?;
+        let groups = regex.captures(&subject)?.unwrap_or_default();
+        array.reset(3 * groups.len());
+        store_groups(&mut array, &vm.symbols.subsep, &subject, &groups);
+        groups.first().copied().flatten()
+    } else {
+        regex.find(&subject)?
+    };
+    let (start, length) = found.map_or((0., -1.), |m| {
         ((m.start + 1) as f64, (m.end - m.start) as f64)
     });
 
     vm.symbols.rstart = Value::new_num(start);
     vm.symbols.rlength = Value::new_num(length);
     Ok(Value::new_num(start))
+}
+
+fn store_groups(array: &mut ArrayMap, subsep: &Value, subject: &[u8], groups: &[Option<Match>]) {
+    let mut key = SmallVec::<[u8; 32]>::new();
+    for (i, group) in groups.iter().enumerate() {
+        let Some((start, text)) = group.and_then(|g| Some((g.start, subject.get(g.start..g.end)?)))
+        else {
+            continue;
+        };
+        key.clear();
+        key.extend_from_slice(itoa::Buffer::new().format(i).as_bytes());
+        array.insert(key.to_vec(), Value::new_input_string(text.into()));
+
+        subsep.write_string(&mut key);
+        let prefix = key.len();
+        for (name, n) in [(&b"start"[..], start + 1), (b"length", text.len())] {
+            key.truncate(prefix);
+            key.extend_from_slice(name);
+            array.insert(key.to_vec(), Value::new_num(n as f64));
+        }
+    }
 }
 
 fn builtin_sub<'a>(
