@@ -5,9 +5,10 @@
 
 // TODO: More regex helpers/utilities, otherwise merge into another module.
 
-use std::rc::Rc;
+use std::{borrow::Cow, rc::Rc};
 
 use hashbrown::HashMap;
+use memchr::memchr;
 use minrx::{BuildError, Regex, RegexBuilder};
 
 use crate::{
@@ -48,15 +49,31 @@ pub fn automaton(
     pattern: &[u8],
     VmSettings { mode, icase }: VmSettings,
 ) -> Result<Regex, BuildError> {
+    let builder = RegexBuilder::new()
+        .case_insensitive(icase)
+        .escapes_in_brackets(true);
     match mode {
         // On POSIX mode, gawk does not enable brace compat or other extensions.
         // TODO: C-locale-dependant native encoding? Must test.
-        ExecMode::Posix => RegexBuilder::new().case_insensitive(icase),
-        _ => RegexBuilder::new()
-            .case_insensitive(icase)
+        ExecMode::Posix => builder.build(pattern),
+        _ => builder
             .brace_compat(true)
             .bsd_extensions(true)
-            .gnu_extensions(true),
+            .gnu_extensions(true)
+            .build(translate_word_boundary(pattern)),
     }
-    .build(pattern)
+}
+
+fn translate_word_boundary(pattern: &[u8]) -> Cow<'_, [u8]> {
+    let mut out = Cow::Borrowed(pattern);
+    let mut start = 0;
+    while let Some(i) = memchr(b'\\', &pattern[start..]) {
+        let escaped = start + i + 1;
+        // BUG(gawk): `[\y]` matches a `b`, as this is done in brackets too.
+        if pattern.get(escaped) == Some(&b'y') {
+            out.to_mut()[escaped] = b'b';
+        }
+        start = pattern.len().min(escaped + 1);
+    }
+    out
 }

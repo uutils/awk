@@ -147,6 +147,174 @@ fn regex_literal_escaped_pipe_and_backslash_are_literal() {
 }
 
 #[test]
+fn regex_escapes_in_brackets_are_literal() {
+    for mode in [&[][..], &["--posix"], &["--traditional"]] {
+        for c in "$()*+.?[]^{|}-".chars() {
+            ucmd()
+                .args(mode)
+                .arg(format!(
+                    r#"BEGIN {{ print ("{c}" ~ /[\{c}]/), ("\\" ~ /[\{c}]/), ("{c}" ~ /[^\{c}]/), ("\\" ~ /[^\{c}]/) }}"#
+                ))
+                .succeeds()
+                .stdout_only("1 0 0 1\n");
+        }
+    }
+}
+
+#[test]
+fn regex_operator_letters_in_brackets_are_literal() {
+    ucmd()
+        .arg(r#"BEGIN { print ("s" ~ /[\s]/), (" " ~ /[\s]/), ("\\" ~ /[\s]/), ("B" ~ /[\B]/), ("<" ~ /[\<]/) }"#)
+        .succeeds()
+        .stdout_only("1 0 0 1 1\n");
+}
+
+#[test]
+fn regex_escaped_bracket_and_dash_in_a_list() {
+    ucmd()
+        .arg(r#"BEGIN { print ("]" ~ /^[[:alpha:]\]]$/), ("a" ~ /^[]\]a]$/), ("a]" ~ /^[\[:alpha:]]$/), ("Z" ~ /[A-\]]/) }"#)
+        .succeeds()
+        .stdout_only("1 1 1 1\n");
+    ucmd()
+        .arg(r#"BEGIN { print ("-" ~ /[a\-z]/), ("m" ~ /[a\-z]/), ("," ~ /[+\--]/), ("m" ~ /[a\\-z]/), ("a-b" ~ /a\-b/) }"#)
+        .succeeds()
+        .stdout_only("1 0 0 1 1\n");
+}
+
+#[test]
+fn escapes_in_brackets_of_a_separator_string() {
+    ucmd()
+        .arg(r#"BEGIN { FS = "[\\]\\-]" } { print NF, $2 }"#)
+        .pipe_in("a]b-c\\d\n")
+        .succeeds()
+        .stdout_only("3 b\n");
+    ucmd()
+        .arg(r#"BEGIN { RS = "[\\?x]" } { print NR ":" $0 }"#)
+        .pipe_in("a?b\\cxd")
+        .succeeds()
+        .stdout_only("1:a\n2:b\\c\n3:d\n");
+}
+
+#[test]
+fn regex_word_boundary() {
+    ucmd()
+        .arg(r"{ print ($0 ~ /\yfoo/), ($0 ~ /foo\y/), ($0 ~ /\yfoo\y/), ($0 ~ /o\yo/), ($0 ~ /\\y/) }")
+        .pipe_in("a foo b\nfoobar\nafoo\n\\y\n\n")
+        .succeeds()
+        .stdout_only("1 1 1 0 0\n1 0 0 0 0\n0 1 0 0 0\n0 0 0 0 1\n0 0 0 0 0\n");
+    ucmd()
+        .arg(r#"BEGIN { FPAT = "\\y[a-z]+\\y" } { print NF, $2 }"#)
+        .pipe_in("ab, 1cd ef\n")
+        .succeeds()
+        .stdout_only("2 ef\n");
+    ucmd()
+        .arg(r"BEGIN { x = @/\yfoo/; print x }")
+        .succeeds()
+        .stdout_only("\\yfoo\n");
+    ucmd()
+        .arg(r#"BEGIN { print ("b" ~ /[\y]/), ("y" ~ /[\y]/), ("\\" ~ /[\y]/) }"#)
+        .succeeds()
+        .stdout_only("1 0 0\n");
+    for mode in ["--posix", "--traditional"] {
+        ucmd()
+            .args(&[
+                mode,
+                r#"BEGIN { print ("ay" ~ /a\y/), ("a" ~ /a\y/), ("y" ~ /[\y]/), ("b" ~ /[\y]/) }"#,
+            ])
+            .succeeds()
+            .stdout_only("1 0 1 0\n");
+    }
+}
+
+#[test]
+fn regex_numeric_backslash_before_y_is_not_a_word_boundary() {
+    for escape in [r"\134", r"\x5c", r"\u5c"] {
+        ucmd()
+            .arg(format!(
+                r#"BEGIN {{ print ("ay" ~ /a{escape}y/), ("a" ~ /a{escape}y/), ("y" ~ /[{escape}y]/), ("b" ~ /[{escape}y]/) }}"#
+            ))
+            .succeeds()
+            .stdout_only("1 0 1 0\n");
+        ucmd()
+            .arg(format!(
+                r#"BEGIN {{ FS = "1\{escape}y" }} {{ print NF, $2 }}"#
+            ))
+            .pipe_in("1y2\n")
+            .succeeds()
+            .stdout_only("2 2\n");
+    }
+    ucmd()
+        .arg(r#"BEGIN { print ("a\\y" ~ /a\134\134y/), ("a" ~ /a\134\134y/), ("a\\y" ~ /a\\\134y/), ("a\\y" ~ /a\134\\y/) }"#)
+        .succeeds()
+        .stdout_only("1 0 1 1\n");
+    ucmd()
+        .arg(r#"BEGIN { FS = "1\\134\\\\y" } { print NF, $2 }"#)
+        .pipe_in("1\\y2\n")
+        .succeeds()
+        .stdout_only("2 2\n");
+    ucmd()
+        .args(&[
+            "--posix",
+            r#"BEGIN { print ("ay" ~ /a\134y/), ("a" ~ /a\134y/) }"#,
+        ])
+        .succeeds()
+        .stdout_only("1 0\n");
+}
+
+#[test]
+fn regex_numeric_backslash_in_a_list() {
+    for mode in [&[][..], &["--posix"], &["--traditional"]] {
+        ucmd()
+            .args(mode)
+            .arg(r#"BEGIN { print ("\\" ~ /[\134\/]/), ("/" ~ /[\134\/]/), ("a" ~ /[\134\/]/) }"#)
+            .succeeds()
+            .stdout_only("1 1 0\n");
+        ucmd()
+            .args(mode)
+            .arg(r#"BEGIN { FS = "[\\134\\/]" } { print NF, $2 }"#)
+            .pipe_in("1\\2/3\n")
+            .succeeds()
+            .stdout_only("3 2\n");
+    }
+    ucmd()
+        .arg(r#"BEGIN { print ("\\\\" ~ /[[.a.]\134\/]/), ("\\\\" ~ /[[=a=]\134\/]/), ("\\\\" ~ /[[:alpha:]\134\/]/), ("\\\\" ~ /[[.].]\134\/]/) }"#)
+        .succeeds()
+        .stdout_only("1 1 1 1\n");
+    for escape in [r"\134", r"\x5c"] {
+        ucmd()
+            .args(&["--traditional", &format!(
+                r#"BEGIN {{ print ("\\" ~ /[{escape}]/), ("a" ~ /[{escape}]/), ("\\" ~ /[^{escape}]/), ("y" ~ /[{escape}y]/), ("\\" ~ /[{escape}y]/) }}"#
+            )])
+            .succeeds()
+            .stdout_only("1 0 0 1 1\n");
+    }
+    ucmd()
+        .args(&[
+            "--traditional",
+            r#"BEGIN { FS = "[\\134]" } { print NF, $2 }"#,
+        ])
+        .pipe_in("1\\2\n")
+        .succeeds()
+        .stdout_only("2 2\n");
+    ucmd()
+        .arg(r#"BEGIN { print ("\\]" ~ /^[\134\]]$/), ("a" ~ /^[\134\[:alpha:]]$/), ("]" ~ /^[\134\-a]$/) }"#)
+        .succeeds()
+        .stdout_only("1 1 1\n");
+}
+
+#[test]
+fn regex_with_many_numeric_backslashes_after_an_open_class() {
+    let program = format!(r#"BEGIN {{ FS = "[[:{}" }}"#, r"\\134".repeat(100_000));
+    let ts = uutests::util::TestScenario::new("awk");
+    ts.fixtures.write("prog.awk", &program);
+    ts.cmd(crate::TESTS_BINARY)
+        .args(&["-f", "prog.awk"])
+        .timeout(std::time::Duration::from_secs(5))
+        .succeeds()
+        .no_output();
+}
+
+#[test]
 fn range_pattern_runs_from_start_through_end() {
     // The range covers each record from one matching `start` through the next
     // matching `end`, both included. `end` also ends a range opened on the same

@@ -16,7 +16,7 @@ pub use blob::{BlobId, IdentId, StaticInterner};
 pub use locale_encoding::LocaleEncoding;
 pub use logos::SpannedIter;
 use logos::{Logos, Skip};
-use memchr::{memchr, memchr3};
+use memchr::{memchr, memchr3, memmem};
 use thiserror::Error;
 
 pub type Lexer<'a> = logos::Lexer<'a, Token>;
@@ -488,6 +488,7 @@ fn parse_content<const REGEX: bool, const DELIMITER: char>(lex: &mut Lexer) -> R
     // In a regex, a delimiter inside a bracket expression such as `[/]` is an
     // ordinary character.
     let mut in_bracket = false;
+    let mut lists = ListScanner::default();
     let mut out = Cow::<'_, [u8]>::Borrowed(&[]);
 
     while let Some(rel_i) = if REGEX {
@@ -543,6 +544,7 @@ fn parse_content<const REGEX: bool, const DELIMITER: char>(lex: &mut Lexer) -> R
                     out.to_mut(),
                     lex.extras.posix_strict,
                     lex.extras.encoding,
+                    &mut lists,
                 )?;
                 start = i + consumed;
                 pos = start;
@@ -579,10 +581,11 @@ pub fn unescape_regex(bytes: &[u8], posix_strict: bool) -> Cow<'_, [u8]> {
 fn unescape_with<const REGEX: bool>(bytes: &[u8], posix_strict: bool) -> Vec<u8> {
     let encoding = LocaleEncoding::detect();
     let mut out = Vec::with_capacity(bytes.len());
+    let mut lists = ListScanner::default();
     let mut start = 0;
     // Most values are a single escape such as `\t`.
     if bytes.first() == Some(&b'\\') {
-        match parse_escape::<REGEX>(bytes, &mut out, posix_strict, encoding) {
+        match parse_escape::<REGEX>(bytes, &mut out, posix_strict, encoding, &mut lists) {
             Ok(consumed) if consumed == bytes.len() => return out,
             Ok(consumed) => start = consumed,
             Err(_) => {
@@ -594,11 +597,8 @@ fn unescape_with<const REGEX: bool>(bytes: &[u8], posix_strict: bool) -> Vec<u8>
     while let Some(rel_i) = memchr(b'\\', &bytes[start..]) {
         let i = start + rel_i;
         out.extend_from_slice(&bytes[start..i]);
-        if REGEX && bytes.get(i + 1) == Some(&b'\\') {
-            out.extend_from_slice(b"\\\\");
-            start = i + 2;
-        } else if let Ok(consumed) =
-            parse_escape::<REGEX>(&bytes[i..], &mut out, posix_strict, encoding)
+        if let Ok(consumed) =
+            parse_escape::<REGEX>(&bytes[i..], &mut out, posix_strict, encoding, &mut lists)
         {
             start = i + consumed;
         } else {
@@ -620,6 +620,7 @@ fn parse_escape<const REGEX: bool>(
     out: &mut Vec<u8>,
     posix_strict: bool,
     encoding: LocaleEncoding,
+    lists: &mut ListScanner,
 ) -> Result<usize> {
     let mut count = 2;
     let is_oct = |x: char| ('0'..'8').contains(&x);
@@ -632,7 +633,20 @@ fn parse_escape<const REGEX: bool>(
     let is_regex_operator = |c: char| {
         matches!(
             c,
-            '[' | ']' | '{' | '}' | '(' | ')' | '*' | '+' | '^' | '$' | '.' | '?' | '|' | '\\'
+            '[' | ']'
+                | '{'
+                | '}'
+                | '('
+                | ')'
+                | '*'
+                | '+'
+                | '^'
+                | '$'
+                | '.'
+                | '?'
+                | '|'
+                | '-'
+                | '\\'
         )
     };
     let is_gnu_regex_op = |c: char| {
@@ -690,16 +704,97 @@ fn parse_escape<const REGEX: bool>(
                 count += num_digits;
 
                 let codepoint = parse_hex_digits(&slice[2..2 + num_digits]);
-                encoding.encode_unicode_escape(codepoint, out);
+                if codepoint == u32::from(b'\\') {
+                    '\\'
+                } else {
+                    encoding.encode_unicode_escape(codepoint, out);
 
-                return Ok(count);
+                    return Ok(count);
+                }
             }
         }
         // Unspecified by POSIX; we ditto GNU.
         c => c, // TODO: Output warning
     };
     out.push(escaped as u8);
+    if REGEX && escaped == '\\' {
+        let rest = &slice[count..];
+        // gawk treats the backslash from \134 as escaping the next character; we keep it literal.
+        // Skip \[, \], and \- because their existing behavior already matches gawk.
+        if count > 2
+            && lists.is_in_list(&out[..out.len() - 1])
+            && !matches!(rest, [b'\\', b'[' | b']' | b'-', ..])
+        {
+            out.push(b'\\');
+        }
+        count += drop_backslash_before_y(rest, out);
+    }
     Ok(count)
+}
+
+/// Follows a regex while it is being built.
+#[derive(Default)]
+struct ListScanner {
+    pos: usize,
+    in_list: bool,
+    /// Where the search for the end of an open `[:name:]` goes on, or 0.
+    unclosed: usize,
+}
+
+impl ListScanner {
+    /// Goes on from the previous call, whose regex this one must extend.
+    fn is_in_list(&mut self, regex: &[u8]) -> bool {
+        if self.unclosed > 0 && !regex[self.unclosed..].contains(&b']') {
+            self.unclosed = regex.len();
+            return self.in_list;
+        }
+        self.unclosed = 0;
+        while let [byte, tail @ ..] = &regex[self.pos..] {
+            self.pos += match byte {
+                b'\\' if tail.is_empty() => break,
+                b'\\' => 2,
+                b'[' if self.in_list => match tail {
+                    [kind @ (b':' | b'.' | b'='), name @ ..] => {
+                        match memmem::find(name, &[*kind, b']']) {
+                            Some(end) => end + 4,
+                            None if name.contains(&b']') => 1,
+                            None => {
+                                self.unclosed = regex.len();
+                                break;
+                            }
+                        }
+                    }
+                    _ => 1,
+                },
+                b'[' => {
+                    self.in_list = true;
+                    let list = tail.strip_prefix(b"^").unwrap_or(tail);
+                    let list = list.strip_prefix(b"]").unwrap_or(list);
+                    1 + tail.len() - list.len()
+                }
+                b']' => {
+                    self.in_list = false;
+                    1
+                }
+                _ => 1,
+            };
+        }
+        self.in_list
+    }
+}
+
+/// Keeps the literal backslash in `\134y` from making the operator `\y`.
+fn drop_backslash_before_y(rest: &[u8], out: &mut Vec<u8>) -> usize {
+    if rest.first() != Some(&b'y') {
+        return 0;
+    }
+    let backslashes = out.iter().rev().take_while(|&&b| b == b'\\').count();
+    if backslashes % 2 == 0 {
+        return 0;
+    }
+    out.pop();
+    out.push(b'y');
+    1
 }
 
 fn parse_hex_digits(slice: &[u8]) -> u32 {
