@@ -700,9 +700,10 @@ impl Record {
         self.fields.clear();
     }
 
-    pub fn write_new(&mut self) -> &mut Vec<u8> {
+    #[inline(always)]
+    pub fn replace(&mut self, data: &[u8]) {
         self.clear();
-        &mut self.raw
+        self.raw.extend_from_slice(data);
     }
 }
 
