@@ -38,8 +38,8 @@ pub(super) struct RawSymbolTable<'a, T>(IndexMap<Identifier, T, RandomState, &'a
 pub struct SymbolTable<'a> {
     pub(super) user: RawSymbolTable<'a, Value<'a>>,
     pub(super) functions: RawSymbolTable<'a, Option<Function>>,
-    // Built-in variables as dedicated fields. `ENVIRON`, `PROCINFO`, `SYMTAB`, and
-    // `FUNCTAB` are intentionally omitted — they will be separate instructions.
+    // Built-in variables as dedicated fields. `PROCINFO`, `SYMTAB`, and `FUNCTAB`
+    // are intentionally omitted — they will be separate instructions.
     /// Number of elements in `ARGV`. Set from the CLI at startup; the program may
     /// change it to add/drop input files.
     pub(super) argc: Value<'a>,
@@ -55,6 +55,7 @@ pub struct SymbolTable<'a> {
     /// `sprintf` format for number→string conversion outside `print`. Default
     /// `"%.6g"`. Read on numeric-to-string coercion.
     pub(super) convfmt: Value<'a>,
+    pub(super) environ: Value<'a>,
     /// GNU extension: set to a descriptive string when redirected `getline`, a
     /// read, or `close` fails.
     pub(super) errno: Value<'a>,
@@ -189,6 +190,7 @@ impl<'a> SymbolTable<'a> {
             argv: Value::empty_array(),
             binmode: Value::new_int(0),
             convfmt: Value::new_str(b"%.6g"),
+            environ: Value::empty_array(),
             errno: Value::new_str(b""),
             fieldwidths: Value::new_str(b""),
             filename: Value::new_str(b""),
@@ -311,6 +313,7 @@ impl<'a> SymbolTable<'a> {
             BuiltInVar::Rstart => &self.rstart,
             BuiltInVar::Rlength => &self.rlength,
             BuiltInVar::Ignorecase => &self.ignorecase,
+            BuiltInVar::Environ => &self.environ,
             _ => todo!(),
         }
     }
@@ -335,6 +338,7 @@ impl<'a> SymbolTable<'a> {
             BuiltInVar::Rstart => &mut self.rstart,
             BuiltInVar::Rlength => &mut self.rlength,
             BuiltInVar::Ignorecase => &mut self.ignorecase,
+            BuiltInVar::Environ => &mut self.environ,
             _ => todo!(),
         }
     }

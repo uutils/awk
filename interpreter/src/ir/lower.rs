@@ -46,6 +46,7 @@ pub struct Bytecode<'a> {
     pub(crate) rules_label: Label,
     pub(crate) rules_end_label: Label,
     pub needs_concurrency: bool,
+    pub needs_environ: bool,
 }
 
 pub struct CodeGen<'a> {
@@ -1350,6 +1351,7 @@ impl<'a> Bytecode<'a> {
             rules_end_label: Label(0),
             funs_label: Label(0),
             needs_concurrency: false,
+            needs_environ: false,
         }
     }
 
