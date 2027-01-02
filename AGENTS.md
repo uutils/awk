@@ -103,9 +103,9 @@ gawk bug, add a `// BUG(gawk): ...` comment and flag it on review.
 
 ## A PR needs tests
 
-New behavior or a bug fix comes with a test, in `tests/by-util/test_<util>.rs`
-or as a unit test next to the code. If a GNU test used to fail and now passes,
-add a Rust test so it cannot silently regress.
+New behavior or a bug fix comes with a test, in the matching topic file under
+`tests/by-util/test_<util>/` or as a unit test next to the code. If a GNU test
+used to fail and now passes, add a Rust test so it cannot silently regress.
 
 Before fixing a bug, add or find a failing test. The test's expected case
 must be observed to match gawk. Run it and observe the expected failure before

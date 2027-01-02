@@ -24,5 +24,7 @@ fn ucmd() -> uutests::util::UCommand {
     TestScenario::new("awk").cmd(TESTS_BINARY)
 }
 
-#[path = "by-util/test_awk.rs"]
-mod test_awk;
+#[path = "by-util"]
+mod by_util {
+    mod test_awk;
+}

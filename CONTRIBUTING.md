@@ -26,7 +26,8 @@ Finally, feel free to join our [Discord](https://discord.gg/wQVJbvJ)!
 - `lexer/` and `parser/` contain the parsing code.
 - `interpreter/` implements a sans-io awk virtual machine.
 - `src/` contains the CLI code and VM driver.
-- `tests/` contains the integration tests.
+- `tests/` contains the integration tests, split by topic in
+  `tests/by-util/test_awk/`.
 
 ## Design Goals
 
