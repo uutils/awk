@@ -410,7 +410,7 @@ fn test_parser_nested_arrays() {
 
 #[test]
 fn test_parser_one_dim_in_followers() {
-    for source in [
+    test_parser!(is_err!(
         "{ x = e in place + 1 }",
         "{ x = e in place - 1 }",
         "{ x = e in place * 2 }",
@@ -419,10 +419,8 @@ fn test_parser_one_dim_in_followers() {
         "{ x = e in place $1 }",
         "{ x = e in place (1) }",
         "{ x = e in place | getline }",
-        "{ x = e in place |& getline }",
-    ] {
-        assert!(parse(source, &Bump::new()).is_err(), "{source}");
-    }
+        "{ x = e in place |& getline }"
+    ));
 
     for source in [
         "{ x = e in place == 1 }",
