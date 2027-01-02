@@ -770,32 +770,7 @@ impl<'a> CodeGen<'a> {
                     ExprNode::Yield => {
                         this.emit(Instruction::Yield { dest });
                     }
-                    ExprNode::Getline(Getline::FromInput(place)) => {
-                        this.emit_getline(dest, place.as_ref(), |lhs, tyl| {
-                            Instruction::GetlineInput { dest, lhs, tyl }
-                        });
-                    }
-                    ExprNode::Getline(Getline::FromFile(place, file)) => {
-                        this.lower_expr_into(file, dest);
-                        let (rhs, tyr) = TypedArg::new_reg(dest).into_arg();
-                        let instr =
-                            |lhs, tyl| Instruction::GetlineFile { dest, lhs, rhs, tyl, tyr };
-                        this.emit_getline(dest, place.as_ref(), instr);
-                    }
-                    ExprNode::Getline(Getline::PipeOut(place, pipe)) => {
-                        this.lower_expr_into(pipe, dest);
-                        let (rhs, tyr) = TypedArg::new_reg(dest).into_arg();
-                        let instr =
-                            |lhs, tyl| Instruction::GetlinePipe { dest, lhs, rhs, tyl, tyr };
-                        this.emit_getline(dest, place.as_ref(), instr);
-                    }
-                    ExprNode::Getline(Getline::CoprocessOut(place, coprocess)) => {
-                        this.lower_expr_into(coprocess, dest);
-                        let (rhs, tyr) = TypedArg::new_reg(dest).into_arg();
-                        let instr =
-                            |lhs, tyl| Instruction::GetlineCoproc { dest, lhs, rhs, tyl, tyr };
-                        this.emit_getline(dest, place.as_ref(), instr);
-                    }
+                    ExprNode::Getline(getline) => this.lower_getline(getline, dest),
                 }
             }
         }
@@ -1214,38 +1189,73 @@ impl<'a> CodeGen<'a> {
         self.regs.free_many(range);
     }
 
+    fn lower_getline(&mut self, getline: &Getline, dest: Reg) {
+        let (target, source) = match getline {
+            Getline::FromInput(target) => (target, None),
+            Getline::FromFile(target, source)
+            | Getline::PipeOut(target, source)
+            | Getline::CoprocessOut(target, source) => (target, Some(source)),
+        };
+        // `dest` may be a local that the target uses, so the name can't go there.
+        let (mut this, name) = self.alloc_reg();
+        if let Some(source) = source {
+            this.lower_expr_into(source, name);
+        }
+        let (rhs, tyr) = TypedArg::new_reg(name).into_arg();
+        this.emit_getline(dest, target.as_ref(), |lhs, tyl| match getline {
+            Getline::FromInput(_) => Instruction::GetlineInput { dest, lhs, tyl },
+            Getline::FromFile(..) => Instruction::GetlineFile { dest, lhs, rhs, tyl, tyr },
+            Getline::PipeOut(..) => Instruction::GetlinePipe { dest, lhs, rhs, tyl, tyr },
+            Getline::CoprocessOut(..) => Instruction::GetlineCoproc { dest, lhs, rhs, tyl, tyr },
+        });
+    }
+
     fn emit_getline(
         &mut self,
         dest: Reg,
         target: Option<&GetlineTarget>,
-        f: impl FnOnce(Arg, PlaceTy) -> Instruction,
+        f: impl FnOnce(Arg, Option<PlaceTy>) -> Instruction,
     ) {
         // fast path; the VM never writes on EOF
-        if let Some(GetlineTarget { place: Place::Variable(var), .. }) = target {
-            let (arg, ty) = TypedPlace::new_var(self, var).into_place();
-            self.emit(f(arg, ty));
-            return;
-        }
-
-        let record = Place::Record(Expr::Leaf(
-            Atom::Integer(0),
-            self.current_metadata.unwrap_or_default(),
-        ));
-        let place = target.map_or(&record, |target| &target.place);
+        let target = match target {
+            None => {
+                self.emit(f(Arg { imm: 0 }, None));
+                return;
+            }
+            Some(GetlineTarget { place: Place::Variable(var), .. }) => {
+                let (arg, ty) = TypedPlace::new_var(self, var).into_place();
+                self.emit(f(arg, Some(ty)));
+                return;
+            }
+            Some(target) => target,
+        };
+        let place = &target.place;
 
         // gawk evaluates the place eagerly, so even if getline hits EOF, side
         // effects still trigger. We do this by using `ResolvedPlace` and
         // branching on `dest`.
         self.with_resolved_place(place, |this, resolved| {
             let (mut this, read) = this.alloc_reg();
+            // The register may still hold an array, which can't be assigned to.
+            let (arg, ty) = TypedArg::new_imm(0).into_arg();
+            this.emit(Instruction::CopyP { dest: read, arg, ty });
             let (arg, ty) = TypedPlace::new_reg(read).into_place();
+
+            // The field exists from here on, even if nothing is read into it.
+            if let ResolvedPlace::Record(reg) = resolved
+                && !matches!(place, Place::Record(Expr::Leaf(Atom::Integer(0), _)))
+            {
+                let (mut this, field) = this.alloc_reg();
+                let (arg, ty) = TypedArg::new_reg(reg).into_arg();
+                this.emit(Instruction::TouchF { dest: field, arg, ty });
+            }
 
             // BUG(gawk): `getline $1++` stores the old value plus one instead of
             // the record, and aborts if the old value was a number.
-            if let Some(op) = target.and_then(|target| target.step) {
+            if let Some(op) = target.step {
                 let (mut this, old) = this.alloc_reg();
                 let lhs = this.load_resolved(resolved, place, old).into();
-                this.emit(f(arg, ty));
+                this.emit(f(arg, Some(ty)));
                 let one = TypedArg::new_imm(1);
                 this.emit(Instruction::from_binary(
                     unary_place_to_binop(op),
@@ -1256,16 +1266,21 @@ impl<'a> CodeGen<'a> {
                 this.store_resolved(resolved, place, old, TypedArg::new_reg(old));
                 return;
             }
-            this.emit(f(arg, ty));
+            this.emit(f(arg, Some(ty)));
 
             let (mut this, did_read) = this.alloc_reg();
             let (lhs, tyl) = TypedArg::new_reg(dest).into_arg();
             let (rhs, tyr) = TypedArg::new_imm(0).into_arg();
             this.emit(Instruction::Gt { dest: did_read, lhs, rhs, tyl, tyr });
 
-            this.emit_branch_reg(did_read, |this| {
+            let (if_label, ()) = this.emit_branch_reg(did_read, |this| {
                 this.store_resolved(resolved, place, read, TypedArg::new_reg(read));
             });
+            if let ResolvedPlace::Index { .. } = resolved {
+                // Even without a record, the element now exists.
+                this.bc.nth(if_label).push_end_label();
+                this.emit_jump(|this| this.load_resolved(resolved, place, read));
+            }
         });
     }
 

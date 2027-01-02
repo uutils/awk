@@ -67,6 +67,8 @@ impl IoDispatch for MockDispatch {
 
     fn unregister(&mut self, _id: StreamId) {}
 
+    fn close_inputs(&mut self) {}
+
     fn submit(&mut self, req: IoRequest, task: Option<TaskId>) {
         let mut st = self.0.borrow_mut();
         match req {
