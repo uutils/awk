@@ -184,7 +184,7 @@ def main():
         if name in NOT_RUN:
             return name, "SKIP", [NOT_RUN[name]]
         if ignored.get(name) == set():
-            return name, "SKIP", ["gawk differs from onetrue-awk"]
+            return name, "SKIP", ["mawk differs from onetrue-awk"]
         found = failures(suite, name, awk, reference)
         left = [msg for msg in found if msg not in ignored.get(name, ())]
         return name, "FAIL" if left else "PASS", left
