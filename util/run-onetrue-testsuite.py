@@ -12,6 +12,7 @@ import os
 import re
 import resource
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -36,19 +37,23 @@ FAILURE_RE = re.compile(rb"(?i)\bbad\b|\bfail(s|ed)\b|\bfatal\b|\bpanicked\b|\be
 
 def run(cmd, cwd, env, merge_stderr=False):
     """Return (succeeded, output), or (None, b"") on a timeout."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT if merge_stderr else subprocess.DEVNULL,
+        start_new_session=True,
+    )
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT if merge_stderr else subprocess.DEVNULL,
-            timeout=TIMEOUT,
-        )
+        output, _ = proc.communicate(timeout=TIMEOUT)
     except subprocess.TimeoutExpired:
+        # The awk that a T.* script started holds the pipe open too.
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
         return None, b""
-    return proc.returncode == 0, proc.stdout
+    return proc.returncode == 0, output
 
 
 def run_test(suite, name, awk):
