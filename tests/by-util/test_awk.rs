@@ -1741,6 +1741,214 @@ fn function_parameter_array_assignment_persists() {
 }
 
 #[test]
+fn untyped_argument_used_as_an_array_is_one_in_the_caller() {
+    for (script, expected) in [
+        (
+            r"function f(p) { p[1] = 5 } BEGIN { f(x); print x[1], typeof(x) }",
+            "5 array\n",
+        ),
+        (
+            r#"function f(p) { p["a"]["b"] = 1 } BEGIN { f(x); print x["a"]["b"] }"#,
+            "1\n",
+        ),
+        (
+            r#"function f(p) { p[1] = 7 } BEGIN { g = "f"; @g(x); print x[1] }"#,
+            "7\n",
+        ),
+        (
+            r#"function f(n, p) { if (n) f(n - 1, p); else p["d"] = 9 }
+               BEGIN { f(50, x); print x["d"] }"#,
+            "9\n",
+        ),
+        // A local of the caller, which starts out unset on every call.
+        (
+            r"function f(p,  l) { g(l); l[2]; return length(l) }
+               function g(q) { q[1] }
+               BEGIN { print f(), f() }",
+            "2 2\n",
+        ),
+        (
+            r"function f(p) { p[1] } BEGIN { f(x); print isarray(x), length(x) }",
+            "1 1\n",
+        ),
+        // Uses that make an array without storing an element.
+        (
+            r"function f(p) { delete p } BEGIN { f(x); print typeof(x) }",
+            "array\n",
+        ),
+        (
+            r"function f(p) { return 1 in p } BEGIN { f(x); print typeof(x) }",
+            "array\n",
+        ),
+        (
+            r"function f(p) { for (i in p); } BEGIN { f(x); print typeof(x) }",
+            "array\n",
+        ),
+    ] {
+        ucmd().arg(script).succeeds().stdout_only(expected);
+    }
+}
+
+#[test]
+fn untyped_array_element_argument_used_as_an_array_is_one_in_the_caller() {
+    for (script, expected) in [
+        (
+            r#"function f(p) { p[1] = 5 } BEGIN { f(a["k"]); print a["k"][1], typeof(a["k"]) }"#,
+            "5 array\n",
+        ),
+        (
+            r"function f(p) { p[1] = 5 } BEGIN { f((a[1][2][3])); print a[1][2][3][1] }",
+            "5\n",
+        ),
+        (
+            r#"function f(p) { g(p["s"]); print p["s"][1] }
+               function g(q) { q[1] = 4 }
+               BEGIN { f(x); print x["s"][1] }"#,
+            "4\n4\n",
+        ),
+        (
+            r#"function f(p) { p[1] = 7 } BEGIN { g = "f"; @g(a["k"]); print a["k"][1] }"#,
+            "7\n",
+        ),
+        (
+            r"function f(p) { p[1] = 7 } BEGIN { f(a[1, 2]); print a[1, 2][1] }",
+            "7\n",
+        ),
+        // Calls in the subscripts run before the element is passed.
+        (
+            r"function f(p) { p[1] = 7 }
+              function g(n) { printf n; return n }
+              BEGIN { f(a[g(1)][g(2)]); print a[1][2][1] }",
+            "127\n",
+        ),
+        // The element is gone, but the parameter still works.
+        (
+            r#"function f(p) { delete a["k"]; p[1] = 5; print p[1] }
+               BEGIN { f(a["k"]); print length(a) }"#,
+            "5\n0\n",
+        ),
+        (
+            r#"function f(p) { return 1 }
+               BEGIN { f(a["k"]); print typeof(a["k"]); a["k"] = 4; print a["k"] }"#,
+            "untyped\n4\n",
+        ),
+    ] {
+        ucmd().arg(script).succeeds().stdout_only(expected);
+    }
+}
+
+#[test]
+fn untyped_variable_passed_twice_is_one_array() {
+    for (script, expected) in [
+        (
+            r"function f(p, q) { p[1] = 5; print q[1]; q[2]; print length(p) }
+               BEGIN { f(x, x); print length(x) }",
+            "5\n2\n2\n",
+        ),
+        (
+            r"function f(p) { x[1] = 3; print typeof(p), p[1] } BEGIN { f(x) }",
+            "array 3\n",
+        ),
+        (
+            r#"function f(p) { a["k"][1] = 3; print typeof(p), p[1] } BEGIN { f(a["k"]) }"#,
+            "array 3\n",
+        ),
+        // A later argument turns an earlier one into an array.
+        (
+            r"function f(p, q) { print typeof(p), p[1], q } BEGIN { f(x, x[1] = 2) }",
+            "array 2 2\n",
+        ),
+    ] {
+        ucmd().arg(script).succeeds().stdout_only(expected);
+    }
+}
+
+#[test]
+fn untyped_argument_of_a_spawned_task_used_as_an_array_is_one_in_the_caller() {
+    for (script, expected) in [
+        (
+            "function f(p) { p[1] = 5 } BEGIN { t = @concurrent f(x); join(t); print x[1] }",
+            "5\n",
+        ),
+        (
+            "function f(p) { p[1] = 5 } BEGIN { t = @concurrent f(a[1]); join(t); print a[1][1] }",
+            "5\n",
+        ),
+        (
+            "function f(p) { p[1] = 5 } BEGIN { @concurrent f(x); yield(); print x[1] }",
+            "5\n",
+        ),
+    ] {
+        ucmd().arg(script).succeeds().stdout_only(expected);
+    }
+}
+
+#[test]
+fn untyped_argument_used_as_a_scalar_is_one_in_the_caller() {
+    for (script, expected) in [
+        (
+            r"function f(p) { return p + 0 } BEGIN { f(x); print typeof(x) }",
+            "unassigned\n",
+        ),
+        (
+            r"function f(p) { return p } BEGIN { y = f(x); y = 2; print y, typeof(x) }",
+            "2 unassigned\n",
+        ),
+        (
+            r"function f(p) { return typeof(p) } BEGIN { print f(x), typeof(x); x = 1; print x }",
+            "untyped untyped\n1\n",
+        ),
+        (
+            r"function f(p) { return p++ } BEGIN { f(x); print typeof(x) }",
+            "unassigned\n",
+        ),
+        (
+            r"function f(p, l) { l = p; print typeof(l), typeof(p) } BEGIN { f(x); print typeof(x) }",
+            "unassigned unassigned\nunassigned\n",
+        ),
+    ] {
+        ucmd().arg(script).succeeds().stdout_only(expected);
+    }
+    for script in [
+        r"function f(p) { return p + 0 } BEGIN { f(x); x[1] = 1 }",
+        r"function f(p) { p[1] = 5 } BEGIN { f(x); x = 1 }",
+        r"function f(p) { p[1] = 5 } BEGIN { f((x)) }",
+        r"function f(p, l) { l = p; l[1] = 5 } BEGIN { f(x) }",
+        r"function f(p, l) { l = p; p[1] = 5 } BEGIN { f(x) }",
+    ] {
+        ucmd()
+            .arg(script)
+            .fails_with_code(2)
+            .no_stdout()
+            .stderr_contains("array")
+            .stderr_does_not_contain("panicked");
+    }
+}
+
+#[test]
+fn array_element_filled_by_a_function_is_not_a_scalar() {
+    for script in [
+        r#"function f(p) { p[1] = 5 } BEGIN { f(a["k"]); print a["k"] + 0 }"#,
+        r#"function f(p) { p[1] = 5 } BEGIN { f(a["k"]); x = a["k"] }"#,
+    ] {
+        ucmd()
+            .arg(script)
+            .fails_with_code(2)
+            .no_stdout()
+            .stderr_contains("array")
+            .stderr_does_not_contain("panicked");
+    }
+}
+
+#[test]
+fn assigning_to_an_untyped_parameter_leaves_the_caller_unset() {
+    ucmd()
+        .arg("function f(p) { p = 3 } BEGIN { f(x); print x + 0 }")
+        .succeeds()
+        .stdout_only("0\n");
+}
+
+#[test]
 fn function_parameter_compound_array_assignment_persists() {
     ucmd()
         .arg("function f(a) { a[1][2] += 5; return a[1][2] } BEGIN { print f(x) }")
