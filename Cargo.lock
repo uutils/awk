@@ -1074,18 +1074,18 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "minrx"
-version = "0.3.3"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00c60e53886a5f854a4a116ec29e2d7c970873ca8c5be5263409315541df5a4f"
+checksum = "161cd1a40d6923a0698cc3c7814ab907b87f2054537895e1457ca8c39499bd0a"
 dependencies = [
  "minrx-sys",
 ]
 
 [[package]]
 name = "minrx-sys"
-version = "0.2.1"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dcdfcbcecd1adbd97aabbeac2541bea0dbb25add34f7530dcded45a4f9bfb669"
+checksum = "9bb0e954df8c50bb21d93de3d6f0cd63de516aece96f966d6a84938ae50bf0dc"
 dependencies = [
  "cc",
 ]
