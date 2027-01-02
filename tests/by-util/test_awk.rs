@@ -1670,6 +1670,34 @@ fn inc_dec_slow_path() {
 }
 
 #[test]
+fn inc_dec_binds_to_innermost_field() {
+    for (program, output) in [
+        (
+            r#"BEGIN { $0 = "2 5 b"; r = $$1++; print r; print }"#,
+            "5\n3 5 b\n",
+        ),
+        (
+            r#"BEGIN { $0 = "2 5 b"; r = $$1--; print r; print }"#,
+            "5\n1 5 b\n",
+        ),
+        (
+            r#"BEGIN { $0 = "2 3 4 b"; r = $$$1++; print r; print }"#,
+            "4\n3 3 4 b\n",
+        ),
+        (
+            r#"BEGIN { $0 = "2 5 b"; r = $$0++--; print r; print }"#,
+            "0\n3 -1\n",
+        ),
+        (
+            r#"BEGIN { $0 = "2 5 b"; F = 1; r = $F++; print r, F; print }"#,
+            "2 1\n3 5 b\n",
+        ),
+    ] {
+        ucmd().arg(program).succeeds().stdout_only(output);
+    }
+}
+
+#[test]
 fn place_opts_side_effects() {
     ucmd()
         .arg(
@@ -4446,5 +4474,27 @@ fn invalid_sub_calls_fail() {
             .fails_with_code(2)
             .no_stdout()
             .stderr_contains(stderr);
+    }
+}
+
+#[test]
+fn whole_numbers_keep_every_digit_as_strings() {
+    for (number, expected) in [
+        ("-0", "0"),
+        ("-7", "-7"),
+        ("2^53 + 2", "9007199254740994"),
+        ("2^63 - 1024", "9223372036854774784"),
+        ("2^63", "9223372036854775808"),
+        ("-2^63", "-9223372036854775808"),
+        ("-2^63 - 2048", "-9223372036854777856"),
+        ("2^64", "18446744073709551616"),
+        ("1e30", "1000000000000000019884624838656"),
+    ] {
+        ucmd()
+            .arg(format!(
+                r#"BEGIN {{ n = {number}; print n; print n ""; a[n]; for (k in a) print k }}"#
+            ))
+            .succeeds()
+            .stdout_only(format!("{expected}\n{expected}\n{expected}\n"));
     }
 }
