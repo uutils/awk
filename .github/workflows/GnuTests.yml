@@ -20,6 +20,8 @@ concurrency:
 env:
   DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
   TEST_FULL_SUMMARY_FILE: 'awk-gnu-full-result.json'
+  ONETRUE_FULL_SUMMARY_FILE: 'awk-onetrue-full-result.json'
+  ONETRUE_SUMMARY_FILE: 'awk-onetrue-result.json'
 
 jobs:
   native:
@@ -227,3 +229,90 @@ jobs:
         echo "::notice ::GNU awk testsuite: TOTAL ${{ steps.summary.outputs.TOTAL }} / PASS ${{ steps.summary.outputs.PASS }} / FAIL ${{ steps.summary.outputs.FAIL }} / SKIP ${{ steps.summary.outputs.SKIP }}"
         # Fail the job if the comparison found new non-intermittent regressions.
         exit "${UPLOAD_EXIT:-0}"
+
+  onetrue:
+    name: Run onetrue-awk testsuite
+    permissions:
+      actions: read
+      contents: read
+    runs-on: ubuntu-26.04
+    steps:
+    - name: Checkout code (awk)
+      uses: actions/checkout@v7
+      with:
+        path: 'awk'
+        persist-credentials: false
+    - name: Checkout onetrue-awk
+      uses: actions/checkout@v7
+      with:
+        repository: onetrueawk/awk
+        ref: '20261106'
+        path: 'onetrue-awk'
+        persist-credentials: false
+    - uses: dtolnay/rust-toolchain@master
+      with:
+        toolchain: stable
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: "./awk -> target"
+
+    - name: Install onetrue-awk build dependencies
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y build-essential bison
+
+    - name: Run onetrue-awk testsuite
+      shell: bash
+      run: |
+        ./awk/util/run-onetrue-testsuite.py --json-output "${ONETRUE_FULL_SUMMARY_FILE}" || true
+        ## Date-keyed summary consumed by the awk-tracking repo.
+        jq --arg date "$(date --rfc-email)" --arg sha "$GITHUB_SHA" \
+          '.summary | {($date): {sha: $sha, total: "\(.total)", pass: "\(.passed)", skip: "\(.skipped)", fail: "\(.failed)", error: "0"}}' \
+          "${ONETRUE_FULL_SUMMARY_FILE}" > "${ONETRUE_SUMMARY_FILE}"
+
+    - name: Upload full json results
+      uses: actions/upload-artifact@v7
+      with:
+        name: awk-onetrue-full-result
+        path: ${{ env.ONETRUE_FULL_SUMMARY_FILE }}
+
+    - name: Upload test results summary
+      uses: actions/upload-artifact@v7
+      with:
+        name: onetrue-test-summary
+        path: ${{ env.ONETRUE_SUMMARY_FILE }}
+
+    - name: Retrieve reference results
+      uses: dawidd6/action-download-artifact@v28
+      continue-on-error: true
+      with:
+        workflow: GnuTests.yml
+        branch: "${{ env.DEFAULT_BRANCH }}"
+        workflow_conclusion: completed
+        name: awk-onetrue-full-result
+        path: reference
+        if_no_artifact_found: warn
+
+    - name: Compare test failures VS reference
+      shell: bash
+      run: |
+        mkdir -p comment
+        echo "${{ github.event.number }}" > comment/NR
+        : > comment/result.txt
+        REF="reference/${ONETRUE_FULL_SUMMARY_FILE}"
+        if test -f "${REF}"; then
+          python3 awk/util/compare_test_results.py \
+            --ignore-file awk/.github/workflows/ignore-intermittent.txt \
+            --output comment/result.txt \
+            "${ONETRUE_FULL_SUMMARY_FILE}" "${REF}"
+        else
+          echo "::warning ::Skipping test comparison; no prior reference at '${REF}'."
+        fi
+
+    - name: Upload comparison log (for GnuComment workflow)
+      if: success() || failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: comment-onetrue
+        path: comment/

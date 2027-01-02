@@ -1,7 +1,7 @@
 name: GnuComment
 
-# Post the GNU awk testsuite comparison (produced by the GnuTests workflow)
-# as a comment on the pull request.
+# Post the GNU awk and onetrue-awk testsuite comparisons (produced by the
+# GnuTests workflow) as comments on the pull request.
 
 on:
   workflow_run:
@@ -19,6 +19,12 @@ jobs:
     runs-on: ubuntu-latest
     if: >
       github.event.workflow_run.event == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { artifact: comment, suite: GNU awk }
+          - { artifact: comment-onetrue, suite: onetrue-awk }
     steps:
       - name: 'Download artifact'
         uses: actions/github-script@v9
@@ -33,7 +39,7 @@ jobs:
 
             // Download the "comment" artifact, which contains a PR number (NR) and result.txt
             var matchArtifact = artifacts.data.artifacts.filter((artifact) => {
-              return artifact.name == "comment"
+              return artifact.name == "${{ matrix.artifact }}"
             })[0];
 
             if (!matchArtifact) {
@@ -76,7 +82,7 @@ jobs:
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 issue_number: issue_number,
-                body: 'GNU awk testsuite comparison:\n```\n' + content + '```'
+                body: '${{ matrix.suite }} testsuite comparison:\n```\n' + content + '```'
               });
             } else {
               console.log('Comment content too short, skipping');
