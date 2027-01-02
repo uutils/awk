@@ -715,7 +715,6 @@ impl<'a> Interpreter<'a> {
                     ctx.write_reg(dest, val);
                 }
                 Instruction::StoreS { dest, ty_place, var, arg, ty } => {
-                    debug_assert!(matches!(ty_place, PlaceTy::UserVal | PlaceTy::BtInVal));
                     let val = ctx.get_val(arg, ty, metadata, Value::clone)?;
 
                     Place::new(var, ty_place).write(&mut ctx, val.clone(), metadata)?;
@@ -740,7 +739,9 @@ impl<'a> Interpreter<'a> {
                     let val = ctx.get_val(rhs, tyr, metadata, Value::clone)?;
                     let place = Place::new(lhs, tyl);
 
-                    ctx.get_array(place, metadata, |arr| arr.array_insert(key, val.clone()))?;
+                    if ctx.get_array(place, metadata, |arr| arr.array_insert(key, val.clone()))? {
+                        return Err(ctx.scalar_use_error(metadata));
+                    }
                     ctx.write_reg(dest, val);
                 }
                 Instruction::DeleteA { arg, ty } => {
@@ -928,8 +929,11 @@ impl<'a> Interpreter<'a> {
                     continue;
                 }
                 Instruction::Branch { then_label, else_label, condition } => {
-                    if ctx.read_reg(condition).to_bool() {
+                    let condition = ctx.read_reg(condition);
+                    if condition.to_bool() {
                         ctx.ctx.program_counter = then_label.0;
+                    } else if condition.is_array() {
+                        return Err(ctx.scalar_use_error(metadata));
                     } else {
                         ctx.ctx.program_counter = else_label.0;
                     }
@@ -1095,6 +1099,12 @@ impl<'a> Ctx<'_, 'a> {
     #[inline(always)]
     fn read_reg_range(&self, src: Range<Reg>) -> &[Value<'a>] {
         self.ctx.registers.get_range(src, self.ctx.reg_offset)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scalar_use_error(&self, metadata: &[Option<MetaId>]) -> InterpreterError {
+        InterpreterError::ScalarUseOfArrary(self.get_span(metadata))
     }
 
     fn ret(&mut self, val: Value<'a>) -> Option<Value<'a>> {
@@ -1535,7 +1545,11 @@ impl Place {
         match self.ty {
             PlaceTy::Reg => {
                 // SAFETY: tag is `Reg`, so `arg.reg` is the initialized field.
-                intrp.read_reg_mut(unsafe { self.arg.reg }).set(val);
+                let var = intrp.read_reg_mut(unsafe { self.arg.reg });
+                if var.is_array() {
+                    return Err(intrp.scalar_use_error(metadata));
+                }
+                var.set(val);
                 Ok(())
             }
             PlaceTy::UserVal => {
@@ -1552,7 +1566,11 @@ impl Place {
             PlaceTy::BtInVal => {
                 let span = intrp.get_span(metadata);
                 // SAFETY: tag is `BtInVal`, so `arg.sys` holds a valid `BuiltInVar`.
-                intrp.vm.sync_btin_write(unsafe { self.arg.sys }, val, span)
+                let sys = unsafe { self.arg.sys };
+                if !sys.is_always_scalar() && intrp.vm.symbols.get_btin(sys).is_array() {
+                    return Err(InterpreterError::ScalarUseOfArrary(span));
+                }
+                intrp.vm.sync_btin_write(sys, val, span)
             }
         }
     }
