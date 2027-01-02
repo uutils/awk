@@ -359,6 +359,15 @@ impl<'a> Value<'a> {
         self.0.matches_regex(pattern, settings)
     }
 
+    pub fn into_text(self) -> Self {
+        match self.0 {
+            AwkValue::Float(_) | AwkValue::Int(_) | AwkValue::Bool(_) | AwkValue::Regex(_) => {
+                Self::new_string(self.to_bytes().as_ref().into())
+            }
+            _ => self,
+        }
+    }
+
     pub fn array_len(&self) -> Option<usize> {
         self.0.array_len()
     }
@@ -902,6 +911,11 @@ impl AwkRegex {
         Ok(slot.get_or_init(|| regex))
     }
 
+    pub fn literal(&self, icase: bool) -> Option<&[u8]> {
+        let is_literal = |b: &u8| b.is_ascii() && !br"\^$.[]|()*+?{}".contains(b);
+        (!icase && !self.is_empty() && self.iter().all(is_literal)).then_some(self)
+    }
+
     /// Finds the first non-empty match in `haystack`.
     pub fn find_nonempty_match(
         &self,
@@ -1014,5 +1028,35 @@ mod tests {
     #[test]
     fn str_value_reads_the_leading_number() {
         assert_eq!(Value::new_str(b" 3x").to_num(), 3.);
+    }
+
+    #[test]
+    fn literal_regexes_match_only_their_text() {
+        let every_byte: Vec<u8> = (0..=u8::MAX).collect();
+        let mut literals = 0;
+        for byte in 0..=u8::MAX {
+            for pattern in [vec![byte], vec![b'x', byte, b'1']] {
+                let haystack = [&every_byte[..], &pattern[..]].concat();
+                let regex = AwkRegex::new(pattern.as_slice().into());
+                let Some(text) = regex.literal(false) else {
+                    continue;
+                };
+                literals += 1;
+                assert_eq!(text, pattern);
+                for mode in [ExecMode::Gnu, ExecMode::Posix] {
+                    let found: Vec<_> = regex
+                        .automaton(VmSettings { mode, icase: false })
+                        .unwrap()
+                        .find_iter(&haystack)
+                        .map(|m| m.unwrap().start)
+                        .collect();
+                    let expected: Vec<_> = memchr::memmem::find_iter(&haystack, text).collect();
+                    assert_eq!(found, expected, "{pattern:?}");
+                }
+            }
+        }
+        assert_eq!(literals, 2 * (128 - r"\^$.[]|()*+?{}".len()));
+        assert_eq!(AwkRegex::new(b"a".as_slice().into()).literal(true), None);
+        assert_eq!(AwkRegex::new(b"".as_slice().into()).literal(false), None);
     }
 }
