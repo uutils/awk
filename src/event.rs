@@ -20,7 +20,7 @@ use std::{
 
 use interpreter::{
     Bytecode, CodeRange, CtrlSig, Interpreter, InterpreterError, Signal, TaskId,
-    io::{DEFAULT_BLOCK_SIZE, IoRequest, LARGE_BLOCK_SIZE, StreamId},
+    io::{DEFAULT_BLOCK_SIZE, FilePath, IoRequest, LARGE_BLOCK_SIZE, StreamId, Waiters},
 };
 use parser::DiagnosticStore;
 #[cfg(not(target_arch = "wasm32"))]
@@ -59,9 +59,10 @@ pub struct AwkRt<'a, 'b, D> {
     diagnostics: DiagnosticStore,
 }
 
-/// An I/O completion event. Reads are stream-scoped, while writes are scoped
-/// to the `task` that requested them or the driver.
+/// An I/O completion event. Opens and reads are stream-scoped, while writes are
+/// scoped to the `task` that requested them or the driver.
 pub(super) enum Completion {
+    Open { stream: StreamId, res: io::Result<()> },
     Read { stream: StreamId, res: io::Result<Vec<u8>> },
     Write { stream: StreamId, task: Option<TaskId>, res: io::Result<Vec<u8>> },
 }
@@ -119,7 +120,7 @@ pub trait TaskDriver {
 /// awk code with direct blocking I/O.
 #[derive(Default)]
 pub struct SyncDriver {
-    input_file: Option<(StreamId, File)>,
+    inputs: StreamMap<InputSource>,
 }
 
 /// A VM driver that supports scheduling concurrent tasks. The I/O interface is
@@ -171,8 +172,18 @@ where
 
     fn close_stdin(&mut self) {
         if let Some(id) = self.intrp.stdin_stream() {
+            self.unregister(id);
             self.intrp.close_input_stream(id);
         }
+    }
+
+    fn complete_read(&mut self, id: StreamId, res: io::Result<Vec<u8>>) -> Waiters {
+        let woken = self.intrp.complete_read(id, res);
+        if self.intrp.has_reached_eof(id) {
+            // Don't run out of file descriptors in a program that reads many files.
+            self.unregister(id);
+        }
+        woken
     }
 
     pub fn main_event_loop(&mut self) -> UResult<()> {
@@ -397,11 +408,10 @@ impl AwkRt<'_, '_, SyncDriver> {
         if Some(id) == self.intrp.stdin_stream() {
             return read_chunk(&mut stdin(), buf, Self::READ_SIZE);
         }
-        let Some((active_id, ref mut file)) = self.driver.input_file else {
+        let Some(source) = self.driver.inputs.get(id) else {
             unreachable!("read on unregistered input stream {id:?}");
         };
-        debug_assert_eq!(id, active_id);
-        read_chunk(file, buf, Self::READ_SIZE)
+        source.read(buf, Self::READ_SIZE)
     }
 
     fn perform_blocking_write(&mut self, id: StreamId, buf: Vec<u8>) -> io::Result<Vec<u8>> {
@@ -424,10 +434,16 @@ impl TaskDriver for AwkRt<'_, '_, SyncDriver> {
         loop {
             match self.intrp.poll(self.main_task, &self.bc) {
                 Ok(Signal::Suspend(req)) => match req {
+                    IoRequest::Open { id, source } => {
+                        let res = InputSource::open(source)
+                            .map(|source| self.driver.inputs.insert(id, source));
+                        let woken = self.intrp.complete_open(id, res);
+                        debug_assert_eq!(woken[..], [self.main_task]);
+                    }
                     IoRequest::Read { id, buf } => {
                         let res = self.perform_blocking_read(id, buf);
-                        let woken = self.intrp.complete_read(id, res);
-                        debug_assert_eq!(woken, Some(self.main_task));
+                        let woken = self.complete_read(id, res);
+                        debug_assert_eq!(woken[..], [self.main_task]);
                     }
                     IoRequest::Write { id, buf } => {
                         let res = self.perform_blocking_write(id, buf);
@@ -447,11 +463,11 @@ impl TaskDriver for AwkRt<'_, '_, SyncDriver> {
     }
 
     fn register_file(&mut self, id: StreamId, file: File) {
-        self.driver.input_file = Some((id, file));
+        self.driver.inputs.insert(id, InputSource::File(file));
     }
 
     fn unregister(&mut self, id: StreamId) {
-        self.driver.input_file.take_if(|&mut (open, _)| open == id);
+        self.driver.inputs.remove(id);
     }
 
     #[inline]
@@ -627,10 +643,13 @@ impl<E: IoDispatch> AwkRt<'_, '_, AsyncDriver<E>> {
                     self.driver.ready.push_back(woken);
                 }
             }
+            Completion::Open { stream, res } => {
+                let woken = self.intrp.complete_open(stream, res);
+                self.driver.ready.extend(woken);
+            }
             Completion::Read { stream, res } => {
-                if let Some(waiter) = self.intrp.complete_read(stream, res) {
-                    self.driver.ready.push_back(waiter);
-                }
+                let woken = self.complete_read(stream, res);
+                self.driver.ready.extend(woken);
             }
         }
         Ok(())
@@ -712,6 +731,75 @@ impl<E: IoDispatch> AsyncDriver<E> {
         self.dispatch.submit(req, None);
         self.inflight_writes += 1;
     }
+}
+
+struct StreamMap<T>(Vec<Option<(StreamId, T)>>);
+
+impl<T> Default for StreamMap<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T> StreamMap<T> {
+    fn insert(&mut self, id: StreamId, value: T) {
+        let slot = id.slot();
+        if self.0.len() <= slot {
+            self.0.resize_with(slot + 1, || None);
+        }
+        debug_assert!(self.0[slot].is_none());
+        self.0[slot] = Some((id, value));
+    }
+
+    fn get(&self, id: StreamId) -> Option<&T> {
+        let (open, value) = self.0.get(id.slot())?.as_ref()?;
+        (*open == id).then_some(value)
+    }
+
+    fn remove(&mut self, id: StreamId) {
+        if let Some(slot) = self.0.get_mut(id.slot()) {
+            slot.take_if(|(open, _)| *open == id);
+        }
+    }
+}
+
+enum InputSource {
+    Stdin,
+    File(File),
+}
+
+impl InputSource {
+    fn open(path: FilePath) -> io::Result<Self> {
+        let file = match path {
+            FilePath::Stdin => return Ok(Self::Stdin),
+            FilePath::Stdout => duplicate_fd(1),
+            FilePath::Stderr => duplicate_fd(2),
+            FilePath::Fd(fd) => duplicate_fd(fd.get()),
+            FilePath::Path(path) => File::open(path),
+        };
+        file.map(Self::File)
+    }
+
+    fn read(&self, buf: Vec<u8>, limit: usize) -> io::Result<Vec<u8>> {
+        match self {
+            Self::Stdin => read_chunk(&mut stdin(), buf, limit),
+            Self::File(file) => read_chunk(&mut &*file, buf, limit),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn duplicate_fd(fd: i32) -> io::Result<File> {
+    use std::os::fd::BorrowedFd;
+
+    // SAFETY: `fd` is positive, and duplicating it reports an error if it is not open.
+    let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+    fd.try_clone_to_owned().map(File::from)
+}
+
+#[cfg(not(unix))]
+fn duplicate_fd(_: i32) -> io::Result<File> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Performs a blocking read of at most `limit` bytes into `buf`

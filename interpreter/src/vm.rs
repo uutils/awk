@@ -44,7 +44,7 @@ use crate::{
         lower::{Bytecode, CodeGen},
     },
     vm::{
-        io::{IoRequest, StreamId},
+        io::{IoRequest, StreamId, StreamKind},
         regex::RegexCache,
         types::{AwkRegex, Value},
     },
@@ -116,6 +116,7 @@ pub(crate) struct VmState<'a> {
     consts: Consts<'a>,
     pub(crate) io: IoTable,
     pub(crate) settings: VmSettings,
+    sandbox: bool,
     metadata: MetadataStore<AriadneSpan>,
 }
 
@@ -313,10 +314,15 @@ impl<'a> Interpreter<'a> {
                 consts: code.consts,
                 io: IoTable::new(),
                 settings: VmSettings { mode, icase: false },
+                sandbox: false,
                 metadata,
             },
             tasks: Thunderdome::new(),
         }
+    }
+
+    pub const fn set_sandbox(&mut self, sandbox: bool) {
+        self.vm.sandbox = sandbox;
     }
 
     /// Sets `ARGC` and `ARGV` before the program runs. `ARGV[0]` is the program name.
@@ -472,6 +478,11 @@ impl<'a> Interpreter<'a> {
         res
     }
 
+    #[inline(always)]
+    fn ctx(&mut self, task: TaskId) -> Ctx<'_, 'a> {
+        Ctx { ctx: &mut self.tasks[task.0], vm: &mut self.vm }
+    }
+
     #[inline]
     fn finish(&mut self, task: TaskId, ctrl: CtrlSig, val: Value<'a>) -> Signal {
         Signal::Terminal(ctrl, self.finish_task(task, val))
@@ -557,7 +568,7 @@ impl<'a> Interpreter<'a> {
         bytecode: &[Instruction],
         metadata: &[Option<MetaId>],
     ) -> Result<Signal> {
-        let mut ctx = Ctx { ctx: &mut self.tasks[current.0], vm: &mut self.vm };
+        let mut ctx = self.ctx(current);
         while let Some(&instr) = bytecode.get(ctx.ctx.program_counter as usize)
             && ctx.ctx.program_counter < ctx.ctx.code_end
         {
@@ -913,7 +924,7 @@ impl<'a> Interpreter<'a> {
                             let TaskState::Done(val) = self.tasks.remove(id).unwrap().state else {
                                 unreachable!()
                             };
-                            ctx = Ctx { ctx: &mut self.tasks[current.0], vm: &mut self.vm };
+                            ctx = self.ctx(current);
                             ctx.write_reg(dest, val);
                         }
                     }
@@ -969,10 +980,19 @@ impl<'a> Interpreter<'a> {
                     if let Some(sig) = self.step_read_record(current, metadata)? {
                         return Ok(sig);
                     }
-                    ctx = Ctx { ctx: &mut self.tasks[current.0], vm: &mut self.vm };
+                    ctx = self.ctx(current);
                 }
                 Instruction::GetlineInput { .. } => todo!(),
-                Instruction::GetlineFile { .. } => todo!(),
+                Instruction::GetlineFile { dest, lhs, rhs, tyl, tyr } => {
+                    let place = tyl.map(|ty| Place::new(lhs, ty));
+                    let file = (rhs, tyr);
+                    if let Some(sig) =
+                        self.step_getline(current, dest, place, file, StreamKind::File, metadata)?
+                    {
+                        return Ok(sig);
+                    }
+                    ctx = self.ctx(current);
+                }
                 Instruction::GetlinePipe { .. } => todo!(),
                 Instruction::GetlineCoproc { .. } => todo!(),
             }
