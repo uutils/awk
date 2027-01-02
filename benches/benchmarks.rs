@@ -206,6 +206,15 @@ mod benches {
         );
     }
 
+    #[divan::bench(args = [100_000])]
+    fn split_on_a_literal_regex(bencher: Bencher, num_lines: usize) {
+        let file = records(num_lines, ',');
+        bench_awk(
+            bencher,
+            get_bench_args(&[&"{ n += split($0, f, /,/) } END { print n }", &file]),
+        );
+    }
+
     #[divan::bench(args = [10_000])]
     fn regex_fs(bencher: Bencher, num_lines: usize) {
         let file = records(num_lines, ' ');

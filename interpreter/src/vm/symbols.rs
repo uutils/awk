@@ -71,7 +71,7 @@ pub struct SymbolTable<'a> {
     /// `FS` for input field splitting.
     pub(super) fpat: Value<'a>,
     /// Input field separator. Default `" "`. Examined when splitting `$0`.
-    pub(super) fs: Value<'a>,
+    pub(crate) fs: Value<'a>,
     /// GNU extension: non-zero enables case-insensitive string/regexp ops.
     pub(super) ignorecase: Value<'a>,
     /// GNU extension: dynamic control of `--lint` from AWK code.
@@ -102,7 +102,7 @@ pub struct SymbolTable<'a> {
     pub(crate) rlength: Value<'a>,
     /// Subscript separator for multi-dimensional array keys. Default `"\034"`.
     /// Read when building compound array indices.
-    pub(super) subsep: Value<'a>,
+    pub(crate) subsep: Value<'a>,
     /// GNU extension: gettext text domain for localized strings. Default
     /// `"messages"`.
     pub(super) textdomain: Value<'a>,
@@ -121,7 +121,7 @@ pub struct Record {
 
 // TODO: add variants for overridden modes (GNU CSV ext) and/or to `ExecMode`.
 #[derive(Debug, Default)]
-enum SplitMode {
+pub(crate) enum SplitMode {
     #[default]
     FsWhitespace,
     FsRegex(Rc<AwkRegex>),
@@ -357,13 +357,16 @@ impl Record {
         regexes: &mut RegexCache,
         mode: ExecMode,
     ) {
-        self.split_mode = SplitMode::from_fs(fs, rs, regexes, mode);
+        self.split_mode = SplitMode::from_fs(fs, regexes, mode);
+        self.sync_rs_splitting(fs, rs);
     }
 
     /// Follows `RS` for the splitting mode: in paragraph mode (`RS = ""`) a
     /// newline also separates fields when `FS` is a single character.
-    pub fn sync_rs_splitting(&mut self, rs: &Value) {
-        if let SplitMode::FsSingleChar(c) | SplitMode::FsCharOrNewline(c) = self.split_mode {
+    pub fn sync_rs_splitting(&mut self, fs: &Value, rs: &Value) {
+        if let SplitMode::FsSingleChar(c) | SplitMode::FsCharOrNewline(c) = self.split_mode
+            && !fs.is_regex()
+        {
             self.split_mode = SplitMode::single_char(c, rs);
         }
     }
@@ -707,7 +710,7 @@ impl Record {
 }
 
 impl SplitMode {
-    fn split(
+    pub(crate) fn split(
         &self,
         raw: &[u8],
         buf: &mut Vec<Span>,
@@ -726,16 +729,25 @@ impl SplitMode {
         Ok(())
     }
 
-    fn from_fs(fs: &Value, rs: &Value, regexes: &mut RegexCache, mode: ExecMode) -> Self {
-        let bytes = fs.to_bytes();
-        match &*bytes {
+    pub(crate) fn from_fs(fs: &Value, regexes: &mut RegexCache, mode: ExecMode) -> Self {
+        match &*fs.to_bytes() {
             b" " => Self::FsWhitespace,
-            // `@/./` is any character, not a literal dot.
-            _ if fs.is_regex() => Self::FsRegex(regexes.resolve(fs, mode)),
-            bytes if let Some(c) = exactly_one_char(bytes) => Self::single_char(c, rs),
             b"" if let ExecMode::Posix = mode => Self::FsPosixEmpty,
+            _ => Self::from_separator(fs, regexes, mode),
+        }
+    }
+
+    pub(crate) fn from_separator(sep: &Value, regexes: &mut RegexCache, mode: ExecMode) -> Self {
+        match &*sep.to_bytes() {
             b"" => Self::FsFieldPerChar,
-            _ => Self::FsRegex(regexes.resolve(fs, mode)),
+            // BUG(gawk): a variable set to `@/ /` splits like `" "`, unlike a literal `@/ /`.
+            bytes if sep.is_regex() => match exactly_one_char(bytes) {
+                Some(c) if matches_only_itself(c) => Self::FsSingleChar(c),
+                _ => Self::FsRegex(regexes.resolve(sep, mode)),
+            },
+            b" " => Self::FsWhitespace,
+            bytes if let Some(c) = exactly_one_char(bytes) => Self::FsSingleChar(c),
+            _ => Self::FsRegex(regexes.resolve(sep, mode)),
         }
     }
 
@@ -754,6 +766,11 @@ impl SplitMode {
             Self::FsSingleChar(c)
         }
     }
+}
+
+/// Letters are excluded because of `IGNORECASE`.
+fn matches_only_itself(c: char) -> bool {
+    c.is_ascii() && !c.is_ascii_alphabetic() && !r"\^$.[]|()*+?{}".contains(c)
 }
 
 trait SplitByExt {
@@ -783,13 +800,13 @@ const fn to_span(start: usize) -> Span {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum FieldWidthKind {
+pub(crate) enum FieldWidthKind {
     Width(u32),
     Rest,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct FieldWidth {
+pub(crate) struct FieldWidth {
     skip: u32,
     kind: FieldWidthKind,
 }
