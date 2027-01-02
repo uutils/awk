@@ -419,25 +419,51 @@ fn test_parser_one_dim_in_followers() {
         "{ x = e in place $1 }",
         "{ x = e in place (1) }",
         "{ x = e in place | getline }",
-        "{ x = e in place |& getline }"
+        "{ x = e in place |& getline }",
+        "{ print (e) in place + 1 }",
+        "{ print (e) in place \"z\" }",
+        "{ printf (e) in place + 1 }",
+        "{ printf (e) in place \"z\" }",
+        "{ print (e) in place * 2 }",
+        "{ print (e) in place - 1 }",
+        "{ print (e) in place (1) }"
     ));
 
-    for source in [
-        "{ x = e in place == 1 }",
-        "{ x = e in place ~ 1 }",
-        "{ x = e in place && 1 }",
-        "{ x = e in place || 1 }",
-        "{ x = e in place ? 1 : 2 }",
-        "{ x = e in place in place }",
-        "{ x = (1, 2) in place + 1 }",
-        "{ x = (1, 2) in place \"concat\" }",
-        "{ x = (1, 2) in place | getline }",
-        "{ print e in place | \"cat\" }",
-        "{ print (e in place) + 1 }",
-        "{ print (e in place) \"z\" }",
-    ] {
-        assert!(parse(source, &Bump::new()).is_ok(), "{source}");
-    }
+    test_parser!(r#"
+        { x = e in place == 1 }
+        { x = e in place ~ 1 }
+        { x = e in place && 1 }
+        { x = e in place || 1 }
+        { x = e in place ? 1 : 2 }
+        { x = e in place in place }
+        { x = (1, 2) in place + 1 }
+        { x = (1, 2) in place "concat" }
+        { x = (1, 2) in place | getline }
+        { print e in place | "cat" }
+        { print (e in place) + 1 }
+        { print (e in place) "z" }
+        { print (e) in place | "cat" }
+        { print (e) in place }
+        { print (e) in place, 2 }
+    "# => {
+        rules: [
+            s![(body (Assignment awk::x (Eq (In awk::place awk::e) 1)))],
+            s![(body (Assignment awk::x (Matches (In awk::place awk::e) 1)))],
+            s![(body (Assignment awk::x (And (In awk::place awk::e) 1)))],
+            s![(body (Assignment awk::x (Or (In awk::place awk::e) 1)))],
+            s![(body (Assignment awk::x (?: (In awk::place awk::e) 1 2)))],
+            s![(body (Assignment awk::x (In awk::place (In awk::place awk::e))))],
+            s![(body (Assignment awk::x (Add (In awk::place 1 2) 1)))],
+            s![(body (Assignment awk::x (Concat (In awk::place 1 2) "concat")))],
+            s![(body (Assignment awk::x (getline| (In awk::place 1 2))))],
+            s![(body (Print (In awk::place awk::e) (| "cat")))],
+            s![(body (Print (Add (In awk::place awk::e) 1)))],
+            s![(body (Print (Concat (In awk::place awk::e) "z")))],
+            s![(body (Print (In awk::place awk::e) (| "cat")))],
+            s![(body (Print (In awk::place awk::e)))],
+            s![(body (Print (In awk::place awk::e) 2))],
+        ],
+    });
 }
 
 #[test]

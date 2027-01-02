@@ -721,7 +721,7 @@ impl Expr<'_> {
     }
 }
 
-fn continues_operand(next: Token, span: Span) -> bool {
+pub(crate) fn continues_operand(next: Token, span: Span) -> bool {
     matches!(next, Token::Pipe | Token::DoublePipe)
         || BinaryOperator::parse(&next, span).is_ok_and(|op| {
             matches!(
