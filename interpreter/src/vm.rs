@@ -701,14 +701,14 @@ impl<'a> Interpreter<'a> {
                     ctx.write_reg(dest, val);
                 }
                 Instruction::IndexS { dest, arg, start, end, ty } => {
-                    let key = ctx.make_array_key(start, end);
+                    let key = ctx.make_array_key(start, end, metadata)?;
                     let place = Place::new(arg, ty);
                     let val = ctx.get_array(place, metadata, |arr| arr.get_array_elem(&key))?;
 
                     ctx.write_reg(dest, val);
                 }
                 Instruction::IndexA { dest, arg, start, end, ty } => {
-                    let key = ctx.make_array_key(start, end);
+                    let key = ctx.make_array_key(start, end, metadata)?;
                     let place = Place::new(arg, ty);
                     let val = ctx.get_array(place, metadata, |arr| arr.array_elem_aoa(key))?;
 
@@ -736,7 +736,7 @@ impl<'a> Interpreter<'a> {
                     ctx.write_reg(dest, val);
                 }
                 Instruction::Insert { dest, lhs, rhs, start, end, tyl, tyr } => {
-                    let key = ctx.make_array_key(start, end);
+                    let key = ctx.make_array_key(start, end, metadata)?;
                     let val = ctx.get_val(rhs, tyr, metadata, Value::clone)?;
                     let place = Place::new(lhs, tyl);
 
@@ -748,7 +748,7 @@ impl<'a> Interpreter<'a> {
                     ctx.get_array(Place::new(arg, ty), metadata, Value::reset_array)?;
                 }
                 Instruction::DeleteP { arg, ty, start, end } => {
-                    let key = ctx.make_array_key(start, end);
+                    let key = ctx.make_array_key(start, end, metadata)?;
                     // Forget typedness
                     ctx.get_array(Place::new(arg, ty), metadata, |arr| arr.array_remove(&key))?;
                 }
@@ -776,14 +776,14 @@ impl<'a> Interpreter<'a> {
                     ctx.write_reg(dest, val);
                 }
                 Instruction::InA { dest, arg, start, end, ty } => {
-                    let key = ctx.make_array_key(start, end);
+                    let key = ctx.make_array_key(start, end, metadata)?;
                     let place = Place::new(arg, ty);
                     let val = ctx.get_array(place, metadata, |arr| arr.has_array_elem(&key))?;
 
                     ctx.write_reg(dest, val);
                 }
                 Instruction::ConcatMany { dest, start, end } => {
-                    let args = ctx.read_reg_range(start..end);
+                    let args = ctx.read_scalars(start..end, metadata)?;
                     let mut buf = RcVec::with_capacity(4 * args.len()); // Heuristic
 
                     for arg in args {
@@ -793,6 +793,9 @@ impl<'a> Interpreter<'a> {
                 }
                 Instruction::IntrinsicCall { dest, start, end, fun } => {
                     let args = ctx.ctx.registers.get_range(start..end, ctx.ctx.reg_offset);
+                    if !fun.takes_arrays() && args.iter().any(Value::is_array) {
+                        return Err(ctx.scalar_use_error(metadata));
+                    }
 
                     match call_builtin(ctx.vm, fun, args) {
                         Ok(val) => ctx.write_reg(dest, val),
@@ -1097,6 +1100,12 @@ impl<'a> Ctx<'_, 'a> {
         self.ctx.registers.get_range(src, self.ctx.reg_offset)
     }
 
+    #[cold]
+    #[inline(never)]
+    fn scalar_use_error(&self, metadata: &[Option<MetaId>]) -> InterpreterError {
+        InterpreterError::ScalarUseOfArrary(self.get_span(metadata))
+    }
+
     fn ret(&mut self, val: Value<'a>) -> Option<Value<'a>> {
         let Some(CallFrame { ret_addr, ret_dest, prev_code_end, prev_reg_offset }) =
             self.ctx.frames.pop()
@@ -1126,6 +1135,9 @@ impl<'a> Ctx<'_, 'a> {
         let None = redir else { todo!() };
         let offset = self.ctx.reg_offset;
         let range = self.ctx.registers.get_range(start..end, offset);
+        if range.iter().any(Value::is_array) {
+            return Err(self.scalar_use_error(metadata));
+        }
 
         let stdout = self.vm.io.stdout();
         let stream = self.vm.io.get_mut(stdout);
@@ -1158,9 +1170,23 @@ impl<'a> Ctx<'_, 'a> {
         }
     }
 
+    #[inline(always)]
+    fn read_scalars(&self, src: Range<Reg>, metadata: &[Option<MetaId>]) -> Result<&[Value<'a>]> {
+        let args = self.read_reg_range(src);
+        if args.iter().any(Value::is_array) {
+            return Err(self.scalar_use_error(metadata));
+        }
+        Ok(args)
+    }
+
     /// Join index register values with `SUBSEP` into an array key (gawk-compatible).
-    fn make_array_key(&mut self, start: Reg, end: Reg) -> StdVec<u8> {
-        let range = self.read_reg_range(start..end);
+    fn make_array_key(
+        &self,
+        start: Reg,
+        end: Reg,
+        metadata: &[Option<MetaId>],
+    ) -> Result<StdVec<u8>> {
+        let range = self.read_scalars(start..end, metadata)?;
         let mut buf = StdVec::with_capacity(8 * end.0.saturating_sub(start.0) as usize);
         for (i, value) in range.iter().enumerate() {
             if i > 0 {
@@ -1168,7 +1194,7 @@ impl<'a> Ctx<'_, 'a> {
             }
             value.write_string(&mut buf);
         }
-        buf
+        Ok(buf)
     }
 
     fn get_user_fun(
