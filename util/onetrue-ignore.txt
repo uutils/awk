@@ -1,46 +1,22 @@
-# onetrue-awk checks that mawk 1.3.4-20261228 fails: a test name to skip it, or
-# a test name, a tab and a message to only ignore that failure. The list comes from:
+# onetrue-awk checks that both mawk 1.3.4-20261228 and gawk 5.4.2 fail: a test
+# name to skip it, or a test name, a tab and a message to only ignore that
+# failure. It holds the lines that these two commands have in common:
 #   ./util/run-onetrue-testsuite.py --awk /path/to/mawk --print-ignore
+#   ./util/run-onetrue-testsuite.py --awk /path/to/gawk --print-ignore
 T.-f-f	BAD: T.-f-f source file name
 T.argv	BAD: T.argv (argc *)
 T.argv	BAD: T.argv delete ARGV[2]
-T.builtin	BAD: T.builtin (rand)
 T.builtin	T.bad: too many args not caught
 T.clv	BAD: T.clv (7B: illegal varname)
 T.clv	BAD: T.clv (x=20)
 T.clv	BAD: T.clv (x=20a)
-T.csv	test 1.1 failed
-T.csv	test 1.2 failed
-T.csv	test 1.3 failed
-T.csv	test 1.4 failed
-T.csv	test 1.5 failed
-T.csv	test 1.6 failed
-T.csv	test 1.7 failed
-T.csv	test 1.8 failed
-T.csv	test 1.9 failed
-T.csv	test 1.10 failed
-T.csv	test 1.11 failed
-T.csv	test 1.12 failed
-T.csv	test 1.13 failed
-T.csv	test 1.14 failed
-T.csv	test 1.15 failed
-T.csv	test 1.16 failed
-T.csv	test 1.17 failed
-T.csv	test 1.18 failed
-T.csv	test 1.19 failed
-T.csv	test 1.20 failed
-T.csv	test 1.21 failed
-T.csv	test 1.22 failed
-T.csv	test 1.23 failed
 T.expr	test 8.1 failed
 T.expr	test 8.2 failed
 T.expr	test 8.3 failed
 T.expr	test 8.4 failed
-T.expr	a.out: run time error: improper conversion(number 4) in printf("%d %ld %lld %zd %jd %hd %hhd
 T.expr	test 16.1 failed
 T.expr	test 16.2 failed
 T.expr	test 16.3 failed
-T.expr	a.out: run time error: improper conversion(number 4) in printf("%x %lx %llx %zx %jx %hx %hhx
 T.expr	test 17.1 failed
 T.expr	test 17.2 failed
 T.expr	test 17.3 failed
@@ -50,10 +26,6 @@ T.flags	T.flags: bad can.t open program
 T.flags	T.flags: bad can.t open program 2
 T.flags	T.flags: bad unknown option
 T.flags	T.flags: bad missing field separator
-T.gawk	BAD: T.gawk backgsub3
-T.gawk	BAD: T.gawk backsub3
-T.gawk	BAD: T.gawk substr
-T.int-expr	BAD: T.int-expr (1)
 T.main	bad: awk -F (tab)
 T.misc	BAD: T.misc fcn args
 T.misc	BAD: T.misc undefined function
@@ -67,12 +39,6 @@ T.misc	BAD: T.misc can't open
 T.misc	BAD: T.misc continuation line number
 T.misc	BAD: T.misc syntax error line number
 T.misc	BAD: T.misc $f[1]++
-T.misc	BAD: T.misc syntax error . fails
-T.misc	BAD: T.misc syntax error .. fails
-T.misc	BAD: T.misc syntax error .E. fails
-T.misc	BAD: T.misc syntax error .++. fails
-T.misc	BAD: T.misc syntax error $ fails
-T.misc	BAD: T.misc syntax error  fails
 T.misc	BAD: T.misc bare quote fails
 T.misc	BAD: T.misc non-terminated RE
 T.misc	BAD: T.misc looping syntax error 1
@@ -80,105 +46,8 @@ T.misc	BAD: T.misc looping syntax error 2
 T.misc	BAD: T.misc looping syntax error 3
 T.misc	BAD: T.misc '$' not permitted in formats
 T.misc	�BAD: T.misc escape sequences in strings mishandled
-T.overflow	BAD: T.overflow huge sprintfs
 T.overflow	BAD: T.overflow $400000
-T.re	195 fails x[z-a]y ~ xy
-T.re	198 fails x[z-a]y !~ xay
-T.re	199 fails x[z-a]y !~ xzy
-T.re	200 fails x[z-a]y !~ x-y
-T.utf	test 1.3 failed
-T.utf	test 1.4 failed
-T.utf	test 1.5 failed
-T.utf	test 1.6 failed
-T.utf	test 1.7 failed
-T.utf	test 1.8 failed
-T.utf	test 1.9 failed
-T.utf	test 1.10 failed
-T.utf	test 1.11 failed
-T.utf	test 1.12 failed
-T.utf	test 1.13 failed
-T.utf	test 1.14 failed
-T.utf	test 1.15 failed
-T.utf	test 1.16 failed
-T.utf	test 1.17 failed
-T.utf	test 1.18 failed
-T.utf	test 1.19 failed
-T.utf	test 1.20 failed
-T.utf	test 1.21 failed
-T.utf	test 1.22 failed
-T.utf	test 2.5 failed
-T.utf	test 2.6 failed
-T.utf	test 2.8 failed
-T.utf	test 2.9 failed
-T.utf	test 2.10 failed
-T.utf	test 3.2 failed
-T.utf	test 3.3 failed
-T.utf	test 3.4 failed
-T.utf	test 3.5 failed
-T.utf	test 5.5 failed
-T.utf	test 6.5 failed
-T.utf	test 7.3 failed
-T.utf	test 7.4 failed
-T.utf	test 7.7 failed
-T.utf	test 7.8 failed
-T.utf	test 7.10 failed
-T.utf	test 7.12 failed
-T.utf	test 7.13 failed
-T.utf	test 7.14 failed
-T.utf	test 7.15 failed
-T.utf	test 7.16 failed
-T.utf	test 7.17 failed
-T.utf	test 7.19 failed
-T.utf	test 7.20 failed
-T.utf	test 8.1 failed
-T.utf	test 8.2 failed
-T.utf	test 8.3 failed
-T.utf	test 8.4 failed
-T.utf	test 8.5 failed
-T.utf	test 8.6 failed
-T.utf	test 8.7 failed
-T.utf	test 8.8 failed
-T.utf	test 9.2 failed
-T.utf	test 9.3 failed
-T.utf	test 9.4 failed
-T.utf	test 9.5 failed
-T.utf	test 9.6 failed
-T.utf	test 9.7 failed
-T.utf	test 10.2 failed
-T.utf	test 10.5 failed
-T.utf	test 10.6 failed
-T.utf	test 10.8 failed
-T.utf	test 11.2 failed
-T.utf	test 11.3 failed
-T.utf	test 11.5 failed
-T.utf	test 12.1 failed
-T.utf	test 12.2 failed
-T.utf	test 12.3 failed
-T.utf	test 12.4 failed
-T.utf	test 12.5 failed
-T.utfre	43 fails ^λ.$ ~ λλ
-T.utfre	51 fails ^.해 ~ め해
-T.utfre	52 fails ^.해 ~ め해해
-T.utfre	64 fails 해* ~
-T.utfre	68 fails 해* ~ めめめめ
-T.utfre	69 fails 해해* ~ 해
-T.utfre	71 fails 해해* ~ め해
-T.utfre	84 fails xθ+y ~ xθθy
-T.utfre	85 fails xθ+y ~ xθθθθθθy
-T.utfre	89 fails xθ?y ~ xy
-T.utfre	92 fails θ?b?の? ~
-T.utfre	93 fails θ?b?の? ~ x
-T.utfre	106 fails [Α-Ω] !~ β
-T.utfre	108 fails [^Α-Ω] ~ δ
-T.utfre	119 fails [Α-ΔΦ-Ω] !~ Π
-T.utfre	120 fails [Α-ΔΦ-Ω] !~ Σ
-T.utfre	173 fails の[z-a]に ~ のに
-T.utfre	176 fails の[z-a]に !~ のaに
-T.utfre	177 fails の[z-a]に !~ のzに
-T.utfre	178 fails の[z-a]に !~ の-に
-a-format.awk
 fmt-overflow.awk
-inf-nan-torture.awk
 missing-precision.awk
 negative-nf.awk
 p.43
@@ -186,15 +55,10 @@ p.48b
 pfile-overflow.awk
 repetition-no-atom.awk
 repetition-overflow.awk
-rstart-rlength.awk
 subsep-overflow.awk
-t.addops
-t.arith
 t.gsub4
 t.in2
 t.intest2
 t.printf2
 t.randk
 t.split3
-t.sub0
-unicode-null-match.awk
