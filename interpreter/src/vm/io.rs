@@ -8,7 +8,9 @@ use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 use std::{
     io, mem,
     num::NonZero,
+    ops::Range,
     path::{Path, PathBuf},
+    str::from_utf8,
 };
 
 use atoi::atoi;
@@ -636,15 +638,18 @@ impl Interpreter<'_> {
                 split.filter(|&(_, end)| eof || end < data.len())
             }
             Splitter::Regex => {
-                let re = self.vm.rs_regex.get_or_insert_with(|| {
-                    self.vm
-                        .regexes
-                        .resolve(&self.vm.symbols.rs, self.vm.settings.mode)
+                let (re, lookahead) = self.vm.rs_regex.get_or_insert_with(|| {
+                    let settings = self.vm.settings;
+                    let re = self.vm.regexes.resolve(&self.vm.symbols.rs, settings.mode);
+                    let groups = re.automaton(settings).map_or(0, minrx::Regex::capture_len);
+                    let lookahead = Lookahead::of(&re, groups);
+                    (re, lookahead)
                 });
-                // A match touching the end may still grow.
-                match re.find_nonempty_match(data, self.vm.settings) {
+                let ready = if eof { data } else { complete_chars(data) };
+                // A match this close to the end may still grow.
+                match re.find_nonempty_match(ready, self.vm.settings) {
                     Ok(m) => m
-                        .filter(|m| eof || m.end < data.len())
+                        .filter(|m| eof || lookahead.is_final(m, ready.len()))
                         .map(|m| (m.start, m.end)),
                     Err(e) => {
                         let pc = self.tasks[current.0].program_counter;
@@ -681,6 +686,57 @@ impl Interpreter<'_> {
         self.vm.symbols.nr.increment();
         self.vm.symbols.fnr.increment();
         Ok(None)
+    }
+}
+
+/// Leaves out a UTF-8 character at the end that hasn't fully arrived.
+fn complete_chars(data: &[u8]) -> &[u8] {
+    let is_cut = |&len: &usize| {
+        from_utf8(&data[data.len() - len..])
+            .is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none())
+    };
+    let cut = (1..=data.len().min(3)).find(is_cut).unwrap_or(0);
+    &data[..data.len() - cut]
+}
+
+/// How much input must have arrived before a match of `RS` can't grow anymore.
+#[derive(Clone, Copy)]
+pub(crate) enum Lookahead {
+    FromStart(usize),
+    FromEnd(usize),
+}
+
+impl Lookahead {
+    fn of(pattern: &[u8], groups: usize) -> Self {
+        let has_any = |bytes: &[u8]| pattern.iter().any(|b| bytes.contains(b));
+        if !has_any(b"*+?{|") {
+            // `$` and operators like `\>` depend on the next byte.
+            return Self::FromEnd(usize::from(has_any(br"$\")));
+        }
+        // At least the length of the longest match, unless a repetition has no limit.
+        let len = pattern.iter().filter(|b| !b"?|".contains(b)).count();
+        let len = len.saturating_sub(2 * groups);
+        // Anything but a literal may match a character of up to four bytes.
+        let is_literal = pattern.is_ascii() && !has_any(br".[\");
+        let len = if is_literal { len } else { len * 4 };
+        let len = pattern
+            .split(|&b| b == b'{')
+            .skip(1)
+            .filter_map(|rest| rest.split(|&b| b == b'}').next())
+            .filter_map(|counts| counts.rsplit(|&b| b == b',').find_map(atoi::<usize>))
+            .fold(len, |len, count| len.saturating_mul(count.max(1)));
+        if has_any(b"*+") || memmem::find(pattern, b",}").is_some() {
+            Self::FromEnd(len)
+        } else {
+            Self::FromStart(len)
+        }
+    }
+
+    const fn is_final(self, found: &Range<usize>, available: usize) -> bool {
+        match self {
+            Self::FromStart(len) => available - found.start >= len,
+            Self::FromEnd(len) => available - found.end >= len,
+        }
     }
 }
 

@@ -1528,3 +1528,56 @@ fn finished_task_is_kept_only_if_its_handle_is_used() {
         });
     }
 }
+
+#[test]
+fn a_record_is_ready_once_its_separator_can_not_grow() {
+    for (rs, input) in [
+        (r"\r?\n", "one\nx"),
+        ("ab?", "1a2"),
+        ("END", "1END"),
+        ("[;,]", "1;"),
+    ] {
+        with_vm(&format!(r#"BEGIN {{ RS = "{rs}" }} {{}}"#), |intrp, bc| {
+            let mut t = intrp.spawn(bc.begin_code());
+            expect_terminal(intrp.poll(t, bc));
+            intrp.select_stdin().expect("stdin open");
+            t.recycle(intrp, bc.rules_code()).unwrap();
+            let Signal::Suspend(IoRequest::Read { id, mut buf }) = intrp.poll(t, bc).unwrap()
+            else {
+                panic!("expected a read");
+            };
+            buf.extend_from_slice(input.as_bytes());
+            assert_eq!(intrp.complete_read(id, Ok(buf)), Some(t));
+            expect_terminal(intrp.poll(t, bc));
+        });
+    }
+}
+
+#[test]
+fn records_do_not_depend_on_read_sizes() {
+    for (rs, input) in [
+        (r"\n+", "a\n\nb\n\n\n\nc\nd\n"),
+        ("[0-9]+", "a1b22c333"),
+        ("XY(abc)?", "aXYabcbXYabdXYab"),
+        ("X(abb)*", "aXabbabbabbbXabaXabb"),
+        ("X|XYab", "aXYabcbXYabdXYab"),
+        (r"\r\n(\r\n)?", "a\r\n\r\nb\r\nc\r\n\r\n"),
+        ("a(b{20})?", "1abbbbbbbbbbbbbbbbbbbbb2abb3"),
+        // A match with a longer gap can still be cut, as in gawk.
+        ("X|X.*Y", "aXbYc"),
+        ("a((bc{2,3}){2})?", "1abcccbccc2abccbcd3"),
+        ("))?", "1)2))3)))4"),
+        (r"b\\>", "1bc2b 3b"),
+    ] {
+        with_vm(&format!(r#"BEGIN {{ RS = "{rs}" }} {{}}"#), |intrp, bc| {
+            let whole = collect_sans_io_records(intrp, bc, input.as_bytes(), input.len());
+            for chunk in 1..input.len() {
+                let mut got = Vec::new();
+                with_vm(&format!(r#"BEGIN {{ RS = "{rs}" }} {{}}"#), |intrp, bc| {
+                    got = collect_sans_io_records(intrp, bc, input.as_bytes(), chunk);
+                });
+                assert_eq!(got, whole, "RS = {rs:?}, chunk = {chunk}");
+            }
+        });
+    }
+}

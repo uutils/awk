@@ -2014,6 +2014,58 @@ fn fieldwidths_basic_split() {
 }
 
 #[test]
+fn paragraph_mode_input_of_only_newlines_has_no_records() {
+    ucmd()
+        .arg(r#"BEGIN { RS = "" } { print "R" $0 } END { print NR, FNR, "[" RT "]" }"#)
+        .pipe_in("\n\n\n")
+        .succeeds()
+        .stdout_only("0 0 []\n");
+}
+
+#[test]
+fn rt_keeps_the_last_separator_at_end_of_input() {
+    for rs in ["\\n", "[\\n]+"] {
+        ucmd()
+            .arg(format!(
+                r#"BEGIN {{ RS = "{rs}" }} END {{ print NR, "[" RT "]" }}"#
+            ))
+            .pipe_in("a\nb\n")
+            .succeeds()
+            .stdout_only("2 [\n]\n");
+    }
+}
+
+#[test]
+fn rs_match_is_not_cut_at_the_end_of_a_read() {
+    for pad in 8185..=8192 {
+        ucmd()
+            .arg(r#"BEGIN { RS = "\r\n(\r\n)?" } { print length($0), length(RT) }"#)
+            .pipe_in(format!("{}\r\n\r\nend", "x".repeat(pad)))
+            .succeeds()
+            .stdout_only(format!("{pad} 4\n3 0\n"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn rs_match_of_multibyte_characters_is_not_cut_at_the_end_of_a_read() {
+    for (rs, input, expected) in [
+        ("x(..)?", "x日日b", "x日日"),
+        (r"x\\W?", "x–b", "x–"),
+        (r"x\\>", "xéx b", "x"),
+    ] {
+        for pad in 8186..=8191 {
+            ucmd()
+                .env("LC_ALL", "C.UTF-8")
+                .arg(format!(r#"BEGIN {{ RS = "{rs}" }} {{ print RT; exit }}"#))
+                .pipe_in(format!("{}{input}", "a".repeat(pad)))
+                .succeeds()
+                .stdout_only(format!("{expected}\n"));
+        }
+    }
+}
+
+#[test]
 fn fieldwidths_partial_and_short_records() {
     ucmd()
         .arg(
