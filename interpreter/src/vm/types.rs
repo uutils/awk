@@ -5,7 +5,7 @@
 
 use std::{
     borrow::Cow,
-    cell::{OnceCell, RefCell},
+    cell::{OnceCell, RefCell, RefMut},
     cmp::Ordering,
     fmt::Display,
     hash::{Hash, Hasher},
@@ -162,6 +162,8 @@ pub struct AwkRegex {
     src: Rc<AwkStr>,
 }
 
+const MAX_REUSED_CAPACITY: usize = 1024;
+
 #[repr(transparent)]
 #[derive(Clone, Debug, Default, Deref, DerefMut)]
 pub struct ArrayMap<'a>(HashMap<Vec<u8>, Value<'a>, RandomState>);
@@ -173,6 +175,18 @@ pub struct AwkInt(i32);
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Deref, Display, PartialEq, Eq, PartialOrd, Ord, Hash, From)]
 struct AwkBool(bool);
+
+impl ArrayMap<'_> {
+    pub(crate) fn reset(&mut self, len: usize) {
+        // `clear` takes time proportional to the capacity.
+        if self.capacity() > MAX_REUSED_CAPACITY.max(4 * len) {
+            *self = Self::default();
+        } else {
+            self.clear();
+        }
+        self.reserve(len);
+    }
+}
 
 impl<'a> Value<'a> {
     #[inline(always)]
@@ -365,6 +379,20 @@ impl<'a> Value<'a> {
 
     pub const fn is_array(&self) -> bool {
         matches!(self, Self(AwkValue::Array(_)))
+    }
+
+    pub fn array_mut(&self) -> Option<RefMut<'_, ArrayMap<'a>>> {
+        match &self.0 {
+            AwkValue::Array(array) => Some(array.borrow_mut()),
+            _ => None,
+        }
+    }
+
+    pub fn contains_array(&self, other: &Self) -> bool {
+        let (AwkValue::Array(array), AwkValue::Array(inner)) = (&self.0, &other.0) else {
+            return false;
+        };
+        Rc::ptr_eq(array, inner) || array.borrow().values().any(|val| val.contains_array(other))
     }
 
     pub fn array_insert(&mut self, key: Vec<u8>, val: Self) -> Option<()> {

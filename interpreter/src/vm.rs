@@ -31,8 +31,8 @@ use parser::{
 pub use printf::FormatError;
 use rc_vec::RcVec;
 use smallvec::SmallVec;
-pub(crate) use symbols::Record;
 pub use symbols::SymbolTable;
+pub(crate) use symbols::{Record, SplitMode};
 use thunderdome::Arena as Thunderdome;
 
 use crate::{
@@ -1301,7 +1301,7 @@ impl<'a> VmState<'a> {
             }
             BuiltInVar::Rs => {
                 self.rs_regex = None;
-                self.record.sync_rs_splitting(&val);
+                self.record.sync_rs_splitting(&self.symbols.fs, &val);
             }
             BuiltInVar::Fpat => self
                 .record
